@@ -1,7 +1,8 @@
 //! Reads Deadlock replays (.dem) for the Blender add-on, on Boon's parser (MIT, LICENSE-boon.txt).
 //!
 //!   dlr_demo info <demo>                      -> JSON on stdout: build, map, ticks, players
-//!   dlr_demo heroes <demo> <from> <to> <out>  -> every hero pawn per demo tick in [from, to]
+//!   dlr_demo heroes <demo> <from> <to> <out> [step]  -> every hero pawn per demo tick in [from, to] (every
+//!                                                      step-th tick from `from`)
 //!
 //! heroes file: b"DLRD", u32 version, u32 json length, JSON header, then records of HERO_RECORD (little endian):
 //! i32 tick, entity, hero_id, team, lifestate, health, f32 x y z (game units), body yaw, eye pitch, eye yaw.
@@ -89,11 +90,12 @@ impl PawnKeys {
     }
 }
 
-fn heroes(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
+fn heroes(path: &str, from: i32, to: i32, step: i32, out: &str) -> Res<()> {
     let parser = boon::Parser::from_file(Path::new(path))?;
     let mut head = header(&parser)?;
     head["from"] = from.into();
     head["to"] = to.into();
+    head["step"] = step.into();
     head["players"] = players(&parser, from.max(1))?.into();
     head["record"] = json!(["tick", "entity", "hero_id", "team", "lifestate", "health", "x", "y", "z", "yaw",
                             "eye_pitch", "eye_yaw"]);
@@ -109,7 +111,7 @@ fn heroes(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
     let mut error: Option<std::io::Error> = None;
     parser.run_to_end_filtered(&filter, |ctx| {
         let tick = ctx.tick();
-        if tick < from || tick > to || error.is_some() {
+        if tick < from || tick > to || (tick - from) % step != 0 || error.is_some() {
             return;
         }
         let Some(s) = ctx.serializers().get(PAWN) else { return };
@@ -150,11 +152,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("info") if args.len() == 3 => info(&args[2]),
-        Some("heroes") if args.len() == 6 => match (args[3].parse(), args[4].parse()) {
-            (Ok(from), Ok(to)) => heroes(&args[2], from, to, &args[5]),
-            _ => Err("from/to must be tick numbers".into()),
-        },
-        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out>".into()),
+        Some("heroes") if args.len() == 6 || args.len() == 7 => {
+            let step = args.get(6).map_or(Ok(1), |s| s.parse::<i32>());
+            match (args[3].parse(), args[4].parse(), step) {
+                (Ok(from), Ok(to), Ok(step)) if step > 0 => heroes(&args[2], from, to, step, &args[5]),
+                _ => Err("from/to/step must be tick numbers (step above 0)".into()),
+            }
+        }
+        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
