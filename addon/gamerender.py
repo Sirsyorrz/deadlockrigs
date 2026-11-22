@@ -74,7 +74,17 @@ def _time_state(data):
     f = _TIME_REPLY.unpack(data[:_TIME_REPLY.size])
     game_time = struct.unpack_from('<f', data, _TIME_REPLY.size)[0] if len(data) >= _TIME_REPLY.size + 4 else -1.0
     return {'available': f[1], 'frozen': f[2], 'step_done': f[3], 'framerate': f[4], 'game_time': game_time}
-POSE_SLOTS = 8
+
+
+POSE_SLOTS = 32
+# Replays: a timeline jump further ahead than this (game seconds) goes through demo_gototick instead of clock steps,
+# and a seek is done once the game time is this close.
+REPLAY_STEP_MAX = 4.0
+REPLAY_TOLERANCE = 1e-3
+# a seek gets to its time through the last REPLAY_PREROLL seconds in steps of REPLAY_RUN_STEP, like playback
+REPLAY_PREROLL = 1.0
+REPLAY_CREPT = 0.05
+REPLAY_RUN_STEP = 1 / 30
 PAWN_SLOT = POSE_SLOTS - 1  # holds the player's own hero folded away
 # A puppet's entity follows its pose (the game culls a model by its entity's bounds) once the pose has moved this
 # far, in game units.
@@ -365,6 +375,9 @@ class Bridge:
         self.sock.close()
 
 
+_REPLY_MAGIC = {b'DLRP': b'DLRE'}
+
+
 class PoseChannel:
     """The bridge's pose slots: a slot binds a game model entity, and while Blender keeps talking to the bridge the
     game draws that entity with the world-space bone transforms last sent for it. Own socket: the camera's replies
@@ -378,8 +391,19 @@ class PoseChannel:
 
     def _exchange(self, packet):
         with self.lock:
+            # a reply that came after its request timed out (a long game frame: demo seeks) is not this one's
+            self.sock.setblocking(False)
+            try:
+                while True:
+                    self.sock.recvfrom(65536)
+            except (BlockingIOError, OSError):
+                pass
+            self.sock.settimeout(0.5)
             self.sock.sendto(packet, self.addr)
-            return self.sock.recvfrom(65536)[0]
+            while True:
+                data = self.sock.recvfrom(65536)[0]
+                if data[:4] == _REPLY_MAGIC.get(packet[:4], packet[:4]):
+                    return data
 
     def pose(self, slot, model, pose=b'', count=0, entity=0, active=True, transform=False):
         """Bind the slot (to `entity`, or the newest unclaimed entity whose model path contains `model`) and set its
@@ -392,11 +416,20 @@ class PoseChannel:
             return None
         return {'entity': f[2], 'count': f[3], 'origin': f[4:7], 'model': f[7].split(b'\0')[0].decode()}
 
-    def time(self, frozen, step=0, seconds=0.0):
+    def time(self, frozen, step=0, seconds=0.0, target=None, run=False):
         """Freeze the game clock, or with a new `step` number advance it once by `seconds` (exactly one game frame).
-        Returns the bridge's time state."""
-        data = self._exchange(struct.pack('<4sIIf', b'DLRT', 1 if frozen else 0, step, seconds))
+        target: step to this absolute game time instead (at most 1 s a frame). run: frozen, but every frame moves on
+        by `seconds` until a packet without run (starting on `target` when given). Returns the bridge's time state."""
+        flags = (1 if target is not None else 0) | (2 if run else 0)
+        data = self._exchange(struct.pack('<4sIIfId', b'DLRT', 1 if frozen else 0, step, seconds, flags,
+                                          target if target is not None else 0.0))
         return _time_state(data)
+
+    def record(self, on, path):
+        """Turn the pose recorder on or off: every player pawn's pose goes into the ring file at `path` (the game's
+        own path, Windows style). Returns (on, mapped, records claimed so far)."""
+        data = self._exchange(struct.pack('<4sI256s', b'DLRR', 1 if on else 0, path.encode()[:255]))
+        return struct.unpack_from('<III', data, 4)
 
     def entities(self, model, pawns=False):
         """Indices of the game's entities whose model path contains `model`. pawns: also player pawns (in a demo
@@ -417,12 +450,17 @@ class PoseChannel:
                           'model': f[7].split(b'\0')[0].decode(errors='replace')})
         return {'tickcount': tickcount, 'curtime': curtime, 'pawns': pawns}
 
-    def skeleton(self, slot):
-        """Bone names, parents and inverse binds (game model space) of the slot's model."""
+    def skeleton(self, slot, wait=2.0):
+        """Bone names, parents and inverse binds (game model space) of the slot's model. A freshly bound slot has
+        none until the game has set up the entity's skeleton once (next frame): waits up to `wait` seconds."""
         names, parents, inv_binds = [], [], []
+        end = time.time() + wait
         while True:
             data = self._exchange(struct.pack('<4sII', b'DLRB', slot, len(names)))
             _, total, first, count = _BIND_HEAD.unpack(data[:_BIND_HEAD.size])
+            if not total and not names and time.time() < end:
+                time.sleep(0.05)
+                continue
             if not total or first != len(names):
                 raise ConnectionError('the bridge did not return the model skeleton')
             for i in range(count):
@@ -471,6 +509,8 @@ class Puppet:
             self.bones.append((own_name, rest @ BLENDER_FROM_GAME @ bind))
         self.mesh_bones = _mesh_bones(arm, {name: i for i, name in enumerate(names)}) if bones else {}
         self.bodygroups = {}  # group -> choice last sent
+        self.replay = False  # poses a demo's pawn: the demo moves the entity, nothing to spawn or remove
+        self.last = None  # replay puppets: the pose last sent, sent again after a seek
 
     def bodygroup_commands(self, obj):
         """ent_fire lines for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
@@ -1320,6 +1360,9 @@ class Link:
         self.spawned_at = 0.0
         self.stream_restarted = 0.0
         self.time_step = 0
+        self.replay = None  # replay.Replay while a demo plays: the timeline picks the game time
+        self.seek_lock = threading.Lock()  # renders and the timeline's seek thread both move a replay
+        self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.settle_nudges = 0
         self.frames_error = ''  # why the bridge's frame capture didn't start
         self.pawn_at = None
@@ -1340,7 +1383,8 @@ class Link:
     def follow(self, pos):
         """Move the hidden hero to the bridge camera when it has gone far (noclip: it floats there). Inside the play
         area only (the game kills a hero outside it). Returns how long entities still need to stream in."""
-        if not (self.bridge and self.con):
+        if not (self.bridge and self.con) or self.replay is not None:
+            # a demo sends the whole match to the client, and has no hero of its own to move
             return 0.0
         target = tuple(min(max(v, lo), hi) for v, (lo, hi) in zip(pos, PLAY_AREA))
         if self.pawn_at is None or math.dist(target, self.pawn_at) > PAWN_FOLLOW:
@@ -1585,6 +1629,17 @@ class Link:
         slot = self._free_slot()
         if slot is None:
             raise ValueError(f'all {POSE_SLOTS} pose slots are in use')
+        pawn = arm.get('dlr_replay_entity') if self.replay is not None else None
+        if pawn:
+            # a replay's hero baked onto the rig: the rig poses the demo's own pawn (a demo spawns nothing)
+            bound = self.poses.pose(slot, '', entity=int(pawn), active=False)
+            if bound is None:
+                raise ValueError(f'the replay has no entity {pawn}')
+            names, parents, inv_binds = self.poses.skeleton(slot)
+            puppet = Puppet(arm.name, slot, bound['entity'], bound['model'], names, parents, inv_binds, arm)
+            puppet.replay = True
+            self.puppets[arm.name] = puppet
+            return puppet
         bound = self.poses.pose(slot, model, entity=self._spawn(model), active=False)
         if bound is None:
             raise TimeoutError(f'the game did not spawn {model}')
@@ -1599,7 +1654,8 @@ class Link:
         return puppet
 
     def _free_slot(self):
-        used = {p.slot for p in self.puppets.values()} | {p.slot for p in self.props.values()} | {PAWN_SLOT}
+        used = ({p.slot for p in self.puppets.values()} | {p.slot for p in self.props.values()} | {PAWN_SLOT}
+                | set(self.replay_hidden.values()))
         return next((i for i in range(POSE_SLOTS) if i not in used), None)
 
     def _spawn(self, model, override=False, late_for=None, origin=None):
@@ -1991,6 +2047,11 @@ class Link:
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""
+        if self.replay is not None:
+            self._sync_replay(depsgraph)
+            return
+        if replay_loading:
+            return  # the link reconnected for a replay that isn't playing yet: nothing could spawn in it
         if self.running and self.poses:
             self._sync_meshes(depsgraph, mesh_settle)
         if not (self.running and self.poses):
@@ -2011,6 +2072,53 @@ class Link:
         self._sync_lights(depsgraph)
         if self.puppets or self.props or self.lights:
             self.send_poses(depsgraph)
+
+    def _sync_replay(self, depsgraph):
+        """A demo spawns nothing: only rigs baked from it (Crop) go in, each posing its own hero of the replay. Heroes
+        the Replay panel hides are folded away."""
+        if not (self.running and self.poses):
+            return
+        players = getattr(depsgraph.scene, 'dlr_replay_players', ())
+        hidden = {p.entity for p in players if p.hide}
+        for entity in set(self.replay_hidden) - hidden:
+            self.poses.pose(self.replay_hidden.pop(entity), '', entity=entity, active=False)
+        for entity in hidden - set(self.replay_hidden):
+            slot = self._free_slot()
+            if slot is not None:
+                self.replay_hidden[entity] = slot
+        for puppet in [p for p in self.puppets.values() if p.entity in hidden]:
+            self.remove_puppet(puppet)
+        self._fold_hidden()
+        for obj in depsgraph.objects:
+            arm = obj.original
+            if (obj.type != 'ARMATURE' or not arm.get('dlr_replay_entity') or arm.name in self.puppets
+                    or arm.name in self.declined or not arm.visible_get()
+                    or arm.get('dlr_replay_path') != self.replay.path or arm['dlr_replay_entity'] in hidden):
+                continue
+            try:
+                self.add_puppet(arm)
+            except (OSError, ValueError) as error:
+                self.declined.add(arm.name)
+                self.error = f'{arm.name}: {error}'
+        if self.puppets:
+            self.send_poses(depsgraph)
+
+    def _fold_hidden(self):
+        for entity, slot in self.replay_hidden.items():
+            bound = self.poses.pose(slot, '', entity=entity, active=False)
+            if bound and bound['count']:
+                folded = struct.pack('<3ff4f', *bound['origin'], 0.0, 0.0, 0.0, 0.0, 1.0) * bound['count']
+                self.poses.pose(slot, '', folded, bound['count'], entity=entity)
+
+    def replay_rebind(self):
+        """After a demo seek: its entities may be new ones, so the slots on them bind again."""
+        try:
+            for puppet in list(self.puppets.values()):
+                if puppet.replay and puppet.last:
+                    self.poses.pose(puppet.slot, '', puppet.last, len(puppet.bones), entity=puppet.entity)
+            self._fold_hidden()
+        except OSError as error:
+            self.error = f'pose: {error}'
 
     def _sync_props(self, depsgraph):
         """Visible objects with a dlr_game_model are in the game; hidden ones, or ones whose model changed, leave it."""
@@ -2037,6 +2145,8 @@ class Link:
             self.poses.pose(puppet.slot, puppet.model, entity=puppet.entity, active=False)
         except OSError:
             pass
+        if puppet.replay:
+            return
         if self.con and self.con.alive:
             self.con.send(f'ent_remove {puppet.entity}')
         self._save_spawned()
@@ -2094,6 +2204,13 @@ class Link:
     def _send_pose(self, puppet, obj, hidden=()):
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
         data, anchor = puppet.pose(obj, hidden)
+        if puppet.replay:
+            puppet.last = data
+            try:
+                self.poses.pose(puppet.slot, '', data, len(puppet.bones), entity=puppet.entity)
+            except OSError as error:
+                self.error = f'pose: {error}'
+            return True
         commands = puppet.bodygroup_commands(obj)
         if commands:
             self.con.send(*commands)
@@ -2166,6 +2283,10 @@ class Link:
         if not self.poses:
             return
         self.thawed_until = 0.0
+        if self.replay is not None:
+            self.render_frame = frame
+            self.replay_seek(self.replay.game_time(frame, fps))
+            return
         if self.render_frame is None or frame <= self.render_frame:
             state = self.poses.time(True, self.time_step)
         else:
@@ -2178,6 +2299,71 @@ class Link:
         self.render_frame = frame
         if not state['available']:
             self.error = 'game clock not available (bridge): effects run in real time during renders'
+
+    def replay_seek(self, target, timeout=20.0, exact=True):
+        """Show game time `target` (client curtime) of the playing demo on the frozen clock: absolute steps forward,
+        demo_gototick first for jumps back or far ahead. Not exact: a clock that crept on past it a little (a
+        frozen clock still moves ~6 ms a second) counts as there. False if it didn't get there in time."""
+        with self.seek_lock:
+            return self._replay_seek(target, timeout, exact)
+
+    def _replay_seek(self, target, timeout, exact):
+        if not self.poses:
+            return False
+        target = self.replay.clamp(target)
+        end = time.time() + timeout
+        if not exact and 0.0 <= self.poses.time(True, self.time_step)['game_time'] - target < REPLAY_CREPT:
+            return True
+
+        def clock(**kw):
+            # the game can hold a frame for seconds while it seeks
+            while True:
+                try:
+                    return self.poses.time(True, self.time_step, **kw)
+                except TimeoutError:
+                    if time.time() > end:
+                        raise
+        state = clock()
+        for _attempt in range(3):
+            if not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX):
+                state = self._replay_goto(target, clock, end)
+            state = self._replay_march(target, state, clock, end)
+            if abs(state['game_time'] - target) < REPLAY_TOLERANCE:
+                self.replay_rebind()
+                # the entities move to the new time later in that frame
+                time.sleep(0.05)
+                return True
+            if time.time() > end:
+                break
+        return False
+
+    def _replay_goto(self, target, clock, end):
+        """demo_gototick to a little before the preroll; the clock state once it holds still there."""
+        state = clock()
+        self.con.send(f'demo_gototick {self.replay.seek_tick(target - REPLAY_PREROLL)}')
+        # it replays from the full packet before the tick, then holds near it (0.1 to 5 s)
+        last, still, sent = state['game_time'], 0, time.time()
+        while time.time() < end and still < 3:
+            time.sleep(0.05)
+            now = clock()['game_time']
+            near = 0.0 <= target - now <= REPLAY_STEP_MAX
+            still = still + 1 if abs(now - last) < 0.01 and (near or time.time() - sent > 6.0) else 0
+            last = now
+        return clock()
+
+    def _replay_march(self, target, state, clock, end):
+        """Absolute steps up to target; the last stretch in playback-sized steps: the animation graph integrates
+        over its frame times, and one big step leaves blends and aim smoothing elsewhere than playback has them."""
+        while time.time() < end and state['game_time'] < target - REPLAY_TOLERANCE:
+            now = state['game_time']
+            to = target if target - now <= REPLAY_RUN_STEP * 1.5 else max(now + REPLAY_RUN_STEP,
+                                                                          target - REPLAY_PREROLL)
+            self.time_step += 1
+            state = clock(target=to)
+            while state['step_done'] != self.time_step and time.time() < end:
+                time.sleep(0.003)
+                state = clock(target=to)
+        return state
 
     def release_time(self):
         self.render_frame = None
@@ -2241,7 +2427,7 @@ class Link:
 
     def nudge(self):
         """One server tick for a paused game: ent_setpos only lands on a tick, and a frozen game ticks rarely."""
-        if not (self.paused and self.render_frame is None and not self.thawed_until and self.poses):
+        if not (self.paused and self.render_frame is None and not self.thawed_until and self.poses) or self.replay:
             return
         self.time_step += 1
         try:
@@ -2697,7 +2883,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             lk.send_poses(depsgraph, settle=2.0 if first or moved else 0.0)
         time.sleep(max(lk.streaming(), lk.spawned_at + PROP_DRAW_IN - time.time()))
         lk.advance(frame_number, render.fps / render.fps_base)
-        if (lk.puppets or lk.props) and not first:
+        # a replay's seek can make its entities anew: their slots bind again with this send
+        if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)
         if lk.stream and lk.bridge:
             frame = lk.capture_stream(view)
@@ -3006,7 +3193,9 @@ class DLR_OT_game_connect(bpy.types.Operator):
 
 
 def connect(context, port=PORT, setup=(), launched=False):
-    global _link
+    global _link, replay_loading
+    if _reload is None:
+        replay_loading = False  # connecting by hand ends a replay load the user gave up on
     # Poses, camera and frames are written into the game's memory: never into a VAC-secured game.
     if gamelaunch.game_insecure() is False:
         raise ConnectionRefusedError('Deadlock is running without -insecure: quit it and use Start Deadlock')
@@ -3129,6 +3318,7 @@ class DLR_OT_game_quit(bpy.types.Operator):
         return {'FINISHED'}
 
 
+replay_loading = False  # set by replay.py between playdemo and the replay playing
 _reload = None  # the map reload in progress: {port, setup, launched, since, steady, last, map}
 RELOAD_STEADY = 8.0  # as Session: a console client connecting mid-load can hang the game
 RELOAD_TIMEOUT = 120.0
@@ -3148,11 +3338,12 @@ def _reload_poll():
         r['steady'] = None
     r['last'] = -1 if views is None else views
     if r['steady'] and now - r['steady'] >= RELOAD_STEADY:
-        _reload = None
         try:
             connect(bpy.context, r['port'], r['setup'], launched=r['launched'])
         except OSError as error:
             gamelaunch.log(f'map reload: could not connect again: {error}')
+        finally:
+            _reload = None
         _redraw_properties()
         return None
     if now - r['since'] > RELOAD_TIMEOUT:
@@ -3171,6 +3362,16 @@ def _redraw_properties():
                 area.tag_redraw()
 
 
+def reconnect_after_load(lk, label, setup=None):
+    """The game is loading something new (map, replay): drop the link and connect again once it draws steadily."""
+    global _link, _reload
+    lk.stop()
+    _link = None
+    _reload = {'port': lk.port, 'setup': lk.launch_setup if setup is None else setup, 'launched': lk.launched,
+               'since': time.time(), 'steady': None, 'last': -1, 'map': label}
+    bpy.app.timers.register(_reload_poll, first_interval=1.0)
+
+
 class DLR_OT_game_reload_map(bpy.types.Operator):
     bl_idname = 'dlr.game_reload_map'
     bl_label = 'Reload Map'
@@ -3183,7 +3384,6 @@ class DLR_OT_game_reload_map(bpy.types.Operator):
         return _link is not None and _link.running and _reload is None
 
     def execute(self, context):
-        global _link, _reload
         lk = _link
         name = lk.map_name()
         if not name:
@@ -3196,11 +3396,7 @@ class DLR_OT_game_reload_map(bpy.types.Operator):
         lk.remove_spawned()
         lk.con.send(f'map {name}')
         time.sleep(0.5)
-        lk.stop()
-        _link = None
-        _reload = {'port': lk.port, 'setup': setup, 'launched': lk.launched, 'since': time.time(), 'steady': None,
-                   'last': -1, 'map': name}
-        bpy.app.timers.register(_reload_poll, first_interval=1.0)
+        reconnect_after_load(lk, name, setup)
         return {'FINISHED'}
 
 
@@ -3441,9 +3637,10 @@ class DLR_PT_game(bpy.types.Panel):
             row.operator(DLR_OT_game_reload_map.bl_idname, text='', icon='FILE_REFRESH')
             if lk.needs_reload:
                 col.operator(DLR_OT_game_reload_map.bl_idname, icon='FILE_REFRESH')
-            if lk.poses:
+            if lk.poses and lk.replay is None:  # a replay's clock follows the timeline
                 col.operator(DLR_OT_game_pause.bl_idname, text='Resume Game' if lk.paused else 'Pause Game',
                              icon='PLAY' if lk.paused else 'PAUSE', depress=lk.paused)
+            if lk.poses:
                 arm = puppet_armature(context.active_object)
                 if arm is not None and arm.name in lk.declined:
                     col.operator(DLR_OT_game_pose_rig.bl_idname, icon='ARMATURE_DATA')
@@ -3465,8 +3662,9 @@ class DLR_PT_game(bpy.types.Panel):
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
-                col.operator('dlr.game_model_browser', icon='ADD')
-                col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
+                if lk.replay is None:  # a demo spawns nothing
+                    col.operator('dlr.game_model_browser', icon='ADD')
+                    col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
             row = uitext.buttons(context, col, DLR_OT_game_disconnect.bl_label,
                                  *([DLR_OT_game_quit.bl_label] if _session else []))

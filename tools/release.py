@@ -103,6 +103,13 @@ def addon():
     os.makedirs(os.path.join(stage, 'native'))
     shutil.copy(bridge, os.path.join(stage, 'native'))
     shutil.copy(os.path.join(ROOT, 'native', 'dlr_bridge', 'LICENSE-dolly.txt'), os.path.join(stage, 'native'))
+    # the replay parser (addon/replay.py): both builds in every zip, they are small and Blender splits only wheels
+    for platform, exe in (('linux-x64', 'dlr_demo'), ('windows-x64', 'dlr_demo.exe')):
+        tool = os.path.join(ROOT, 'native', 'dlr_demo', 'build', platform, exe)
+        if not os.path.exists(tool):
+            sys.exit(f'{os.path.relpath(tool, ROOT)} missing: run native/dlr_demo/build.sh')
+        shutil.copy(tool, os.path.join(stage, 'native'))
+    shutil.copy(os.path.join(ROOT, 'native', 'dlr_demo', 'LICENSE-boon.txt'), os.path.join(stage, 'native'))
     shutil.copy(os.path.join(ROOT, 'heroes.json'), stage)
     shutil.copy(os.path.join(ROOT, 'LICENSE'), stage)
     shutil.copytree(os.path.join(ROOT, 'rigdata'), os.path.join(stage, 'rigdata'))
