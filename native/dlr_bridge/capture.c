@@ -8,8 +8,6 @@
 // Depth: the scene depth (D24S8/D32S8 at render size) is copied where the game itself copies it (its barrier to
 // TRANSFER_SRC, recorded in the game's command buffer: its layout is only known there), on request, once.
 
-IMPORT HANDLE WINAPI CreateFileMappingW(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *);
-IMPORT void *WINAPI MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, u64);
 IMPORT BOOL WINAPI UnmapViewOfFile(const void *);
 
 #define VK_PRESENT_SRC 1000001002

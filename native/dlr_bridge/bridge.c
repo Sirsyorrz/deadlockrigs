@@ -50,6 +50,8 @@ IMPORT BOOL WINAPI QueryPerformanceCounter(i64 *);
 IMPORT BOOL WINAPI QueryPerformanceFrequency(i64 *);
 IMPORT BOOL WINAPI ReadProcessMemory(HANDLE, const void *, void *, u64, u64 *);
 IMPORT int WINAPI MultiByteToWideChar(u32, DWORD, const char *, int, WCHAR *, int);
+IMPORT HANDLE WINAPI CreateFileMappingW(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *);
+IMPORT void *WINAPI MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, u64);
 
 typedef u64 SOCKET;
 struct sockaddr_in {
@@ -418,7 +420,7 @@ static int resolve_cache(void) {
 #define MODEL_INV_BIND 0x210     // model space inverse bind, 32-byte entries like the pose buffer
 #define BIND_CHUNK 256
 #define MAX_BONES 1024
-#define POSE_SLOTS 8
+#define POSE_SLOTS 32
 
 static int safe_read(uptr address, void *out, u64 size) {
     u64 done = 0;
@@ -457,6 +459,17 @@ static int node_model(uptr node, char *name, u64 size) {
         return 0;
     name[size - 1] = 0;
     return bytes_equal((const u8 *)name, (const u8 *)"models/", 7);
+}
+
+// The node is still entity `index`'s: a demo seek (full update) or a respawn makes the entity anew, and the old
+// node's memory can still read like a model.
+static int node_current(uptr node, u32 index) {
+    uptr owner, identity, instance, scene;
+    u32 handle;
+    return safe_read(node + NODE_OWNER, &owner, 8) && owner && safe_read(owner + ENTITY_IDENTITY, &identity, 8) &&
+           identity && safe_read(identity, &instance, 8) && instance == owner &&
+           safe_read(owner + ENTITY_SCENE_NODE, &scene, 8) && scene == node &&
+           safe_read(identity + IDENTITY_HANDLE, &handle, 4) && (handle & 0x7fff) == index;
 }
 
 static int claimed(uptr node, u32 except) {
@@ -678,12 +691,100 @@ static void __fastcall bounds_hook(uptr object) {
     gBoundsOriginal(object);
 }
 
+// Pose recorder: while on, every player pawn's world-space pose is copied into a ring in a shared file (like the
+// frame file) right after the game builds it, tagged with the clock. The add-on drains it while a demo plays fast.
+#define RECORD_SLOTS 1024
+#define RECORD_HEAD 64
+#define RECORD_ENTRY (32 + MAX_BONES * 32)
+#define GLOBALS_FRAMECOUNT 0x04
+#define GLOBALS_CURTIME 0x30  // CGlobalVarsBase::curtime (float): the interpolated time while drawing
+#define GLOBALS_TICKCOUNT 0x44  // 64 per second; in a demo, demo tick = this - the demo's server_start_tick
+struct RecordEntry {
+    volatile u32 seq;  // claim number + 1 once the entry is complete
+    u32 entity_index, count, framecount;
+    i32 tickcount;
+    float curtime;  // the interpolated time the pose is drawn at
+    u64 mask;
+    float bones[MAX_BONES][8];
+};
+static struct {
+    volatile u32 on;
+    HANDLE file, mapping;
+    u8 *view;
+    WCHAR path[300];
+} gRec;
+
+// The skeleton routine runs many times a frame per entity (bone masks; later calls find the bones built), so an entity
+// is recorded once per drawn time, again only if a full-mask call follows a partial first one.
+#define FULL_MASK 0xfffff
+static float gRecTime[0x8000];
+
+static void record_node(uptr node, u64 mask) {
+    uptr owner, vtable, identity, globals, bones;
+    u32 handle, count;
+    i32 tickcount = -1;
+    float curtime = -1;
+    if (!safe_read(node + NODE_OWNER, &owner, 8) || !owner || !safe_read(owner, &vtable, 8) || vtable != gPawnVtable ||
+        !safe_read(owner + ENTITY_IDENTITY, &identity, 8) || !safe_read(identity + IDENTITY_HANDLE, &handle, 4) ||
+        !gClientGlobals || !safe_read(gClientGlobals, &globals, 8) || !globals ||
+        !safe_read(globals + GLOBALS_TICKCOUNT, &tickcount, 4) || !safe_read(globals + GLOBALS_CURTIME, &curtime, 4))
+        return;
+    // the skeleton is set up several times a frame for different bone sets: the first full one is the drawn pose
+    u32 index = handle & 0x7fff;
+    if ((mask & FULL_MASK) != FULL_MASK || gRecTime[index] == curtime)
+        return;
+    if (!safe_read(node + NODE_MODEL_STATE + STATE_BONES, &bones, 8) || !bones ||
+        !safe_read(node + NODE_MODEL_STATE + STATE_BONE_COUNT, &count, 4) || !count || count > MAX_BONES)
+        return;
+    gRecTime[index] = curtime;
+    u32 claim = __atomic_fetch_add((volatile u32 *)(gRec.view + 8), 1, __ATOMIC_ACQ_REL);
+    struct RecordEntry *e = (struct RecordEntry *)(gRec.view + RECORD_HEAD + (u64)RECORD_ENTRY * (claim % RECORD_SLOTS));
+    __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
+    e->entity_index = index;
+    e->count = count;
+    e->tickcount = tickcount;
+    e->curtime = curtime;
+    e->framecount = 0;
+    safe_read(globals + GLOBALS_FRAMECOUNT, &e->framecount, 4);
+    e->mask = mask;
+    memcpy(e->bones, (const void *)bones, count * 32);
+    __atomic_store_n(&e->seq, claim + 1, __ATOMIC_RELEASE);
+}
+
+// Net thread: maps the ring the first time (path: Windows path, UTF-8). 0 on failure.
+static int record_map(const char *path) {
+    if (gRec.view)
+        return 1;
+    if (MultiByteToWideChar(65001, 0, path, -1, gRec.path, 300) <= 0)
+        return 0;
+    u64 size = RECORD_HEAD + (u64)RECORD_ENTRY * RECORD_SLOTS;
+    gRec.file = CreateFileW(gRec.path, 0xC0000000, 7, 0, 4, 0x80, 0);
+    if (gRec.file == (HANDLE)-1) {
+        gRec.file = 0;
+        return 0;
+    }
+    gRec.mapping = CreateFileMappingW(gRec.file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);
+    u8 *view = gRec.mapping ? MapViewOfFile(gRec.mapping, 2, 0, 0, size) : 0;
+    if (!view)
+        return 0;
+    memcpy(view, "DLRR", 4);
+    *(u32 *)(view + 4) = 1;
+    *(volatile u32 *)(view + 8) = 0;
+    *(u32 *)(view + 12) = RECORD_SLOTS;
+    *(u32 *)(view + 16) = RECORD_ENTRY;
+    *(u32 *)(view + 20) = MAX_BONES;
+    __atomic_store_n(&gRec.view, view, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
     u64 result = gSkeletonOriginal(node, mask, r8, r9);
     i64 now;
     QueryPerformanceCounter(&now);
     if (now - gLastPacket <= RELEASE_AFTER * gFrequency)
         pose_node(node);
+    if (gRec.on && gRec.view)
+        record_node(node, mask);
     return result;
 }
 
@@ -756,8 +857,6 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 // Frozen time still creeps on by more than frames x FROZEN_STEP: ~0.08 s a second uncapped, ~0.013 at 60 fps. A step
 // takes the creep off, as long as it stays below the step (a long EEVEE frame in between).
 #define FROZEN_FPS 60
-#define GLOBALS_CURTIME 0x30  // CGlobalVarsBase::curtime (float)
-#define GLOBALS_TICKCOUNT 0x44  // 64 per second; in a demo, demo tick = this - the demo's server_start_tick
 static const u8 kCvarSetPrologue[16] = {0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4c,
                                         0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41};
 struct CvarRef {
@@ -778,8 +877,12 @@ static CvarFindFn gCvarFind;
 static CvarDataFn gCvarData;
 
 // Requested by the net thread, carried out by the main thread in setup_hook.
-static volatile u32 gTimeFrozen, gStepRequest;
+static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute;
 static volatile float gStepSeconds;
+static volatile double gStepTarget;  // absolute steps: the game time to reach
+static volatile float gRunSeconds;   // run mode: every frame advances exactly this much (recording a demo)
+#define RUN_FPS 1000
+static int gRunning;
 static struct {
     char magic[4];  // "DLRT"
     u32 available, frozen, step_done;
@@ -896,14 +999,41 @@ static void update_time(int talking) {
         gTime.frozen = 0;
         gStepping = 0;
         gTime.step_done = gStepRequest;
+    }
+    // Run mode: frozen, but each frame moves on by exactly gRunSeconds, without the frame cap.
+    int run = frozen && gRunSeconds > 0 && gTime.frozen;
+    if (run && !gRunning) {
+        if (gFpsMax.ref.data)
+            cvar_set(&gFpsMax, RUN_FPS);
+        gRunning = 1;
+        gStepping = 0;
+    } else if (!run && gRunning) {
+        gRunning = 0;
+        if (frozen) {
+            framerate_set(FROZEN_STEP);
+            if (gFpsMax.ref.data && (gFpsMaxBefore <= 0 || gFpsMaxBefore > FROZEN_FPS))
+                cvar_set(&gFpsMax, FROZEN_FPS);
+        }
+    }
+    // host_framerate applies a frame late, so steering by the clock oscillates: a constant step keeps the frames
+    // on the grid the absolute seek before it started on.
+    if (run) {
+        // the first run frame lands on the absolute time given with it (frozen frames before it crept on)
+        double first, now;
+        if (gStepAbsolute && game_time(&now) && (first = gStepTarget - now) >= FROZEN_STEP && first < 1)
+            framerate_set(first);
+        else
+            framerate_set(gRunSeconds);
+        gStepAbsolute = 0;
+        gTime.step_done = gStepRequest;
     } else if (frozen && gStepping) {
         framerate_set(FROZEN_STEP);
         gStepping = 0;
         gTime.step_done = gStepRequest;
     } else if (frozen && gStepRequest != gTime.step_done) {
         double seconds = gStepSeconds, now;
-        if (gTimeTarget >= 0 && game_time(&now)) {
-            gTimeTarget += gStepSeconds;
+        if (game_time(&now) && (gStepAbsolute || gTimeTarget >= 0)) {
+            gTimeTarget = gStepAbsolute ? gStepTarget : gTimeTarget + gStepSeconds;
             seconds = gTimeTarget - now;
         }
         framerate_set(seconds < FROZEN_STEP ? FROZEN_STEP : seconds > 1 ? 1 : seconds);
@@ -1183,11 +1313,22 @@ static DWORD WINAPI net_thread(void *arg) {
         i64 now;
         QueryPerformanceCounter(&now);
         gLastPacket = now;
-        if (n == 16 && bytes_equal(packet, (const u8 *)"DLRT", 4)) {
-            // frozen u32, step request u32 (a new value = advance once), step seconds f32 -> gTime
+        if ((n == 16 || n == 28) && bytes_equal(packet, (const u8 *)"DLRT", 4)) {
+            // frozen u32, step request u32 (a new value = advance once), step seconds f32 [, flags u32 (1: step to
+            // the absolute game time f64 that follows, 2: run, every frame advances `seconds`), f64] -> gTime
             float seconds = *(const float *)(packet + 12);
-            if (seconds > 0 && seconds < 1)
-                gStepSeconds = seconds;
+            u32 flags = n == 28 ? *(const u32 *)(packet + 16) : 0;
+            if (flags & 1) {
+                gStepTarget = *(const double *)(packet + 20);
+                gStepAbsolute = 1;
+            } else {
+                // polls for the same step don't cancel its absolute target before the game got to it
+                if (*(const u32 *)(packet + 8) != gStepRequest)
+                    gStepAbsolute = 0;
+                if (seconds > 0 && seconds < 1)
+                    gStepSeconds = seconds;
+            }
+            gRunSeconds = (flags & 2) && seconds > 0 && seconds < 1 ? seconds : 0;
             gStepRequest = *(const u32 *)(packet + 8);
             gTimeFrozen = *(const u32 *)(packet + 4);
             sendto(s, (const char *)&gTime, sizeof(gTime), 0, &from, from_len);
@@ -1231,6 +1372,16 @@ static DWORD WINAPI net_thread(void *arg) {
                 __atomic_store_n(&gJitRequest, request, __ATOMIC_RELEASE);
             }
             sendto(s, (const char *)&gJit, sizeof(gJit), 0, &from, from_len);
+            continue;
+        }
+        if (n == 264 && bytes_equal(packet, (const u8 *)"DLRR", 4)) {
+            // on u32, ring file path (Windows path, UTF-8)[256] -> "DLRR", on, mapped, records claimed so far
+            packet[263] = 0;
+            u32 on = *(const u32 *)(packet + 4), mapped = record_map((const char *)packet + 8);
+            gRec.on = on && mapped;
+            u32 reply[4] = {0, gRec.on, mapped, gRec.view ? *(volatile u32 *)(gRec.view + 8) : 0};
+            memcpy(reply, "DLRR", 4);
+            sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
             continue;
         }
         if ((n == 68 || n == 72) && bytes_equal(packet, (const u8 *)"DLRL", 4)) {
@@ -1326,8 +1477,8 @@ static DWORD WINAPI net_thread(void *arg) {
                 uptr node = slot->node;
                 u32 index = slot->entity_index;
                 char name[128];
-                if (!node || (wanted && wanted != index) || !node_model(node, name, sizeof(name)) ||
-                    !contains(name, model))
+                if (!node || (wanted && wanted != index) || !node_current(node, index) ||
+                    !node_model(node, name, sizeof(name)) || !contains(name, model))
                     node = find_entity(model, wanted, slot_index, &index);
                 __atomic_fetch_add(&slot->lock, 1, __ATOMIC_ACQ_REL);
                 slot->node = node;
