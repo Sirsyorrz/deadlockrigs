@@ -466,10 +466,13 @@ static int claimed(uptr node, u32 except) {
     return 0;
 }
 
-// Calls visit(context, node, index, model name) for every non-player entity with a model.
+// Calls visit(context, node, index, model name) for every entity with a model. Player pawns: the local one is left
+// out unless asked for by index (hiding it from shots), but in a demo every hero is one.
+#define PAWNS_SKIP 0
+#define PAWNS_WITH 1
+#define PAWNS_ONLY 2
 typedef int (*Visit)(void *, uptr, u32, const char *);
-// The local player's pawn is left out unless asked for by index (hiding it from shots).
-static void walk_entities(Visit visit, void *context, int with_pawn) {
+static void walk_entities(Visit visit, void *context, int pawns) {
     uptr list;
     if (!gEntityList || !safe_read(gEntityList, &list, 8) || !list)
         return;
@@ -483,7 +486,8 @@ static void walk_entities(Visit visit, void *context, int with_pawn) {
             char name[128];
             if (!safe_read(identity, &instance, 8) || !instance ||
                 !safe_read(instance + ENTITY_IDENTITY, &backlink, 8) || backlink != identity ||
-                !safe_read(instance, &vtable, 8) || (!with_pawn && vtable == gPawnVtable) ||
+                !safe_read(instance, &vtable, 8) || (pawns == PAWNS_SKIP && vtable == gPawnVtable) ||
+                (pawns == PAWNS_ONLY && vtable != gPawnVtable) ||
                 !safe_read(instance + ENTITY_SCENE_NODE, &node, 8) || !node ||
                 !safe_read(node + NODE_OWNER, &owner, 8) || owner != instance ||
                 !safe_read(identity + IDENTITY_HANDLE, &handle, 4) || !node_model(node, name, sizeof(name)))
@@ -512,12 +516,12 @@ static int find_visit(void *context, uptr node, u32 index, const char *name) {
 // Wanted entity index, or 0 for the newest unclaimed non-player entity whose model path contains `model`.
 static uptr find_entity(const char *model, u32 wanted, u32 slot, u32 *index_out) {
     struct Find f = {model, wanted, slot, 0, 0};
-    walk_entities(find_visit, &f, wanted != 0);
+    walk_entities(find_visit, &f, wanted ? PAWNS_WITH : PAWNS_SKIP);
     *index_out = f.best_index;
     return f.best;
 }
 
-#define LIST_MAX 256
+#define LIST_MAX 4096  // Midtown in a demo has ~2800 model entities
 struct List {
     const char *model;
     u32 count;
@@ -529,6 +533,32 @@ static int list_visit(void *context, uptr node, u32 index, const char *name) {
     (void)node;
     if (contains(name, l->model) && l->count < LIST_MAX)
         l->indices[l->count++] = index;
+    return 0;
+}
+
+#define PAWN_MAX 64
+#define NODE_ABS_ANGLES 0xd4  // CGameSceneNode::m_angAbsRotation
+struct PawnState {
+    u32 index;
+    float origin[3], angles[3];
+    char model[100];
+};
+struct Pawns {
+    u32 count;
+    struct PawnState pawns[PAWN_MAX];
+};
+
+static int pawn_visit(void *context, uptr node, u32 index, const char *name) {
+    struct Pawns *p = context;
+    if (p->count >= PAWN_MAX)
+        return 1;
+    struct PawnState *s = &p->pawns[p->count];
+    if (!safe_read(node + NODE_ABS_ORIGIN, s->origin, 12) || !safe_read(node + NODE_ABS_ANGLES, s->angles, 12))
+        return 0;
+    s->index = index;
+    memcpy(s->model, name, sizeof(s->model) - 1);
+    s->model[sizeof(s->model) - 1] = 0;
+    p->count++;
     return 0;
 }
 
@@ -727,6 +757,7 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 // takes the creep off, as long as it stays below the step (a long EEVEE frame in between).
 #define FROZEN_FPS 60
 #define GLOBALS_CURTIME 0x30  // CGlobalVarsBase::curtime (float)
+#define GLOBALS_TICKCOUNT 0x44  // 64 per second; in a demo, demo tick = this - the demo's server_start_tick
 static const u8 kCvarSetPrologue[16] = {0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4c,
                                         0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41};
 struct CvarRef {
@@ -1202,20 +1233,42 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gJit, sizeof(gJit), 0, &from, from_len);
             continue;
         }
-        if (n == 68 && bytes_equal(packet, (const u8 *)"DLRL", 4)) {
-            // model substring[64] -> "DLRL", count, entity indices (all with a model when the substring is empty)
+        if ((n == 68 || n == 72) && bytes_equal(packet, (const u8 *)"DLRL", 4)) {
+            // model substring[64] [, flags: 1 = with player pawns] -> "DLRL", count, entity indices (all with a
+            // model when the substring is empty)
             static struct List list;
             char model[64];
             memcpy(model, packet + 4, 64);
             model[63] = 0;
             list.model = model;
             list.count = 0;
-            walk_entities(list_visit, &list, 0);
+            walk_entities(list_visit, &list, n == 72 && (*(const u32 *)(packet + 68) & 1) ? PAWNS_WITH : PAWNS_SKIP);
             static u8 reply[8 + 4 * LIST_MAX];
             memcpy(reply, "DLRL", 4);
             memcpy(reply + 4, &list.count, 4);
             memcpy(reply + 8, list.indices, 4 * list.count);
             sendto(s, (const char *)reply, 8 + 4 * list.count, 0, &from, from_len);
+            continue;
+        }
+        if (n == 4 && bytes_equal(packet, (const u8 *)"DLRS", 4)) {
+            // -> "DLRS", tickcount, curtime, count, count x (index, origin, angles, model[100]) of every player pawn
+            static struct {
+                char magic[4];
+                i32 tickcount;
+                float curtime;
+                struct Pawns p;
+            } state;
+            uptr globals;
+            memcpy(state.magic, "DLRS", 4);
+            state.tickcount = -1;
+            state.curtime = -1;
+            if (gClientGlobals && safe_read(gClientGlobals, &globals, 8) && globals) {
+                safe_read(globals + GLOBALS_TICKCOUNT, &state.tickcount, 4);
+                safe_read(globals + GLOBALS_CURTIME, &state.curtime, 4);
+            }
+            state.p.count = 0;
+            walk_entities(pawn_visit, &state.p, PAWNS_ONLY);
+            sendto(s, (const char *)&state, 16 + sizeof(struct PawnState) * state.p.count, 0, &from, from_len);
             continue;
         }
         if (n == 12 && bytes_equal(packet, (const u8 *)"DLRB", 4)) {

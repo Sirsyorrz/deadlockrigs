@@ -66,6 +66,8 @@ _POSE_REPLY = struct.Struct('<4sIII3f96s')
 _BIND_HEAD = struct.Struct('<4sIII')
 _BIND_BONE = struct.Struct('<8fi60s')
 _TIME_REPLY = struct.Struct('<4sIIId')
+_PAWNS_HEAD = struct.Struct('<ifI')
+_PAWN_STATE = struct.Struct('<I3f3f100s')
 
 
 def _time_state(data):
@@ -396,11 +398,24 @@ class PoseChannel:
         data = self._exchange(struct.pack('<4sIIf', b'DLRT', 1 if frozen else 0, step, seconds))
         return _time_state(data)
 
-    def entities(self, model):
-        """Indices of the game's entities whose model path contains `model`."""
-        data = self._exchange(b'DLRL' + model.encode()[:63].ljust(64, b'\0'))
+    def entities(self, model, pawns=False):
+        """Indices of the game's entities whose model path contains `model`. pawns: also player pawns (in a demo
+        every hero is one)."""
+        packet = b'DLRL' + model.encode()[:63].ljust(64, b'\0')
+        data = self._exchange(packet + struct.pack('<I', 1) if pawns else packet)
         count = struct.unpack_from('<I', data, 4)[0]
         return set(struct.unpack_from(f'<{count}I', data, 8))
+
+    def pawns(self):
+        """The game's tick count and every player pawn's entity index, origin, angles (pitch yaw roll) and model."""
+        data = self._exchange(b'DLRS')
+        tickcount, curtime, count = _PAWNS_HEAD.unpack_from(data, 4)
+        pawns = []
+        for i in range(count):
+            f = _PAWN_STATE.unpack_from(data, 4 + _PAWNS_HEAD.size + i * _PAWN_STATE.size)
+            pawns.append({'entity': f[0], 'origin': f[1:4], 'angles': f[4:7],
+                          'model': f[7].split(b'\0')[0].decode(errors='replace')})
+        return {'tickcount': tickcount, 'curtime': curtime, 'pawns': pawns}
 
     def skeleton(self, slot):
         """Bone names, parents and inverse binds (game model space) of the slot's model."""
