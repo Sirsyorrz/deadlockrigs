@@ -29,8 +29,14 @@ BRIDGE_DLLS = (os.path.join(HERE, 'native', 'dlr_bridge.dll'),
 # the HUD, so no cvar hides them. The session mounts a copy of their stylesheet with every entry kept invisible.
 # Same-length edit of the compiled file: offsets and block sizes stay valid. It has to be packed: the engine searches
 # every path's pak01 VPK before any loose folder, so a loose copy in the overlay never wins over citadel's VPK.
-CLIENT_STATUS_CSS = 'panorama/styles/citadel_client_status.vcss_c'
-CLIENT_STATUS_EDIT = (b'.StatusEntry.ShowStatus{opacity: 1.0;}', b'.StatusEntry.ShowStatus{opacity: 0.0;}')
+# The "MATCH / SERVER CPU" debug stats bottom right (replays, offline matches) go the same way.
+OVERLAY_STYLE_EDITS = (
+    ('panorama/styles/citadel_client_status.vcss_c',
+     b'.StatusEntry.ShowStatus{opacity: 1.0;}', b'.StatusEntry.ShowStatus{opacity: 0.0;}'),
+    ('panorama/styles/citadel_hud_and_db_overlay.vcss_c',
+     b'#ClientServerDebugStats{horizontal-align: right;vertical-align: bottom;margin: 0px 10px 5px 0px;',
+     b'#ClientServerDebugStats{horizontal-align: right;vertical-align: bottom;opacity: 0.0;            '),
+)
 # Launch to console: ~60 s, plus a stall of ~95 s that some launches sit through after "Game started".
 READY_DRAWING = 8.0  # seconds of steady drawing before the first console client
 CONSOLE_TIMEOUT = 300
@@ -346,21 +352,26 @@ class Session:
         return os.path.join(self.game, *OVERLAY.split('/'), 'pak01_dir.vpk')
 
     def hide_client_status(self):
-        """Mount the client status stylesheet with its entries invisible. Skipped (logged) when the game's copy no
-        longer has the rule: the watermark then shows, nothing else changes."""
-        try:
-            data = vpk_read(os.path.join(self.game, 'citadel', 'pak01_dir.vpk'), CLIENT_STATUS_CSS)
-        except (OSError, ValueError, struct.error) as error:
-            log(f'client status style not read: {error}')
+        """Mount the overlay stylesheets with the watermark, status notes and debug stats invisible. A stylesheet
+        whose rule the game no longer has is left out (logged): that text then shows, nothing else changes."""
+        files = {}
+        for path, old, new in OVERLAY_STYLE_EDITS:
+            assert len(old) == len(new)
+            try:
+                data = vpk_read(os.path.join(self.game, 'citadel', 'pak01_dir.vpk'), path)
+            except (OSError, ValueError, struct.error) as error:
+                log(f'{path} not read: {error}')
+                continue
+            if data is None or data.count(old) != 1:
+                log(f'{path}: rule not found, it stays visible')
+                continue
+            files[path] = data.replace(old, new)
+        if not files:
             return
-        old, new = CLIENT_STATUS_EDIT
-        if data is None or data.count(old) != 1:
-            log('client status style: rule not found, the watermark stays')
-            return
         try:
-            vpk_write(self.client_status_path(), {CLIENT_STATUS_CSS: data.replace(old, new)})
+            vpk_write(self.client_status_path(), files)
         except OSError as error:
-            log(f'client status style not written: {error}')
+            log(f'overlay styles not written: {error}')
 
     # launch ---------------------------------------------------------------------------------------------------
     def args(self):
