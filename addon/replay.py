@@ -1,5 +1,5 @@
 """Replays: a Deadlock demo (.dem) playing in the connected game with Blender's timeline as its clock, and Crop,
-which records every chosen hero's pose for the scene's frame range and bakes it onto their rigs.
+which records every chosen hero's pose from In to Out (the preview range) and bakes it onto their rigs.
 
 Frame f of the timeline shows demo tick f * 64 / fps. The game draws entities INTERP_TICKS behind its clock, so the
 game time (client curtime) that shows tick T is (T + server_start_tick + INTERP_TICKS) / 64."""
@@ -43,6 +43,13 @@ LOAD_TIMEOUT = 180.0
 # frames a second under which the game counts as minimised (a frozen clock draws up to 60)
 SLOW_VIEWS = 25
 SLOW_NOTE = 'the game window is minimised, which slows the game down: restore it (it can stay behind Blender)'
+# while the timeline plays, the demo runs on its own clock; it is put back on the timeline's frame when they drift
+# this far apart (game seconds)
+PLAY_DRIFT = 0.5
+# Crop runs the game through every frame: longer ranges take minutes and gigabytes
+CROP_MAX_SECONDS = 600
+FOCUS_HEIGHT = 1.0  # Go to Hero looks at this far above the hero's feet (m)
+FOCUS_DISTANCE = 5.0
 HERE = os.path.dirname(__file__)
 
 
@@ -146,6 +153,13 @@ def fps(scene):
     return scene.render.fps / scene.render.fps_base
 
 
+def crop_range(scene):
+    """The frames Crop bakes: the preview range (In / Out) when it is on, else the scene's."""
+    if scene.use_preview_range:
+        return scene.frame_preview_start, scene.frame_preview_end
+    return scene.frame_start, scene.frame_end
+
+
 def rig_path(slug):
     from . import rig_path as path
     return path(slug)
@@ -174,9 +188,11 @@ _seek = {'want': None, 'thread': None, 'busy': False}
 _seek_lock = threading.Lock()
 
 
-def request_seek(frame, rate):
+def request_seek(frame, rate, play=False):
+    """Show the frame in the game. play: then let the demo run on in real time (the timeline is playing)."""
     with _seek_lock:
-        _seek['want'] = (frame, rate)
+        _seek['want'] = (frame, rate, play)
+        _seek['busy'] = True
         if _seek['thread'] is None or not _seek['thread'].is_alive():
             _seek['thread'] = threading.Thread(target=_seek_loop, daemon=True)
             _seek['thread'].start()
@@ -194,35 +210,84 @@ def _seek_loop():
         lk = gamerender._link
         if lk is None or lk.replay is None or not lk.running or not lk.poses:
             continue
+        frame, rate, play = want
         try:
-            lk.replay_seek(lk.replay.game_time(*want), exact=False)
+            lk.replay_seek(lk.replay.game_time(frame, rate), exact=False, hold=not play)
+            if play and lk.replay_playing:
+                lk.poses.time(False, lk.time_step)
         except OSError as error:
             lk.error = f'replay: {error}'
         except AttributeError:
             pass  # disconnected meanwhile
 
 
+def _live(scene):
+    lk = gamerender._link
+    if (lk is None or lk.replay is None or not lk.running or not lk.poses or not scene.dlr_replay_live
+            or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
+        return None
+    return lk
+
+
 @bpy.app.handlers.persistent
 def _frame_changed(scene, _depsgraph=None):
-    lk = gamerender._link
-    if (lk is None or lk.replay is None or not lk.running or not scene.dlr_replay_live
-            or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
+    lk = _live(scene)
+    if lk is None:
         return
-    request_seek(scene.frame_current + scene.frame_subframe, fps(scene))
+    frame, rate = scene.frame_current + scene.frame_subframe, fps(scene)
+    if not lk.replay_playing:
+        request_seek(frame, rate)
+        return
+    # playing: the demo keeps its own time; only a drift (a jump, a loop, Blender falling behind) seeks
+    if _seek['busy']:
+        return
+    try:
+        now = lk.poses.time(False, lk.time_step)['game_time']
+    except OSError:
+        return
+    if abs(now - lk.replay.game_time(frame, rate)) > PLAY_DRIFT:
+        request_seek(frame, rate, play=True)
+
+
+@bpy.app.handlers.persistent
+def _playback_started(scene, _depsgraph=None):
+    lk = _live(scene)
+    if lk is not None:
+        lk.replay_playing = True
+        request_seek(scene.frame_current, fps(scene), play=True)
+
+
+@bpy.app.handlers.persistent
+def _playback_stopped(scene, _depsgraph=None):
+    lk = gamerender._link
+    if lk is None or not lk.replay_playing:
+        return
+    lk.replay_playing = False
+    if _live(scene) is not None:
+        request_seek(scene.frame_current, fps(scene))
 
 
 def _attach(lk, path, info):
     """The game plays the demo: the timeline drives it from now on."""
     lk.replay = Replay(path, info)
     lk.paused = True
+    lk.replay_playing = False
+    lk.replay_stale.clear()
+    lk.demo_paused = None
+    lk.demo_hold(True)
     lk._hold_clock()
     scene = bpy.context.scene
+    rate = fps(scene)
+    # the timeline spans the match; Crop takes the preview range (In / Out)
+    scene.frame_start = 0
+    scene.frame_end = max(1, int((info['ticks'] - TICK_RATE) * rate / TICK_RATE))
     players = scene.dlr_replay_players
     players.clear()
     try:
         models = {p['entity']: p['model'] for p in lk.poses.pawns()['pawns']}
     except OSError:
         models = {}
+    lk.replay_models = set(models.values())
     for p in sorted(info['players'], key=lambda p: (p['team'], p['name'] or '')):
         if not p.get('pawn') or not p.get('hero_id'):
             continue  # spectators, casters
@@ -234,7 +299,9 @@ def _attach(lk, path, info):
         item.slug = hero['slug'] if hero else ''
         item.hero = hero['name'] if hero else f'hero {p["hero_id"]}'
         item.rigged = item.bake = bool(item.slug) and os.path.exists(rig_path(item.slug))
-    request_seek(scene.frame_current, fps(scene))
+    if not scene.frame_start <= scene.frame_current <= scene.frame_end:
+        scene.frame_current = scene.frame_start
+    request_seek(scene.frame_current, rate)
 
 
 _loading = {}
@@ -300,6 +367,109 @@ class DLR_OT_replay_play(bpy.types.Operator):
         _load_error[0] = ''
         _loading.update({'path': path, 'info': info, 'since': time.time()})
         bpy.app.timers.register(_load_poll, first_interval=2.0)
+        return {'FINISHED'}
+
+
+def replays_dir():
+    """The game's own replay folder (citadel/replays), or None."""
+    game = gamerender.game_dir()
+    path = os.path.join(game, 'citadel', 'replays') if game else ''
+    return path if os.path.isdir(path) else None
+
+
+class DLR_OT_replay_browse(bpy.types.Operator):
+    bl_idname = 'dlr.replay_browse'
+    bl_label = 'Choose Replay'
+    bl_description = 'Pick a replay (.dem); opens in the game\'s replay folder'
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default='*.dem', options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        current = bpy.path.abspath(context.scene.dlr_replay_path)
+        folder = os.path.dirname(current) if os.path.isfile(current) else replays_dir()
+        if folder:
+            self.filepath = os.path.join(folder, os.path.basename(current) if os.path.isfile(current) else '')
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        context.scene.dlr_replay_path = self.filepath
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_mark(bpy.types.Operator):
+    bl_idname = 'dlr.replay_mark'
+    bl_label = 'Set In'
+    bl_description = 'Crop starts (In) or ends (Out) at the current frame (the timeline\'s preview range)'
+
+    out: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return 'Crop ends at the current frame' if properties.out else 'Crop starts at the current frame'
+
+    def execute(self, context):
+        scene = context.scene
+        first, last = crop_range(scene)
+        frame = scene.frame_current
+        if self.out:
+            first, last = min(first, frame), frame
+        else:
+            first, last = frame, max(last, frame)
+        if not scene.use_preview_range:
+            # the other end of a fresh range: a minute away rather than the match's other end
+            minute = int(60 * fps(scene))
+            first, last = (frame - minute, frame) if self.out else (frame, frame + minute)
+            first, last = max(first, scene.frame_start), min(last, scene.frame_end)
+        scene.use_preview_range = True
+        scene.frame_preview_start, scene.frame_preview_end = first, last
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_focus(bpy.types.Operator):
+    bl_idname = 'dlr.replay_focus'
+    bl_label = 'Go to Hero'
+    bl_description = ('Move the view to this hero (the camera when you look through it), and select their rig if '
+                      'there is one')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    entity: bpy.props.IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        lk = gamerender._link
+        return lk is not None and lk.replay is not None and lk.poses is not None
+
+    def execute(self, context):
+        from mathutils import Vector
+        lk = gamerender._link
+        try:
+            pawn = next((p for p in lk.poses.pawns()['pawns'] if p['entity'] == self.entity), None)
+        except OSError as error:
+            self.report({'ERROR'}, f'The game did not answer: {error}')
+            return {'CANCELLED'}
+        if pawn is None:
+            self.report({'WARNING'}, 'That hero is not in the game right now')
+            return {'CANCELLED'}
+        target = gamerender.BLENDER_FROM_GAME @ Vector(pawn['origin']) + Vector((0.0, 0.0, FOCUS_HEIGHT))
+        scene = context.scene
+        space = context.space_data if context.space_data and context.space_data.type == 'VIEW_3D' else None
+        rv3d = space.region_3d if space else None
+        if rv3d is not None and rv3d.view_perspective == 'CAMERA' and scene.camera:
+            cam = scene.camera
+            forward = cam.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))
+            cam.location = target - forward.normalized() * FOCUS_DISTANCE
+        elif rv3d is not None:
+            rv3d.view_location = target
+            rv3d.view_distance = FOCUS_DISTANCE
+        arm = next((o for o in scene.objects if o.type == 'ARMATURE' and o.get('dlr_replay_entity') == self.entity
+                    and o.get('dlr_replay_path') == lk.replay.path), None)
+        if arm is not None and arm.visible_get() and context.mode == 'OBJECT':
+            for o in context.selected_objects:
+                o.select_set(False)
+            arm.select_set(True)
+            context.view_layer.objects.active = arm
         return {'FINISHED'}
 
 
@@ -707,14 +877,14 @@ _SKELETONS = {}  # game model -> (bone names, inverse binds)
 
 
 class CropJob:
-    """Crop: record the ticked heroes over the scene's frame range while the game runs through it, then bake them
+    """Crop: record the ticked heroes from In to Out (crop_range) while the game runs through it, then bake them
     onto their rigs. start(), then step() until it returns False, then finish()."""
 
     def __init__(self, scene):
         self.scene = scene
         self.lk = gamerender._link
         self.rate = fps(scene)
-        self.first, self.last = scene.frame_start, scene.frame_end
+        self.first, self.last = crop_range(scene)
         self.rigs = {}
         self.recorder = None
         self.started = 0.0
@@ -726,6 +896,8 @@ class CropJob:
         wanted = [p for p in scene.dlr_replay_players if p.bake]
         if not wanted:
             raise ValueError('Tick at least one hero')
+        if (self.last - self.first + 1) / self.rate > CROP_MAX_SECONDS:
+            raise ValueError(f'Set In and Out first: Crop takes at most {CROP_MAX_SECONDS // 60} minutes at a time')
         for player in wanted:
             if not player.slug:
                 raise ValueError(f'{player.hero} has no rig in this add-on')
@@ -737,6 +909,7 @@ class CropJob:
                 lk.remove_puppet(puppet)
             lk.declined.add(arm.name)
         self.rigs = {e: (arm, None, None, None) for e, arm in arms.items()}
+        lk.replay_playing = False
         if not lk.replay_seek(lk.replay.game_time(self.first - 1, self.rate)):
             raise OSError('the game did not get to the first frame')
         bones = {}
@@ -753,6 +926,8 @@ class CropJob:
         self.recorder = Recorder(lk, bones, self.first, self.last, self.rate)
         self.recorder.start_claim = claimed
         self.recorder.start()
+        # paused until now, the clock is still exactly on the frame before: the run's steps stay on the frames
+        lk.demo_hold(False)
         lk.time_step += 1
         lk.poses.time(True, lk.time_step, 1.0 / self.rate, target=lk.replay.game_time(self.first, self.rate),
                       run=True)
@@ -820,6 +995,7 @@ class CropJob:
                 lk.poses.record(False, '')
             except OSError:
                 pass
+            lk.demo_hold(True)
         if rec:
             rec.join(2.0)
 
@@ -871,7 +1047,7 @@ class CropJob:
 class DLR_OT_replay_crop(bpy.types.Operator):
     bl_idname = 'dlr.replay_crop'
     bl_label = 'Crop to Rigs'
-    bl_description = ('Bake the ticked heroes onto their rigs for the scene\'s frame range: the game runs through '
+    bl_description = ('Bake the ticked heroes onto their rigs from In to Out: the game runs through '
                       'those frames (about 4x real time) while their exact poses are recorded. Crop again to redo')
 
     @classmethod
@@ -940,7 +1116,10 @@ class DLR_PT_game_replay(bpy.types.Panel):
         col = self.layout.column()
         scene = context.scene
         lk = gamerender._link
-        col.prop(scene, 'dlr_replay_path', text='')
+        path = bpy.path.abspath(scene.dlr_replay_path)
+        row = uitext.label(context, col, os.path.basename(path) if path else 'Choose a replay', icon='FILE_MOVIE',
+                           buttons=1)
+        row.operator(DLR_OT_replay_browse.bl_idname, text='', icon='FILEBROWSER')
         if _loading:
             uitext.label(context, col, f'Loading the replay ({time.time() - _loading["since"]:.0f} s)', icon='TIME')
             return
@@ -966,34 +1145,56 @@ class DLR_PT_game_replay(bpy.types.Panel):
             tick = row.row(align=True)
             tick.enabled = p.rigged
             tick.prop(p, 'bake', text='')
-            uitext.label(context, row, f'{p.hero} ({p.player})', boxed=1, buttons=2)
-            row.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
+            name = f'{p.hero} ({p.player})'
+            if uitext.fits(context, name, boxed=1, buttons=2):
+                left = row.row(align=True)
+                left.alignment = 'LEFT'
+                go = left.operator(DLR_OT_replay_focus.bl_idname, text=name, emboss=False)
+            else:
+                uitext.label(context, row, name, boxed=1, buttons=3)
+                go = row.operator(DLR_OT_replay_focus.bl_idname, text='', icon='ZOOM_SELECTED', emboss=False)
+            go.entity = p.entity
+            right = row.row(align=True)
+            right.alignment = 'RIGHT'
+            right.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
         if not any(p.rigged for p in scene.dlr_replay_players):
             uitext.label(context, col, 'Build a rig for one of these heroes to Crop', icon='INFO')
+        row = uitext.buttons(context, col, 'Set In', 'Set Out', align=True)
+        row.operator(DLR_OT_replay_mark.bl_idname, text='Set In', icon='TRIA_RIGHT_BAR').out = False
+        row.operator(DLR_OT_replay_mark.bl_idname, text='Set Out', icon='TRIA_LEFT_BAR').out = True
         col.operator(DLR_OT_replay_crop.bl_idname, icon='ARMATURE_DATA')
-        uitext.label(context, col, f'Crop bakes frames {scene.frame_start} to {scene.frame_end}')
+        first, last = crop_range(scene)
+        length = (last - first + 1) / fps(scene)
+        uitext.label(context, col, f'Crop bakes frames {first} to {last} ({int(length // 60)}:{int(length % 60):02d})')
+        if length > CROP_MAX_SECONDS:
+            uitext.label(context, col, 'Set In and Out for the part to Crop', icon='INFO')
         col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
 
 
-CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_markers, DLR_OT_replay_crop, DLR_PT_game_replay)
+CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_mark, DLR_OT_replay_focus,
+           DLR_OT_replay_markers, DLR_OT_replay_crop, DLR_PT_game_replay)
 
 
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.dlr_replay_path = bpy.props.StringProperty(
-        name='Replay', subtype='FILE_PATH', description='A Deadlock replay (.dem), e.g. from the game\'s '
-                                                        'citadel/replays folder')
+        name='Replay', description='A Deadlock replay (.dem), e.g. from the game\'s citadel/replays folder')
     bpy.types.Scene.dlr_replay_live = bpy.props.BoolProperty(
         name='Timeline Moves the Replay', default=True,
         description='Changing the frame shows that moment of the replay in the game')
     bpy.types.Scene.dlr_replay_players = bpy.props.CollectionProperty(type=DLR_PG_replay_player)
     bpy.app.handlers.frame_change_post.append(_frame_changed)
+    bpy.app.handlers.animation_playback_pre.append(_playback_started)
+    bpy.app.handlers.animation_playback_post.append(_playback_stopped)
 
 
 def unregister():
-    if _frame_changed in bpy.app.handlers.frame_change_post:
-        bpy.app.handlers.frame_change_post.remove(_frame_changed)
+    for handlers, handler in ((bpy.app.handlers.frame_change_post, _frame_changed),
+                              (bpy.app.handlers.animation_playback_pre, _playback_started),
+                              (bpy.app.handlers.animation_playback_post, _playback_stopped)):
+        if handler in handlers:
+            handlers.remove(handler)
     if bpy.app.timers.is_registered(_load_poll):
         bpy.app.timers.unregister(_load_poll)
     del bpy.types.Scene.dlr_replay_players

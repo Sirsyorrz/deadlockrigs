@@ -86,6 +86,8 @@ REPLAY_PREROLL = 1.0
 REPLAY_CREPT = 0.05
 REPLAY_RUN_STEP = 1 / 30
 PAWN_SLOT = POSE_SLOTS - 1  # holds the player's own hero folded away
+STALE_RAGDOLLS = 8
+DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a changed pose  # pose slots a replay may use folding away ragdolls left over from before a seek
 # A puppet's entity follows its pose (the game culls a model by its entity's bounds) once the pose has moved this
 # far, in game units.
 FOLLOW_DISTANCE = 16.0
@@ -1363,6 +1365,11 @@ class Link:
         self.replay = None  # replay.Replay while a demo plays: the timeline picks the game time
         self.seek_lock = threading.Lock()  # renders and the timeline's seek thread both move a replay
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
+        self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
+        self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
+        self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
+        self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
+        self.replay_playing = False  # the timeline plays: the demo runs on its own clock, Blender follows
         self.settle_nudges = 0
         self.frames_error = ''  # why the bridge's frame capture didn't start
         self.pawn_at = None
@@ -1655,7 +1662,7 @@ class Link:
 
     def _free_slot(self):
         used = ({p.slot for p in self.puppets.values()} | {p.slot for p in self.props.values()} | {PAWN_SLOT}
-                | set(self.replay_hidden.values()))
+                | set(self.replay_hidden.values()) | set(self.replay_stale.values()))
         return next((i for i in range(POSE_SLOTS) if i not in used), None)
 
     def _spawn(self, model, override=False, late_for=None, origin=None):
@@ -2080,6 +2087,8 @@ class Link:
             return
         players = getattr(depsgraph.scene, 'dlr_replay_players', ())
         hidden = {p.entity for p in players if p.hide}
+        if hidden != set(self.replay_hidden):
+            self.demo_pulse()
         for entity in set(self.replay_hidden) - hidden:
             self.poses.pose(self.replay_hidden.pop(entity), '', entity=entity, active=False)
         for entity in hidden - set(self.replay_hidden):
@@ -2104,11 +2113,46 @@ class Link:
             self.send_poses(depsgraph)
 
     def _fold_hidden(self):
-        for entity, slot in self.replay_hidden.items():
+        for entity, slot in list(self.replay_hidden.items()) + list(self.replay_stale.items()):
             bound = self.poses.pose(slot, '', entity=entity, active=False)
             if bound and bound['count']:
                 folded = struct.pack('<3ff4f', *bound['origin'], 0.0, 0.0, 0.0, 0.0, 1.0) * bound['count']
                 self.poses.pose(slot, '', folded, bound['count'], entity=entity)
+            elif entity in self.replay_stale:
+                del self.replay_stale[entity]  # gone (ragdolls fade)
+
+    def _ragdolls(self):
+        found = set()
+        for model in self.replay_models:
+            found |= self.poses.entities(model)
+        return found
+
+    def _fold_stale(self, before):
+        """Ragdolls from before a demo_gototick outlive it (a hero that died later in the match lies there, alive
+        again): fold away the ones that were there before it. The seek itself makes the ones it should show anew."""
+        now = self._ragdolls()
+        for entity in [e for e in self.replay_stale if e not in now]:
+            self.poses.pose(self.replay_stale.pop(entity), '', entity=entity, active=False)
+        for entity in sorted((before & now) - set(self.replay_stale)):
+            slot = self._free_slot()
+            if slot is None or len(self.replay_stale) >= STALE_RAGDOLLS:
+                break
+            self.replay_stale[entity] = slot
+
+    def demo_hold(self, paused):
+        """Pause or run the demo itself. A paused demo still seeks (demo_gototick) but clock steps don't move it."""
+        pulsing, self.demo_pulse_until = self.demo_pulse_until, 0.0
+        if (self.demo_paused != paused or (paused and pulsing)) and self.con:
+            self.con.send('demo_pause' if paused else 'demo_resume')
+            self.demo_paused = paused
+
+    def demo_pulse(self):
+        """A paused demo builds no bones, so a pose sent meanwhile isn't drawn: run it a few frames (on the frozen
+        clock: it moves on by well under a millisecond)."""
+        if self.demo_paused and self.con:
+            if not self.demo_pulse_until:
+                self.con.send('demo_resume')
+            self.demo_pulse_until = time.time() + DEMO_PULSE
 
     def replay_rebind(self):
         """After a demo seek: its entities may be new ones, so the slots on them bind again."""
@@ -2205,11 +2249,14 @@ class Link:
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
         data, anchor = puppet.pose(obj, hidden)
         if puppet.replay:
+            changed = data != puppet.last
             puppet.last = data
             try:
                 self.poses.pose(puppet.slot, '', data, len(puppet.bones), entity=puppet.entity)
             except OSError as error:
                 self.error = f'pose: {error}'
+            if changed:
+                self.demo_pulse()
             return True
         commands = puppet.bodygroup_commands(obj)
         if commands:
@@ -2300,12 +2347,16 @@ class Link:
         if not state['available']:
             self.error = 'game clock not available (bridge): effects run in real time during renders'
 
-    def replay_seek(self, target, timeout=20.0, exact=True):
+    def replay_seek(self, target, timeout=20.0, exact=True, hold=True):
         """Show game time `target` (client curtime) of the playing demo on the frozen clock: absolute steps forward,
-        demo_gototick first for jumps back or far ahead. Not exact: a clock that crept on past it a little (a
-        frozen clock still moves ~6 ms a second) counts as there. False if it didn't get there in time."""
+        demo_gototick first for jumps back or far ahead. Not exact: a clock that crept on past it a little counts as
+        there. hold: the demo stays paused there (else it is left running, for a run of the clock to follow). False
+        if it didn't get there in time."""
         with self.seek_lock:
-            return self._replay_seek(target, timeout, exact)
+            try:
+                return self._replay_seek(target, timeout, exact)
+            finally:
+                self.demo_hold(hold)
 
     def _replay_seek(self, target, timeout, exact):
         if not self.poses:
@@ -2324,11 +2375,18 @@ class Link:
                     if time.time() > end:
                         raise
         state = clock()
+        ragdolls = None
         for _attempt in range(3):
             if not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX):
+                if ragdolls is None:
+                    ragdolls = self._ragdolls()
                 state = self._replay_goto(target, clock, end)
+            if state['game_time'] < target - REPLAY_TOLERANCE:
+                self.demo_hold(False)
             state = self._replay_march(target, state, clock, end)
             if abs(state['game_time'] - target) < REPLAY_TOLERANCE:
+                if ragdolls is not None:
+                    self._fold_stale(ragdolls)
                 self.replay_rebind()
                 # the entities move to the new time later in that frame
                 time.sleep(0.05)
@@ -2501,6 +2559,8 @@ class Link:
         Also freezes a paused game again once entities have streamed in."""
         last = 0.0
         while self.running:
+            if self.demo_pulse_until and time.time() > self.demo_pulse_until:
+                self.demo_hold(True)
             if self.thawed_until and time.time() > self.thawed_until:
                 self.thawed_until = 0.0
                 if self.render_frame is None:
