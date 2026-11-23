@@ -1367,6 +1367,7 @@ class Link:
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
+        self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
         self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
         self.replay_playing = False  # the timeline plays: the demo runs on its own clock, Blender follows
@@ -2347,23 +2348,27 @@ class Link:
         if not state['available']:
             self.error = 'game clock not available (bridge): effects run in real time during renders'
 
-    def replay_seek(self, target, timeout=20.0, exact=True, hold=True):
+    def replay_seek(self, target, timeout=20.0, exact=True, hold=True, quick=False):
         """Show game time `target` (client curtime) of the playing demo on the frozen clock: absolute steps forward,
         demo_gototick first for jumps back or far ahead. Not exact: a clock that crept on past it a little counts as
-        there. hold: the demo stays paused there (else it is left running, for a run of the clock to follow). False
-        if it didn't get there in time."""
+        there. hold: the demo stays paused there (else it is left running, for a run of the clock to follow).
+        quick: no preroll (about a second faster; blends and aim smoothing can be off a little), for scrubbing.
+        False if it didn't get there in time."""
         with self.seek_lock:
             try:
-                return self._replay_seek(target, timeout, exact)
+                done = self._replay_seek(target, timeout, exact, 0.0 if quick else REPLAY_PREROLL)
+                self.replay_rough = quick or (self.replay_rough and not done)
+                return done
             finally:
                 self.demo_hold(hold)
 
-    def _replay_seek(self, target, timeout, exact):
+    def _replay_seek(self, target, timeout, exact, preroll):
         if not self.poses:
             return False
         target = self.replay.clamp(target)
         end = time.time() + timeout
-        if not exact and 0.0 <= self.poses.time(True, self.time_step)['game_time'] - target < REPLAY_CREPT:
+        rough = self.replay_rough and preroll > 0
+        if not (exact or rough) and 0.0 <= self.poses.time(True, self.time_step)['game_time'] - target < REPLAY_CREPT:
             return True
 
         def clock(**kw):
@@ -2377,13 +2382,15 @@ class Link:
         state = clock()
         ragdolls = None
         for _attempt in range(3):
-            if not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX):
+            # after a quick seek, the frames before were never run through: back for the preroll
+            if rough or not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX):
+                rough = False
                 if ragdolls is None:
                     ragdolls = self._ragdolls()
-                state = self._replay_goto(target, clock, end)
+                state = self._replay_goto(target - preroll, clock, end)
             if state['game_time'] < target - REPLAY_TOLERANCE:
                 self.demo_hold(False)
-            state = self._replay_march(target, state, clock, end)
+            state = self._replay_march(target, state, clock, end, preroll)
             if abs(state['game_time'] - target) < REPLAY_TOLERANCE:
                 if ragdolls is not None:
                     self._fold_stale(ragdolls)
@@ -2396,9 +2403,9 @@ class Link:
         return False
 
     def _replay_goto(self, target, clock, end):
-        """demo_gototick to a little before the preroll; the clock state once it holds still there."""
+        """demo_gototick to a little before target; the clock state once it holds still there."""
         state = clock()
-        self.con.send(f'demo_gototick {self.replay.seek_tick(target - REPLAY_PREROLL)}')
+        self.con.send(f'demo_gototick {self.replay.seek_tick(target)}')
         # it replays from the full packet before the tick, then holds near it (0.1 to 5 s)
         last, still, sent = state['game_time'], 0, time.time()
         while time.time() < end and still < 3:
@@ -2409,13 +2416,12 @@ class Link:
             last = now
         return clock()
 
-    def _replay_march(self, target, state, clock, end):
+    def _replay_march(self, target, state, clock, end, preroll=REPLAY_PREROLL):
         """Absolute steps up to target; the last stretch in playback-sized steps: the animation graph integrates
         over its frame times, and one big step leaves blends and aim smoothing elsewhere than playback has them."""
         while time.time() < end and state['game_time'] < target - REPLAY_TOLERANCE:
             now = state['game_time']
-            to = target if target - now <= REPLAY_RUN_STEP * 1.5 else max(now + REPLAY_RUN_STEP,
-                                                                          target - REPLAY_PREROLL)
+            to = target if target - now <= REPLAY_RUN_STEP * 1.5 else max(now + REPLAY_RUN_STEP, target - preroll)
             self.time_step += 1
             state = clock(target=to)
             while state['step_done'] != self.time_step and time.time() < end:
