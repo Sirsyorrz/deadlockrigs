@@ -3,6 +3,7 @@
 //!   dlr_demo info <demo>                      -> JSON on stdout: build, map, ticks, players
 //!   dlr_demo heroes <demo> <from> <to> <out> [step]  -> every hero pawn per demo tick in [from, to] (every
 //!                                                      step-th tick from `from`)
+//!   dlr_demo events <demo>                    -> JSON on stdout: hero kills and ability casts, by entity index
 //!
 //! heroes file: b"DLRD", u32 version, u32 json length, JSON header, then records of HERO_RECORD (little endian):
 //! i32 tick, entity, hero_id, team, lifestate, health, f32 x y z (game units), body yaw, eye pitch, eye yaw.
@@ -13,6 +14,8 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use boon_proto::proto::{CCitadelUserMessageImportantAbilityUsed, CCitadelUserMsgHeroKilled};
+use prost::Message;
 use serde_json::json;
 
 const VERSION: u32 = 1;
@@ -148,10 +151,42 @@ fn heroes(path: &str, from: i32, to: i32, step: i32, out: &str) -> Res<()> {
     Ok(())
 }
 
+const HERO_KILLED: u32 = 319;
+const ABILITY_USED: u32 = 365;
+
+// Entity handles in user messages: the low 14 bits are the entity index.
+fn entity(handle: Option<u32>) -> Option<u32> {
+    handle.filter(|&h| h != u32::MAX).map(|h| h & 0x3fff)
+}
+
+fn events(path: &str) -> Res<()> {
+    let parser = boon::Parser::from_file(Path::new(path))?;
+    let wanted: HashSet<u32> = [HERO_KILLED, ABILITY_USED].into_iter().collect();
+    let mut out = Vec::new();
+    for e in parser.events_filtered(None, &wanted)? {
+        match e.msg_type {
+            HERO_KILLED => {
+                let m = CCitadelUserMsgHeroKilled::decode(&e.payload[..])?;
+                out.push(json!({"tick": e.tick, "kind": "kill", "victim": m.entindex_victim,
+                                "attacker": m.entindex_attacker, "assisters": m.entindex_assisters}));
+            }
+            ABILITY_USED => {
+                let m = CCitadelUserMessageImportantAbilityUsed::decode(&e.payload[..])?;
+                out.push(json!({"tick": e.tick, "kind": "cast", "caster": entity(m.caster),
+                                "ability": m.ability_name}));
+            }
+            _ => {}
+        }
+    }
+    println!("{}", serde_json::Value::from(out));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("info") if args.len() == 3 => info(&args[2]),
+        Some("events") if args.len() == 3 => events(&args[2]),
         Some("heroes") if args.len() == 6 || args.len() == 7 => {
             let step = args.get(6).map_or(Ok(1), |s| s.parse::<i32>());
             match (args[3].parse(), args[4].parse(), step) {
@@ -159,7 +194,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step]".into()),
+        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step] | dlr_demo events <demo>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

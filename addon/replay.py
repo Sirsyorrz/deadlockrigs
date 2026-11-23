@@ -6,6 +6,7 @@ game time (client curtime) that shows tick T is (T + server_start_tick + INTERP_
 import json
 import mmap
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -489,13 +490,42 @@ class DLR_OT_replay_focus(bpy.types.Operator):
         return {'FINISHED'}
 
 
-DEATH_SUFFIX = ' died'  # markers cannot hold custom properties: Mark Deaths finds its own by name
+MARKS_KEY = 'dlr_replay_marks'  # markers cannot hold custom properties: the scene keeps the names it put there
+LOCALIZATION = ('citadel_gc_mod_names', 'citadel_heroes', 'citadel_main')
+_ABILITY_NAMES = {}
+
+
+def demo_events(path):
+    """Hero kills ({tick, kind 'kill', victim, attacker, assisters}) and ability / item casts ({tick, kind 'cast',
+    caster, ability}), entities by index, ticks as hero_ticks'."""
+    return json.loads(_run('events', path))
+
+
+def ability_name(ability):
+    """The ability's English name from the game's localization files, else made from its identifier."""
+    if not _ABILITY_NAMES:
+        game = gamerender.game_dir()
+        pattern = re.compile(r'^\s*"([a-z0-9_]+)"\s+"([^"]+)"', re.M)
+        for folder in LOCALIZATION:
+            path = os.path.join(game or '', 'citadel', 'resource', 'localization', folder, f'{folder}_english.txt')
+            try:
+                text = open(path, encoding='utf-8', errors='replace').read()
+            except OSError:
+                continue
+            for key, value in pattern.findall(text):
+                _ABILITY_NAMES.setdefault(key, value)
+        _ABILITY_NAMES.setdefault('', '')
+    if ability in _ABILITY_NAMES:
+        return _ABILITY_NAMES[ability]
+    words = ability.removeprefix('citadel_').removeprefix('ability_').removeprefix('upgrade_').split('_')
+    return ' '.join(words).capitalize()
 
 
 class DLR_OT_replay_markers(bpy.types.Operator):
     bl_idname = 'dlr.replay_markers'
-    bl_label = 'Mark Deaths'
-    bl_description = 'Put a timeline marker where each hero of the replay dies'
+    bl_label = 'Mark Events'
+    bl_description = ('Put timeline markers where heroes die (and who killed them), and where the heroes ticked for '
+                      'Crop cast abilities or items between In and Out')
 
     @classmethod
     def poll(cls, context):
@@ -506,23 +536,33 @@ class DLR_OT_replay_markers(bpy.types.Operator):
         scene = context.scene
         replay = gamerender._link.replay
         try:
-            _head, rows = hero_ticks(replay.path, 0, replay.info['ticks'], 8)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            events = demo_events(replay.path)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             self.report({'ERROR'}, f'Could not read the replay: {error}')
             return {'CANCELLED'}
-        names = {p.entity: f'{p.hero} ({p.player})' for p in scene.dlr_replay_players}
-        for m in [m for m in scene.timeline_markers if m.name.endswith(DEATH_SUFFIX)]:
-            scene.timeline_markers.remove(m)
+        heroes = {p.entity: p.hero for p in scene.dlr_replay_players}
+        casters = {p.entity for p in scene.dlr_replay_players if p.bake}
+        first, last = crop_range(scene)
         rate = fps(scene)
-        count = 0
-        for entity, name in names.items():
-            mine = rows[rows['entity'] == entity]
-            dead = mine['lifestate'] != 0
-            for i in np.nonzero(dead[1:] & ~dead[:-1])[0]:
-                frame = round(mine['tick'][i + 1] * rate / TICK_RATE)
-                scene.timeline_markers.new(name + DEATH_SUFFIX, frame=frame)
-                count += 1
-        self.report({'INFO'}, f'{count} deaths marked')
+        old = set(scene.get(MARKS_KEY, ()))
+        for m in [m for m in scene.timeline_markers if m.name in old]:
+            scene.timeline_markers.remove(m)
+        names, kills, casts = set(), 0, 0
+        for event in events:
+            frame = round(event['tick'] * rate / TICK_RATE)
+            if event['kind'] == 'kill' and event['victim'] in heroes:
+                killer = heroes.get(event['attacker'])
+                name = f'{heroes[event["victim"]]} killed' + (f' by {killer}' if killer else '')
+                kills += 1
+            elif event['kind'] == 'cast' and event['caster'] in casters and first <= frame <= last:
+                name = f'{heroes[event["caster"]]}: {ability_name(event["ability"] or "")}'
+                casts += 1
+            else:
+                continue
+            scene.timeline_markers.new(name, frame=frame)
+            names.add(name)
+        scene[MARKS_KEY] = sorted(names)
+        self.report({'INFO'}, f'{kills} kills and {casts} casts marked')
         return {'FINISHED'}
 
 

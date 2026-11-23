@@ -171,6 +171,8 @@ name = "dlr_demo"
 version = "0.1.0"
 dependencies = [
  "boon-deadlock",
+ "boon-proto",
+ "prost",
  "serde_json",
 ]
 
