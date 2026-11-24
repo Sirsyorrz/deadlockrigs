@@ -59,6 +59,9 @@ TARGETS = [
     # C_BaseEntity::SetAbsOrigin(entity, xyz) and CGameSceneNode::SetAbsAngles(node, pyr), as cl_ent_setpos/setang
     ('ENT_SET_ORIGIN', 'client', 'func', 0xaa0020),
     ('NODE_SET_ANGLES', 'client', 'func', 0x1804ab0),
+    # C_BaseEntity::AddToInterpolationList(entity, list, flag): network updates keep putting entities back on the
+    # list whose pass decides they are ready to draw; client-only entities get none
+    ('ENT_INTERPOLATE', 'client', 'func', 0x18f2270),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 

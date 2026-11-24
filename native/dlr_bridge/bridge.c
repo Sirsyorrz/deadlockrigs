@@ -1176,6 +1176,12 @@ static void jit_load(void) {
 #define IDENTITY_FLAGS 0x30
 #define IDENTITY_SPAWN_FAILED (1u << 9)
 #define CLIENT_ONLY_INDEX 0x4000
+// The interpolation list (phase 0) whose pass works out C_BaseEntity's ready-to-draw (entity+0x3c5). A new entity's
+// first pass is often too early and drops it unready; networked ones get put back by their next update, client-only
+// ones are put back every frame until ready (or READY_SECONDS go by: a paused demo runs no passes).
+#define READY_LIST 5
+#define ENTITY_READY 0x3c5
+#define READY_SECONDS 600
 struct KeyId {
     u32 hash, minus_one;
     const char *name;
@@ -1195,6 +1201,7 @@ typedef void(__fastcall *SystemFn)(uptr);
 typedef u32(__fastcall *SpawnGroupFn)(uptr);
 typedef void(__fastcall *EntityFn)(uptr);
 typedef void(__fastcall *SetVectorFn)(uptr, const float *);
+typedef void(__fastcall *InterpolateFn)(uptr, i32, i32);
 typedef void *(__fastcall *AllocFn)(void *, u64);
 #define SPAWN_OP_CREATE 1
 #define SPAWN_OP_REMOVE 2
@@ -1268,6 +1275,7 @@ static struct {
     SpawnGroupFn spawn_group;
     EntityFn remove;
     SetVectorFn set_origin, set_angles;
+    InterpolateFn interpolate;
     void *mem;
     AllocFn alloc;
 } gSpawnFns;
@@ -1288,6 +1296,7 @@ static int resolve_spawn(void) {
     gSpawnFns.remove = (EntityFn)SIGNATURE(gClient, ENT_REMOVE);
     gSpawnFns.set_origin = (SetVectorFn)SIGNATURE(gClient, ENT_SET_ORIGIN);
     gSpawnFns.set_angles = (SetVectorFn)SIGNATURE(gClient, NODE_SET_ANGLES);
+    gSpawnFns.interpolate = (InterpolateFn)SIGNATURE(gClient, ENT_INTERPOLATE);
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
         safe_read((uptr)gSpawnFns.mem, &vtable, 8))
@@ -1295,7 +1304,8 @@ static int resolve_spawn(void) {
     return gSpawnFns.system_ptr && gSpawnFns.resource_ptr && gSpawnFns.create && gSpawnFns.kv_ctor &&
            gSpawnFns.kv_key && gSpawnFns.kv_set && gSpawnFns.queue_spawn && gSpawnFns.execute &&
            gSpawnFns.spawn_group && gSpawnFns.remove && gSpawnFns.set_origin && gSpawnFns.set_angles &&
-           gSpawnFns.alloc && bytes_equal((const u8 *)gSpawnFns.kv_ctor + KV_CTOR_ALLOCATOR_CHECK, allocator_lea, 7);
+           gSpawnFns.interpolate && gSpawnFns.alloc &&
+           bytes_equal((const u8 *)gSpawnFns.kv_ctor + KV_CTOR_ALLOCATOR_CHECK, allocator_lea, 7);
 }
 
 // The client-only entity at `index` (its instance), checked against its identity, or 0.
@@ -1324,6 +1334,45 @@ static const char *keyvalue(const char *text, u32 size, const char *wanted) {
             return value;
     }
     return 0;
+}
+
+struct Unready {
+    u32 index;
+    i64 until;  // QueryPerformanceCounter, 0 for a free slot
+};
+static struct Unready gUnready[SPAWN_QUEUE];
+
+static void watch_ready(u32 index) {
+    struct Unready *slot = 0;
+    i64 now;
+    QueryPerformanceCounter(&now);
+    for (u32 i = 0; i < SPAWN_QUEUE; i++) {
+        if (gUnready[i].until && gUnready[i].index == index) {
+            slot = &gUnready[i];
+            break;
+        }
+        if (!slot && (!gUnready[i].until || gUnready[i].until < now))
+            slot = &gUnready[i];
+    }
+    if (slot)
+        slot->index = index, slot->until = now + READY_SECONDS * gFrequency;
+}
+
+// Main thread, every frame.
+static void make_ready(void) {
+    i64 now;
+    QueryPerformanceCounter(&now);
+    for (u32 i = 0; i < SPAWN_QUEUE; i++) {
+        if (!gUnready[i].until)
+            continue;
+        uptr instance = client_entity(gUnready[i].index);
+        u8 ready = 1;
+        if (!instance || !safe_read(instance + ENTITY_READY, &ready, 1) || ready || gUnready[i].until < now) {
+            gUnready[i].until = 0;
+            continue;
+        }
+        gSpawnFns.interpolate(instance, READY_LIST, 0);
+    }
 }
 
 static void create_entity(struct SpawnJob *job, uptr system) {
@@ -1365,7 +1414,9 @@ static void create_entity(struct SpawnJob *job, uptr system) {
         job_note(job, "no such model");
         return;
     }
-    uptr entity = gSpawnFns.create(system, -1, classname, 0, -1, -1, 0), identity = 0;
+    // In the map's spawn group, like the game's own client entities.
+    u32 spawn_group = gSpawnFns.spawn_group(system);
+    uptr entity = gSpawnFns.create(system, (i32)spawn_group, classname, 0, -1, -1, 0), identity = 0;
     u32 handle = 0, flags = 0;
     if (!entity || !safe_read(entity + ENTITY_IDENTITY, &identity, 8) || !identity) {
         job_note(job, "unknown or not spawnable classname");
@@ -1374,7 +1425,7 @@ static void create_entity(struct SpawnJob *job, uptr system) {
     // movaps reads it
     static const float world[12] __attribute__((aligned(16))) = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     struct SpawnInfo info = {identity, kv, -1, 0x1ffff};
-    ((PrecacheFn)precache)(resource, gSpawnFns.spawn_group(system), 1, &info, world);
+    ((PrecacheFn)precache)(resource, spawn_group, 1, &info, world);
     safe_read(identity + IDENTITY_FLAGS, &flags, 4);
     if (flags & IDENTITY_SPAWN_FAILED) {
         job_note(job, "its resources did not load");
@@ -1384,6 +1435,7 @@ static void create_entity(struct SpawnJob *job, uptr system) {
     gSpawnFns.execute(system);
     safe_read(identity + IDENTITY_HANDLE, &handle, 4);
     job->result = (i32)(handle & 0x7fff);
+    watch_ready((u32)job->result);
 }
 
 static void run_job(struct SpawnJob *job, uptr system) {
@@ -1406,6 +1458,7 @@ static void run_job(struct SpawnJob *job, uptr system) {
         memcpy(values, job->text, sizeof(values));
         gSpawnFns.set_origin(instance, values);
         gSpawnFns.set_angles(node, values + 3);
+        watch_ready(job->index);
     } else {
         job_note(job, "bad request");
         return;
@@ -1423,6 +1476,8 @@ static void spawn_entities(void) {
         if (!gSpawnAvailable)
             log_line("client entities: signatures not found (game update?)");
     }
+    if (gSpawnAvailable)
+        make_ready();
     for (;;) {
         struct SpawnJob *next = 0;
         for (u32 i = 0; i < SPAWN_QUEUE; i++) {

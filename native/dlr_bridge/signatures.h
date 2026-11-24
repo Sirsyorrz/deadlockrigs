@@ -115,3 +115,8 @@ static const u8 kSigNODE_SET_ANGLES[] = {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x8
 static const u8 kSigNODE_SET_ANGLESMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 #define SIG_NODE_SET_ANGLES_DELTA 0
 #define SIG_NODE_SET_ANGLES_KIND 0
+
+static const u8 kSigENT_INTERPOLATE[] = {0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x41, 0x10, 0x41, 0x8b, 0xe8, 0x48, 0x63, 0xf2, 0x48, 0x8b, 0xf9};
+static const u8 kSigENT_INTERPOLATEMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+#define SIG_ENT_INTERPOLATE_DELTA 0
+#define SIG_ENT_INTERPOLATE_KIND 0

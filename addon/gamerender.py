@@ -789,6 +789,7 @@ class GameProp:
         self.sent = None  # (pos, angles, scale) last sent by console
         self.origin = None
         self.unscaled = False  # an exported mesh: its scale is in the model, the entity isn't scaled
+        self.spawn_scale = 1.0  # a client-only entity's modelscale
         self.skin = None  # a skinned mesh: the armature that poses it
 
     @property
@@ -831,8 +832,8 @@ class GameProp:
         return out
 
     def client_move(self, obj):
-        """For a client-only entity: (origin, angles) when it has to move, else None. Its scale is in the pose slot
-        (a client entity has no SetScale input), only its bounds keep the unscaled size."""
+        """For a client-only entity: (origin, angles) when it has to move, else None. Its scale is its spawn
+        modelscale (a client entity has no SetScale input)."""
         pos, angles, scale = placement = self.placement(obj)
         old = self.sent
         self.sent = placement
@@ -1746,15 +1747,21 @@ class Link:
                 | set(self.replay_hidden.values()) | set(self.replay_stale.values()))
         return next((i for i in range(POSE_SLOTS) if i not in used), None)
 
-    def _spawn(self, model, override=False, late_for=None, origin=None):
+    def _spawn(self, model, override=False, late_for=None, origin=None, placement=None):
         """Create a prop_dynamic of the model; its entity index. override: prop_dynamic_override, which also takes
         models whose prop data says physics only (breakables: prop_dynamic_create silently makes nothing), named
-        so the server can be asked for it, at origin (game units)."""
+        so the server can be asked for it, at origin (game units). placement: (origin, angles, scale) for a
+        client-only prop, which is made at its final place and size."""
         if self.client_side:
             keys = {'model': model}
+            if placement is not None:
+                origin, angles, scale = placement
+                keys['angles'] = '{:.3f} {:.3f} {:.3f}'.format(*angles)
+                keys['modelscale'] = f'{scale:.4f}'
             if origin is not None:
                 keys['origin'] = '{:.2f} {:.2f} {:.2f}'.format(*origin)
-            return self.poses.client_spawn('prop_dynamic', keys)
+            # a client prop_dynamic of a physics-only model (barrel_03, every Mesh in Game model) never draws
+            return self.poses.client_spawn('prop_dynamic_override', keys)
         before = self.poses.entities(model)
         name = None
         if override:
@@ -1802,11 +1809,24 @@ class Link:
             raise ConnectionError('game models need the bridge (start the session with --bridge)')
         model = prop_model(obj)
         origin = self.spawn_origin(obj)
-        return self._bind_prop(obj, model, self._spawn(model, override=True, late_for=obj.name, origin=origin))
+        placement = self._prop_placement(obj) if self.client_side else None
+        entity = self._spawn(model, override=True, late_for=obj.name, origin=origin, placement=placement)
+        return self._bind_prop(obj, model, entity, placement)
 
-    def _bind_prop(self, obj, model, entity):
+    def _prop_placement(self, obj):
+        probe = GameProp(obj.name, 0, '')
+        probe.unscaled = obj.name in self.meshes
+        mesh = self.meshes.get(obj.name)
+        if mesh is not None and mesh.skin:
+            return self.spawn_origin(obj), (0.0, 0.0, 0.0), 1.0
+        return probe.placement(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+
+    def _bind_prop(self, obj, model, entity, placement=None):
         prop = GameProp(obj.name, entity, model)
         prop.unscaled = obj.name in self.meshes
+        if placement is not None:
+            prop.sent = placement
+            prop.spawn_scale = placement[2]
         mesh = self.meshes.get(obj.name)
         prop.skin = mesh.skin if mesh and mesh.model == model else None
         poser = bpy.data.objects.get(prop.skin) if prop.skin else obj
@@ -1822,12 +1842,30 @@ class Link:
                 except ConnectionError:
                     # Attachments but no bones (the xmas gift box): placed whole like a static model.
                     pass
-            if bound is not None and prop.puppet is None:
+            # A client-only entity's scene object stops drawing for good once a transform slot places it: it moves
+            # by SetAbsOrigin and is respawned for a new scale instead.
+            if bound is not None and prop.puppet is None and entity < CLIENT_ONLY:
                 prop.transform_slot = slot
+        if entity >= CLIENT_ONLY:
+            self.demo_pulse()  # a paused demo draws a new entity only after a tick
         self.props[obj.name] = prop
         self.spawned_at = time.time()
         self._save_spawned()
         return prop
+
+    def _respawn_client_prop(self, prop, obj):
+        """A client entity has no SetScale: a new one of the new size takes its place."""
+        placement = prop.placement(obj)
+        try:
+            entity = self._spawn(prop.model, override=True, placement=placement)
+        except (OSError, ValueError) as error:
+            self.error = f'{prop.obj_name}: {error}'
+            prop.spawn_scale = placement[2]
+            return
+        self._remove_entity(prop.entity)
+        prop.entity, prop.sent, prop.spawn_scale = entity, placement, placement[2]
+        self.demo_pulse()
+        self._save_spawned()
 
     def remove_prop(self, prop):
         self.props.pop(prop.obj_name, None)
@@ -2318,6 +2356,9 @@ class Link:
                 arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj)
                 continue
             if prop.entity >= CLIENT_ONLY:
+                if abs(prop.placement(obj)[2] - prop.spawn_scale) > 1e-3:
+                    self._respawn_client_prop(prop, obj)
+                    continue
                 move = prop.client_move(obj)
                 if move:
                     self.poses.client_move(prop.entity, *move)
