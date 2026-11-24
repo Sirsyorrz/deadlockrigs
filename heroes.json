@@ -1980,5 +1980,145 @@
   "model": "models/npc_units/troopers/sapphire_medic_01/sapphire_medic_01.vmdl",
   "npc": true,
   "idle": "game_idle_no_target"
+ },
+ {
+  "slug": "underhand",
+  "name": "Underhand",
+  "codename": "neutral_underhand_01",
+  "model": "models/npc_units/neutral_underhand_01/neutral_underhand_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "barrel_mimic",
+  "name": "Barrel Mimic",
+  "codename": "neutral_barrel_mimic_01",
+  "model": "models/npc_units/neutral_barrel_mimic_01/neutral_barrel_mimic_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "barrel_mimic_2",
+  "name": "Barrel Mimic 2",
+  "codename": "neutral_barrel_mimic_02",
+  "model": "models/npc_units/neutral_barrel_mimic_02/neutral_barrel_mimic_02.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "chest_mimic",
+  "name": "Chest Mimic",
+  "codename": "neutral_chest_mimic_01",
+  "model": "models/npc_units/neutral_chest_mimic_01/neutral_chest_mimic_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "lantern",
+  "name": "Lantern",
+  "codename": "neutral_ct_lantern",
+  "model": "models/npc_units/neutral_ct_lanterns/neutral_ct_lantern.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "lantern_elite",
+  "name": "Lantern Elite",
+  "codename": "neutral_ct_lantern_elite",
+  "model": "models/npc_units/neutral_ct_lanterns/neutral_ct_lantern_elite.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "bookmoth",
+  "name": "Bookmoth",
+  "codename": "neutral_library_bookmoth",
+  "model": "models/npc_units/neutral_library_bookmoth/neutral_library_bookmoth.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "library_watcher",
+  "name": "Library Watcher",
+  "codename": "neutral_library_watcher_01",
+  "model": "models/npc_units/neutral_library_watcher_01/neutral_library_watcher_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "mushroom_large",
+  "name": "Large Mushroom",
+  "codename": "neutral_mushroom_large_01",
+  "model": "models/npc_units/neutral_mushroom_large_01/neutral_mushroom_large_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "mushroom_small",
+  "name": "Small Mushroom",
+  "codename": "neutral_mushroom_small_01",
+  "model": "models/npc_units/neutral_mushroom_small_01/neutral_mushroom_small_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "park_watcher",
+  "name": "Park Watcher",
+  "codename": "neutral_park_watcher_01",
+  "model": "models/npc_units/neutral_park_watcher_01/neutral_park_watcher_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "plant_large",
+  "name": "Large Plant",
+  "codename": "neutral_plant_large_01",
+  "model": "models/npc_units/neutral_plant_large_01/neutral_plant_large_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "plant_small",
+  "name": "Small Plant",
+  "codename": "neutral_plant_small_01",
+  "model": "models/npc_units/neutral_plant_small_01/neutral_plant_small_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "specimen",
+  "name": "Specimen",
+  "codename": "neutral_specimen_01",
+  "model": "models/npc_units/neutral_specimens/neutral_specimen_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "puppeteer",
+  "name": "Puppeteer",
+  "codename": "neutral_theatre_puppeteer_01",
+  "model": "models/npc_units/neutral_theatre_puppeteer_01/neutral_theatre_puppeteer_01.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "puppeteer_2",
+  "name": "Puppeteer 2",
+  "codename": "neutral_theatre_puppeteer_02",
+  "model": "models/npc_units/neutral_theatre_puppeteer_02/neutral_theatre_puppeteer_02.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "puppeteer_3",
+  "name": "Puppeteer 3",
+  "codename": "neutral_theatre_puppeteer_03",
+  "model": "models/npc_units/neutral_theatre_puppeteer_03/neutral_theatre_puppeteer_03.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "drain_creature",
+  "name": "Drain Creature",
+  "codename": "neutral_drain_creature",
+  "model": "models/npc/neutral_drain_creature/neutral_drain_creature.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "drain_creature_large",
+  "name": "Large Drain Creature",
+  "codename": "neutral_drain_creature_large",
+  "model": "models/npc/neutral_drain_creature/neutral_drain_creature_large.vmdl",
+  "npc": true
+ },
+ {
+  "slug": "rat_king_rat",
+  "name": "Rat King Rat",
+  "codename": "ratking_minion",
+  "model": "models/heroes_wip/ratking/ratking_minion.vmdl",
+  "npc": true
  }
 ]

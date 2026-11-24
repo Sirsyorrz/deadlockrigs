@@ -440,8 +440,18 @@ def moved_point(bone, p, before):
     return pb[bone].matrix @ before[bone].inverted() @ p
 
 
+def leg_slack(s):
+    """How far the ankle can rise before the leg is straight, and how far it can come in before it folds shut."""
+    up, lo, end, _ctrl = names('leg', s)
+    bones = arm.data.bones
+    a, b = (bones[lo].head_local - bones[up].head_local).length, (bones[end].head_local - bones[lo].head_local).length
+    reach = (bones[end].head_local - bones[up].head_local).length
+    return a + b - reach, reach - abs(a - b)
+
+
 for s in FEET:
     brk = arm['foot_roll_break']
+    rise = leg_slack(s)[0]
     for label, rot, pivot, bone in (('back onto the heel', (0.4, 0, 0), 'heel', f'ankle_{s}'),
                                     ('forward onto the ball', (-0.5 * brk, 0, 0), 'ball', f'ankle_{s}'),
                                     ('past the break onto the toe tip', (-brk - 0.15, 0, 0), 'tip', f'ball_{s}'),
@@ -451,11 +461,20 @@ for s in FEET:
         before = mats()
         p = pb[f'MCH-foot_{pivot}_{s}'].head.copy()
         lifted = pb[f'ankle_{s}'].head.copy()
-        pb[f'IK_heel_{s}'].rotation_euler = rot
-        update()
+        # a near-straight leg (Puppeteer, Mushroom) can't follow a full roll: roll only as far as the IK reaches
+        # (past the break that is a smaller break too, which foot_roll_break allows)
+        for k in (1, 0.5, 0.25, 0.125, 0.0625):
+            if pivot == 'tip':
+                arm['foot_roll_break'] = brk * k
+            pb[f'IK_heel_{s}'].rotation_euler = tuple(v * k for v in rot)
+            update()
+            if (pb[f'IKC-ankle_{s}'].head - pb[f'IKS-ankle_{s}'].head).length < 2e-4:
+                break
         slide = (moved_point(bone, p, before) - p).length
         lift = (pb[f'ankle_{s}'].head - lifted).length
-        check(f'foot {s} rolls {label}', slide < 0.0005 and lift > 0.005, f'pivot slides {slide * 1000:.2f} mm, '
+        arm['foot_roll_break'] = brk
+        check(f'foot {s} rolls {label}', slide < 0.0005 and lift > min(0.005, 0.05 * rise),
+              f'pivot slides {slide * 1000:.2f} mm, '
               f'ankle moves {lift * 1000:.0f} mm')
     # rolling onto the ball keeps the toes flat on the ground
     reset()
@@ -478,8 +497,10 @@ for s in FEET:
 
     def world_turn(n):
         return pb[n].matrix.to_quaternion() @ before[n].to_quaternion().inverted()
-    turn = math.degrees(world_turn(f'ankle_{s}').angle)
-    toe = math.degrees(world_turn(f'ball_{s}').rotation_difference(world_turn(f'ankle_{s}')).angle)
+    def degrees(angle):  # q and -q are the same turn
+        return math.degrees(min(angle, 2 * math.pi - angle))
+    turn = degrees(world_turn(f'ankle_{s}').angle)
+    toe = degrees(world_turn(f'ball_{s}').rotation_difference(world_turn(f'ankle_{s}')).angle)
     leg = max((before[n].translation - pb[n].matrix.translation).length for n in (f'leg_lower_{s}', f'ankle_{s}'))
     check(f'IK ankle {s} turns the foot alone', abs(turn - math.degrees(0.4)) < 0.1 and leg < 1e-4 and toe < 0.1,
           f'{turn:.2f} deg, toes off by {toe:.3f} deg, leg {leg * 1000:.3f} mm')
@@ -579,8 +600,11 @@ for prop, bone in arm.get('isolate', {}).items():
     bpy.ops.dlrig.switch_follow(prop=prop)
     update()
     jump = before.to_quaternion().rotation_difference(pb[bone].matrix.to_quaternion()).angle
-    # the Walker has neither: its arms hang off up_body_0
-    spine = next(n for n in ('spine_1', 'pelvis', pb[bone].parent.parent.name) if n in pb)
+    # the Walker has neither: its arms hang off up_body_0; a creature's head can hang off a body bone right under
+    # the root, which the isolation hangs off too (turning that turns everything)
+    body = pb[f'MCH-{bone}_iso'].parent.name
+    spine = next(n for n in ('spine_1', 'pelvis', pb[bone].parent.parent.name, pb[bone].parent.name)
+                 if n in pb and n != body)
     pb[spine].rotation_quaternion = Quaternion((1, 0, 0), 0.4) @ pb[spine].rotation_quaternion
     update()
     turn = before.to_quaternion().rotation_difference(pb[bone].matrix.to_quaternion()).angle
@@ -593,12 +617,14 @@ reset()
 if 'torso' in pb:
     reset()
     before = mats()
-    pb['torso'].location = (0, 0, -0.1)
+    # short or near-straight legs (Mushroom) can't follow 10 cm
+    drop = min([0.1] + [0.5 * min(leg_slack(s)) for s in 'LR' if ('leg', s) in limbs])
+    pb['torso'].location = (0, 0, -drop)
     update()
     feet = [names('leg', s)[2] for s in 'LR' if ('leg', s) in limbs]
-    lowered = (pb['head'].head - before['head'].translation).length if 'head' in pb else 0.1
+    lowered = (pb['head'].head - before['head'].translation).length if 'head' in pb else drop
     stay = max([(pb[n].head - before[n].translation).length for n in feet] or [0])
-    check('torso moves the body, not the IK feet', abs(lowered - 0.1) < 0.002 and stay < 0.001,
+    check('torso moves the body, not the IK feet', abs(lowered - drop) < 0.002 and stay < 0.001,
           f'head {lowered * 1000:.1f} mm, feet {stay * 1000:.2f} mm')
     reset()
     before = mats()
@@ -610,7 +636,7 @@ if 'torso' in pb:
         (before['spine_0'].translation - pb['spine_0'].matrix.translation).length
     check('hips swing the pelvis alone', abs(math.degrees(pelvis) - math.degrees(0.3)) < 0.1 and spine < 1e-4,
           f'pelvis {math.degrees(pelvis):.2f} deg, spine_0 moved {spine:.6f}')
-if 'chest' in pb:
+if 'chest' in pb and 'spine_3' in pb and any(c.name == 'Chest' for c in pb['spine_3'].constraints):
     reset()
     before = mats()
     q = Quaternion((1, 0, 0), 0.4)
@@ -735,10 +761,13 @@ if cloth:
         arm[p] = 0.0
     update()
     before = {b: pb[b].head.copy() for b in cloth}
-    pb['pelvis'].location.z += 0.1
+    body = 'pelvis' if 'pelvis' in pb else max(
+        (b for b in arm.data.bones if b.use_deform and b.parent and b.parent.parent is None),
+        key=lambda b: len(b.children_recursive)).name
+    pb[body].location.z += 0.1
     update()
     moved = min((pb[b].head - before[b]).length for b in cloth)
-    pb['pelvis'].location.z -= 0.1
+    pb[body].location.z -= 0.1
     for p in IK_PROPS:
         arm[p] = 1.0
     update()
@@ -867,8 +896,11 @@ if IDLE:
     if hand_poses['Fist']:
         bpy.ops.dlrig.hand(name='Fist', side='B')
     r = bpy.ops.dlrig.idle_layer()
+    # creatures without a head or pelvis: the game bone under the root that carries the most of the body
     top = next((n for n in ('head', 'pelvis', 'up_body_0') if n in pb), None) or next(
-        b.name for b in pb if b.name.endswith('_pelvis'))
+        (b.name for b in pb if b.name.endswith('_pelvis')), None) or max(
+        (b for b in arm.data.bones if b.use_deform and b.parent and b.parent.parent is None),
+        key=lambda b: len(b.children_recursive)).name
     heads = []
     for f in (1, 30, 60, 90):
         sc.frame_set(f)

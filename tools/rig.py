@@ -653,6 +653,9 @@ def foot_pivots(s):
     a, ball = hpos[f'ankle_{s}'], hpos[f'ball_{s}']
     f = Vector((ball.x - a.x, ball.y - a.y, 0))
     f = f.normalized() if f.length > 1e-4 else FWD.copy()
+    if f.dot(FWD) < -0.5:
+        # the Mushroom's ball bone sits behind its ankle (toes all round): roll it like a forward-facing foot
+        f = FWD.copy()
     across = UP.cross(f)
     pts = weighted_points(set(descendants(f'ankle_{s}')) - {b.name for b in B if b.name.startswith(('$', 'weapon'))})
     ball_along = (ball - a).dot(f)

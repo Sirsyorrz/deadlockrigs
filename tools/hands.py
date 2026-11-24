@@ -294,7 +294,11 @@ def has_hand(arm, side, pre=''):
     names = {b.name for b in arm.data.bones}
     need = [f'{pre}hand_{side}'] + [f'{pre}finger_{f}_{k}_{side}' for f in FINGERS[:3] for k in ('meta', '0', '1', '2')] \
         + [f'{pre}finger_thumb_{i}_{side}' for i in range(3)]
-    return all(n in names for n in need)
+    if not all(n in names for n in need):
+        return False
+    # the fingers hang off that hand (the Puppeteer's fingers belong to a floating hand, not to hand_R)
+    roots = (arm.data.bones[f'{pre}finger_{f}_{side}'] for f in ('index_meta', 'thumb_0'))
+    return all(f'{pre}hand_{side}' in {p.name for p in b.parent_recursive} for b in roots)
 
 
 def hand_poses(arm, meshes, cfg=None):
