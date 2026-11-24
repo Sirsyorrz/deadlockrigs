@@ -424,20 +424,13 @@ class PoseChannel:
             return None
         return {'entity': f[2], 'count': f[3], 'origin': f[4:7], 'model': f[7].split(b'\0')[0].decode()}
 
-    def time(self, frozen, step=0, seconds=0.0, target=None, run=False):
+    def time(self, frozen, step=0, seconds=0.0, target=None):
         """Freeze the game clock, or with a new `step` number advance it once by `seconds` (exactly one game frame).
-        target: step to this absolute game time instead (at most 1 s a frame). run: frozen, but every frame moves on
-        by `seconds` until a packet without run (starting on `target` when given). Returns the bridge's time state."""
-        flags = (1 if target is not None else 0) | (2 if run else 0)
+        target: step to this absolute game time instead (at most 1 s a frame). Returns the bridge's time state."""
+        flags = 1 if target is not None else 0
         data = self._exchange(struct.pack('<4sIIfId', b'DLRT', 1 if frozen else 0, step, seconds, flags,
                                           target if target is not None else 0.0))
         return _time_state(data)
-
-    def record(self, on, path):
-        """Turn the pose recorder on or off: every player pawn's pose goes into the ring file at `path` (the game's
-        own path, Windows style). Returns (on, mapped, records claimed so far)."""
-        data = self._exchange(struct.pack('<4sI256s', b'DLRR', 1 if on else 0, path.encode()[:255]))
-        return struct.unpack_from('<III', data, 4)
 
     def entities(self, model, pawns=False):
         """Indices of the game's entities whose model path contains `model`. pawns: also player pawns (in a demo
@@ -552,8 +545,7 @@ class Puppet:
             self.bones.append((own_name, rest @ BLENDER_FROM_GAME @ bind))
         self.mesh_bones = _mesh_bones(arm, {name: i for i, name in enumerate(names)}) if bones else {}
         self.bodygroups = {}  # group -> choice last sent
-        self.replay = False  # poses a demo's pawn: the demo moves the entity, nothing to spawn or remove
-        self.last = None  # replay puppets: the pose last sent, sent again after a seek
+        self.last = None  # the pose last sent: a paused replay is pulsed only when it changes
 
     def bodygroup_commands(self, obj):
         """ent_fire lines for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
@@ -1711,17 +1703,6 @@ class Link:
         slot = self._free_slot()
         if slot is None:
             raise ValueError(f'all {POSE_SLOTS} pose slots are in use')
-        pawn = arm.get('dlr_replay_entity') if self.replay is not None else None
-        if pawn:
-            # a replay's hero baked onto the rig: the rig poses the demo's own pawn (a demo spawns nothing)
-            bound = self.poses.pose(slot, '', entity=int(pawn), active=False)
-            if bound is None:
-                raise ValueError(f'the replay has no entity {pawn}')
-            names, parents, inv_binds = self.poses.skeleton(slot)
-            puppet = Puppet(arm.name, slot, bound['entity'], bound['model'], names, parents, inv_binds, arm)
-            puppet.replay = True
-            self.puppets[arm.name] = puppet
-            return puppet
         entity = self._spawn(model)
         bound = self.poses.pose(slot, model, entity=entity, active=False)
         end = time.time() + 2.0
@@ -2199,8 +2180,6 @@ class Link:
             self._check_late(depsgraph)
         for obj in depsgraph.objects:
             arm = obj.original
-            if self.replay is not None and arm.get('dlr_replay_entity'):
-                continue  # a replay's own heroes (_sync_replay)
             if (obj.type != 'ARMATURE' or not arm.get('dlrig') or arm.name in self.puppets
                     or arm.name in self.declined or not arm.visible_get()):
                 continue
@@ -2215,8 +2194,7 @@ class Link:
             self.send_poses(depsgraph)
 
     def _sync_replay(self, depsgraph):
-        """Rigs baked from the playing demo (Crop) pose its own heroes. Heroes the Replay panel hides are folded away.
-        """
+        """Heroes the Replay panel hides are folded away."""
         players = getattr(depsgraph.scene, 'dlr_replay_players', ())
         hidden = {p.entity for p in players if p.hide}
         if hidden != set(self.replay_hidden):
@@ -2230,17 +2208,6 @@ class Link:
         for puppet in [p for p in self.puppets.values() if p.entity in hidden]:
             self.remove_puppet(puppet)
         self._fold_hidden()
-        for obj in depsgraph.objects:
-            arm = obj.original
-            if (obj.type != 'ARMATURE' or not arm.get('dlr_replay_entity') or arm.name in self.puppets
-                    or arm.name in self.declined or not arm.visible_get()
-                    or arm.get('dlr_replay_path') != self.replay.path or arm['dlr_replay_entity'] in hidden):
-                continue
-            try:
-                self.add_puppet(arm)
-            except (OSError, ValueError) as error:
-                self.declined.add(arm.name)
-                self.error = f'{arm.name}: {error}'
 
     def _fold_hidden(self):
         for entity, slot in list(self.replay_hidden.items()) + list(self.replay_stale.items()):
@@ -2287,9 +2254,6 @@ class Link:
     def replay_rebind(self):
         """After a demo seek: its entities may be new ones, so the slots on them bind again."""
         try:
-            for puppet in list(self.puppets.values()):
-                if puppet.replay and puppet.last:
-                    self.poses.pose(puppet.slot, '', puppet.last, len(puppet.bones), entity=puppet.entity)
             self._fold_hidden()
         except OSError as error:
             self.error = f'pose: {error}'
@@ -2319,8 +2283,6 @@ class Link:
             self.poses.pose(puppet.slot, puppet.model, entity=puppet.entity, active=False)
         except OSError:
             pass
-        if puppet.replay:
-            return
         self._remove_entity(puppet.entity)
         self._save_spawned()
 
@@ -2387,16 +2349,6 @@ class Link:
     def _send_pose(self, puppet, obj, hidden=()):
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
         data, anchor = puppet.pose(obj, hidden)
-        if puppet.replay:
-            changed = data != puppet.last
-            puppet.last = data
-            try:
-                self.poses.pose(puppet.slot, '', data, len(puppet.bones), entity=puppet.entity)
-            except OSError as error:
-                self.error = f'pose: {error}'
-            if changed:
-                self.demo_pulse()
-            return True
         client = puppet.entity >= CLIENT_ONLY
         if self.replay is not None and data != puppet.last:
             self.demo_pulse()

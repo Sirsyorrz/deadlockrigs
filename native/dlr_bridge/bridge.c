@@ -722,91 +722,8 @@ static uptr entity_node(u32 index, uptr *instance_out) {
     return node;
 }
 
-// Pose recorder: while on, every player pawn's world-space pose is copied into a ring in a shared file (like the
-// frame file) right after the game builds it, tagged with the clock. The add-on drains it while a demo plays fast.
-#define RECORD_SLOTS 1024
-#define RECORD_HEAD 64
-#define RECORD_ENTRY (32 + MAX_BONES * 32)
-#define GLOBALS_FRAMECOUNT 0x04
 #define GLOBALS_CURTIME 0x30  // CGlobalVarsBase::curtime (float): the interpolated time while drawing
 #define GLOBALS_TICKCOUNT 0x44  // 64 per second; in a demo, demo tick = this - the demo's server_start_tick
-struct RecordEntry {
-    volatile u32 seq;  // claim number + 1 once the entry is complete
-    u32 entity_index, count, framecount;
-    i32 tickcount;
-    float curtime;  // the interpolated time the pose is drawn at
-    u64 mask;
-    float bones[MAX_BONES][8];
-};
-static struct {
-    volatile u32 on;
-    HANDLE file, mapping;
-    u8 *view;
-    WCHAR path[300];
-} gRec;
-
-// The skeleton routine runs many times a frame per entity (bone masks; later calls find the bones built), so an entity
-// is recorded once per drawn time, again only if a full-mask call follows a partial first one.
-#define FULL_MASK 0xfffff
-static float gRecTime[0x8000];
-
-static void record_node(uptr node, u64 mask) {
-    uptr owner, vtable, identity, globals, bones;
-    u32 handle, count;
-    i32 tickcount = -1;
-    float curtime = -1;
-    if (!safe_read(node + NODE_OWNER, &owner, 8) || !owner || !safe_read(owner, &vtable, 8) || vtable != gPawnVtable ||
-        !safe_read(owner + ENTITY_IDENTITY, &identity, 8) || !safe_read(identity + IDENTITY_HANDLE, &handle, 4) ||
-        !gClientGlobals || !safe_read(gClientGlobals, &globals, 8) || !globals ||
-        !safe_read(globals + GLOBALS_TICKCOUNT, &tickcount, 4) || !safe_read(globals + GLOBALS_CURTIME, &curtime, 4))
-        return;
-    // the skeleton is set up several times a frame for different bone sets: the first full one is the drawn pose
-    u32 index = handle & 0x7fff;
-    if ((mask & FULL_MASK) != FULL_MASK || gRecTime[index] == curtime)
-        return;
-    if (!safe_read(node + NODE_MODEL_STATE + STATE_BONES, &bones, 8) || !bones ||
-        !safe_read(node + NODE_MODEL_STATE + STATE_BONE_COUNT, &count, 4) || !count || count > MAX_BONES)
-        return;
-    gRecTime[index] = curtime;
-    u32 claim = __atomic_fetch_add((volatile u32 *)(gRec.view + 8), 1, __ATOMIC_ACQ_REL);
-    struct RecordEntry *e = (struct RecordEntry *)(gRec.view + RECORD_HEAD + (u64)RECORD_ENTRY * (claim % RECORD_SLOTS));
-    __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
-    e->entity_index = index;
-    e->count = count;
-    e->tickcount = tickcount;
-    e->curtime = curtime;
-    e->framecount = 0;
-    safe_read(globals + GLOBALS_FRAMECOUNT, &e->framecount, 4);
-    e->mask = mask;
-    memcpy(e->bones, (const void *)bones, count * 32);
-    __atomic_store_n(&e->seq, claim + 1, __ATOMIC_RELEASE);
-}
-
-// Net thread: maps the ring the first time (path: Windows path, UTF-8). 0 on failure.
-static int record_map(const char *path) {
-    if (gRec.view)
-        return 1;
-    if (MultiByteToWideChar(65001, 0, path, -1, gRec.path, 300) <= 0)
-        return 0;
-    u64 size = RECORD_HEAD + (u64)RECORD_ENTRY * RECORD_SLOTS;
-    gRec.file = CreateFileW(gRec.path, 0xC0000000, 7, 0, 4, 0x80, 0);
-    if (gRec.file == (HANDLE)-1) {
-        gRec.file = 0;
-        return 0;
-    }
-    gRec.mapping = CreateFileMappingW(gRec.file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);
-    u8 *view = gRec.mapping ? MapViewOfFile(gRec.mapping, 2, 0, 0, size) : 0;
-    if (!view)
-        return 0;
-    memcpy(view, "DLRR", 4);
-    *(u32 *)(view + 4) = 1;
-    *(volatile u32 *)(view + 8) = 0;
-    *(u32 *)(view + 12) = RECORD_SLOTS;
-    *(u32 *)(view + 16) = RECORD_ENTRY;
-    *(u32 *)(view + 20) = MAX_BONES;
-    __atomic_store_n(&gRec.view, view, __ATOMIC_RELEASE);
-    return 1;
-}
 
 static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
     u64 result = gSkeletonOriginal(node, mask, r8, r9);
@@ -814,8 +731,6 @@ static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
     QueryPerformanceCounter(&now);
     if (now - gLastPacket <= RELEASE_AFTER * gFrequency)
         pose_node(node);
-    if (gRec.on && gRec.view)
-        record_node(node, mask);
     return result;
 }
 
@@ -911,9 +826,6 @@ static CvarDataFn gCvarData;
 static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute;
 static volatile float gStepSeconds;
 static volatile double gStepTarget;  // absolute steps: the game time to reach
-static volatile float gRunSeconds;   // run mode: every frame advances exactly this much (recording a demo)
-#define RUN_FPS 1000
-static int gRunning;
 static struct {
     char magic[4];  // "DLRT"
     u32 available, frozen, step_done;
@@ -1031,33 +943,7 @@ static void update_time(int talking) {
         gStepping = 0;
         gTime.step_done = gStepRequest;
     }
-    // Run mode: frozen, but each frame moves on by exactly gRunSeconds, without the frame cap.
-    int run = frozen && gRunSeconds > 0 && gTime.frozen;
-    if (run && !gRunning) {
-        if (gFpsMax.ref.data)
-            cvar_set(&gFpsMax, RUN_FPS);
-        gRunning = 1;
-        gStepping = 0;
-    } else if (!run && gRunning) {
-        gRunning = 0;
-        if (frozen) {
-            framerate_set(FROZEN_STEP);
-            if (gFpsMax.ref.data && (gFpsMaxBefore <= 0 || gFpsMaxBefore > FROZEN_FPS))
-                cvar_set(&gFpsMax, FROZEN_FPS);
-        }
-    }
-    // host_framerate applies a frame late, so steering by the clock oscillates: a constant step keeps the frames
-    // on the grid the absolute seek before it started on.
-    if (run) {
-        // the first run frame lands on the absolute time given with it (frozen frames before it crept on)
-        double first, now;
-        if (gStepAbsolute && game_time(&now) && (first = gStepTarget - now) >= FROZEN_STEP && first < 1)
-            framerate_set(first);
-        else
-            framerate_set(gRunSeconds);
-        gStepAbsolute = 0;
-        gTime.step_done = gStepRequest;
-    } else if (frozen && gStepping) {
+    if (frozen && gStepping) {
         framerate_set(FROZEN_STEP);
         gStepping = 0;
         gTime.step_done = gStepRequest;
@@ -1751,7 +1637,7 @@ static DWORD WINAPI net_thread(void *arg) {
         gLastPacket = now;
         if ((n == 16 || n == 28) && bytes_equal(packet, (const u8 *)"DLRT", 4)) {
             // frozen u32, step request u32 (a new value = advance once), step seconds f32 [, flags u32 (1: step to
-            // the absolute game time f64 that follows, 2: run, every frame advances `seconds`), f64] -> gTime
+            // the absolute game time f64 that follows), f64] -> gTime
             float seconds = *(const float *)(packet + 12);
             u32 flags = n == 28 ? *(const u32 *)(packet + 16) : 0;
             if (flags & 1) {
@@ -1764,7 +1650,6 @@ static DWORD WINAPI net_thread(void *arg) {
                 if (seconds > 0 && seconds < 1)
                     gStepSeconds = seconds;
             }
-            gRunSeconds = (flags & 2) && seconds > 0 && seconds < 1 ? seconds : 0;
             gStepRequest = *(const u32 *)(packet + 8);
             gTimeFrozen = *(const u32 *)(packet + 4);
             sendto(s, (const char *)&gTime, sizeof(gTime), 0, &from, from_len);
@@ -1808,16 +1693,6 @@ static DWORD WINAPI net_thread(void *arg) {
                 __atomic_store_n(&gJitRequest, request, __ATOMIC_RELEASE);
             }
             sendto(s, (const char *)&gJit, sizeof(gJit), 0, &from, from_len);
-            continue;
-        }
-        if (n == 264 && bytes_equal(packet, (const u8 *)"DLRR", 4)) {
-            // on u32, ring file path (Windows path, UTF-8)[256] -> "DLRR", on, mapped, records claimed so far
-            packet[263] = 0;
-            u32 on = *(const u32 *)(packet + 4), mapped = record_map((const char *)packet + 8);
-            gRec.on = on && mapped;
-            u32 reply[4] = {0, gRec.on, mapped, gRec.view ? *(volatile u32 *)(gRec.view + 8) : 0};
-            memcpy(reply, "DLRR", 4);
-            sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
             continue;
         }
         if (n >= 80 && bytes_equal(packet, (const u8 *)"DLRK", 4)) {
