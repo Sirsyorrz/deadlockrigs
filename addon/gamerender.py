@@ -19,6 +19,7 @@ import json
 import math
 import mmap
 import os
+import random
 import shutil
 import socket
 import struct
@@ -65,6 +66,9 @@ _POSE_HEAD = struct.Struct('<4sIIII64s')  # slot, entity index (0 = newest uncla
 _POSE_REPLY = struct.Struct('<4sIII3f96s')
 _BIND_HEAD = struct.Struct('<4sIII')
 _BIND_BONE = struct.Struct('<8fi60s')
+_CLIENT_HEAD = struct.Struct('<4sIII64s')  # request, op, entity index, classname
+_CLIENT_REPLY = struct.Struct('<4sIIIi64s')  # request, state, available, entity index, message
+CLIENT_ONLY = 0x4000  # entity indices from here on are the client's own (no server has them)
 _TIME_REPLY = struct.Struct('<4sIIId')
 _PAWNS_HEAD = struct.Struct('<ifI')
 _PAWN_STATE = struct.Struct('<I3f3f100s')
@@ -390,6 +394,8 @@ class PoseChannel:
         self.sock.settimeout(0.5)
         self.addr = ('127.0.0.1', port)
         self.lock = threading.Lock()
+        # the bridge runs each request number once, and remembers the last few from earlier Blenders too
+        self.client_request = random.getrandbits(32)
 
     def _exchange(self, packet):
         with self.lock:
@@ -451,6 +457,41 @@ class PoseChannel:
             pawns.append({'entity': f[0], 'origin': f[1:4], 'angles': f[4:7],
                           'model': f[7].split(b'\0')[0].decode(errors='replace')})
         return {'tickcount': tickcount, 'curtime': curtime, 'pawns': pawns}
+
+    def _client(self, op, entity=0, classname='', body=b'', wait=True, timeout=15.0):
+        self.client_request = (self.client_request + 1) & 0xffffffff
+        request = self.client_request
+        packet = _CLIENT_HEAD.pack(b'DLRK', request, op, entity, classname.encode()[:63]) + body[:2048]
+        end = time.time() + timeout
+        while True:
+            try:
+                f = _CLIENT_REPLY.unpack_from(self._exchange(packet))
+            except TimeoutError:
+                f = None  # a long game frame (loading the model)
+            if f is not None and not wait:
+                return None
+            if f is not None and f[1] == request and f[2] == 2:
+                if f[4] < 0:
+                    raise ValueError(f[5].split(b'\0')[0].decode(errors='replace') or 'the game refused it')
+                return f[4]
+            if f is not None and not f[3] and f[2] != 1:
+                raise ConnectionError('this bridge cannot make client entities (game update?)')
+            if time.time() > end:
+                raise TimeoutError(f'the game did not make the {classname or "change"}')
+            time.sleep(0.01)
+
+    def client_spawn(self, classname, keys):
+        """Create a client-only entity (a demo has no server for ent_create) from string keyvalues, loading what it
+        uses; its entity index. It outlives demo seeks."""
+        body = b''.join(f'{k}\0{v}\0'.encode() for k, v in keys.items()) + b'\0'
+        return self._client(1, classname=classname, body=body)
+
+    def client_remove(self, entity):
+        self._client(2, entity, wait=False)
+
+    def client_move(self, entity, origin, angles):
+        """Place a client-only entity: game units, angles pitch yaw roll. Lands on the next game frame."""
+        self._client(3, entity, body=struct.pack('<6f', *origin, *angles), wait=False)
 
     def skeleton(self, slot, wait=2.0):
         """Bone names, parents and inverse binds (game model space) of the slot's model. A freshly bound slot has
@@ -789,6 +830,17 @@ class GameProp:
         self.sent = placement
         return out
 
+    def client_move(self, obj):
+        """For a client-only entity: (origin, angles) when it has to move, else None. Its scale is in the pose slot
+        (a client entity has no SetScale input), only its bounds keep the unscaled size."""
+        pos, angles, scale = placement = self.placement(obj)
+        old = self.sent
+        self.sent = placement
+        if old is None or math.dist(pos, old[0]) > 0.01 or max(
+                abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01:
+            return pos, angles
+        return None
+
 
 # Game light units (tools/map_environment.py, checked against the game's own lights): brightness is log2 of the
 # intensity, 1 = a Blender light of LIGHT_WATTS seen from 100 units. The game reads only brightness (brightness_lumens
@@ -881,6 +933,12 @@ class GameLight:
     def __init__(self, obj_name, entity, name, spec):
         self.obj_name, self.entity, self.name, self.spec = obj_name, entity, name, spec
         self.sent = None  # (origin, angles)
+
+    def moved(self, origin, angles):
+        old = self.sent
+        self.sent = (origin, angles)
+        return old is None or math.dist(origin, old[0]) > 0.01 or max(
+            abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01
 
     def commands(self, origin, angles):
         out = []
@@ -1384,6 +1442,21 @@ class Link:
     def min_vfov(self):
         return 1.0 if self.bridge else MIN_VFOV
 
+    @property
+    def client_side(self):
+        """A demo plays: there is no server, so models, rigs and lights are client-only entities the bridge makes."""
+        return self.replay is not None
+
+    def _remove_entity(self, entity):
+        if entity >= CLIENT_ONLY:
+            try:
+                self.poses.client_remove(entity)
+            except OSError:
+                pass
+        elif self.con and self.con.alive:
+            self.con.send(f'ent_remove {entity}')
+            self.settle_console()
+
     def allowed(self, view):
         # Only the console camera moves the hero (the game kills it outside the play area).
         return self.bridge is not None or view.inside()
@@ -1648,11 +1721,18 @@ class Link:
             puppet.replay = True
             self.puppets[arm.name] = puppet
             return puppet
-        bound = self.poses.pose(slot, model, entity=self._spawn(model), active=False)
+        entity = self._spawn(model)
+        bound = self.poses.pose(slot, model, entity=entity, active=False)
+        end = time.time() + 2.0
+        while bound is not None and not bound['count'] and self.client_side and time.time() < end:
+            # a paused demo has not set up the new entity's model yet
+            self.demo_pulse()
+            time.sleep(0.1)
+            bound = self.poses.pose(slot, model, entity=entity, active=False)
         if bound is None:
             raise TimeoutError(f'the game did not spawn {model}')
         if not bound['count']:
-            self.con.send(f'ent_remove {bound["entity"]}')
+            self._remove_entity(bound['entity'])
             raise ValueError('the map did not load this model: quit Deadlock and start it again from Blender '
                              '(Start Deadlock loads every rig\'s model)')
         names, parents, inv_binds = self.poses.skeleton(slot)
@@ -1670,6 +1750,11 @@ class Link:
         """Create a prop_dynamic of the model; its entity index. override: prop_dynamic_override, which also takes
         models whose prop data says physics only (breakables: prop_dynamic_create silently makes nothing), named
         so the server can be asked for it, at origin (game units)."""
+        if self.client_side:
+            keys = {'model': model}
+            if origin is not None:
+                keys['origin'] = '{:.2f} {:.2f} {:.2f}'.format(*origin)
+            return self.poses.client_spawn('prop_dynamic', keys)
         before = self.poses.entities(model)
         name = None
         if override:
@@ -1751,9 +1836,7 @@ class Link:
                 self.poses.pose(prop.slot, prop.model, entity=prop.entity, active=False)
             except OSError:
                 pass
-        if self.con and self.con.alive:
-            self.con.send(f'ent_remove {prop.entity}')
-            self.settle_console()
+        self._remove_entity(prop.entity)
         self._save_spawned()
 
     def remove_spawned(self):
@@ -1803,6 +1886,9 @@ class Link:
         name = f'{LIGHT_NAME}{os.getpid()}_{self.light_count}'
         values = {'targetname': name, 'origin': '{:.3f} {:.3f} {:.3f}'.format(*origin),
                   'angles': '{:.3f} {:.3f} {:.3f}'.format(*angles), **keys}
+        if self.client_side:
+            entity = self.poses.client_spawn(classname, values)
+            return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
         with self.con.lines_lock:
             self.con.lines.clear()
         self.con.send(f'ent_create {classname} {{' + ' '.join(f'"{k}" "{v}"' for k, v in values.items()) + '}')
@@ -1827,6 +1913,12 @@ class Link:
         light = GameLight(obj.name, entity, name, spec)
         # A barn as spawned lights only a small hot spot without its shadow until it is moved once (even to where
         # it already is).
+        if entity >= CLIENT_ONLY:
+            light.moved(origin, angles)
+            self.poses.client_move(entity, origin, angles)
+            self.lights[obj.name] = light
+            self.demo_pulse()
+            return light
         self.con.send(*light.commands(origin, angles))
         self.setpos_at = time.time()
         self.settle_console()
@@ -1901,9 +1993,7 @@ class Link:
 
     def remove_light(self, light):
         self.lights.pop(light.obj_name, None)
-        if self.con and self.con.alive:
-            self.con.send(f'ent_remove {light.entity}')
-            self.settle_console()
+        self._remove_entity(light.entity)
 
     def remove_leftover_lights(self):
         """Lights and game models an earlier Blender spawned and never removed."""
@@ -1931,7 +2021,7 @@ class Link:
                 continue
             try:
                 self.add_light(obj, depsgraph)
-            except (OSError, TimeoutError) as error:
+            except (OSError, ValueError) as error:
                 self.declined.add(obj.name)
                 self.error = f'{obj.name}: {error}'
 
@@ -1948,9 +2038,14 @@ class Link:
                 self.remove_light(light)
                 try:
                     self.add_light(obj, depsgraph)
-                except (OSError, TimeoutError) as error:
+                except (OSError, ValueError) as error:
                     self.declined.add(obj.name)
                     self.error = f'{obj.name}: {error}'
+                continue
+            if light.entity >= CLIENT_ONLY:
+                if light.moved(origin, angles):
+                    self.poses.client_move(light.entity, origin, angles)
+                    self.demo_pulse()
                 continue
             commands = light.commands(origin, angles)
             if commands:
@@ -2055,19 +2150,19 @@ class Link:
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""
-        if self.replay is not None:
-            self._sync_replay(depsgraph)
-            return
-        if replay_loading:
+        if replay_loading and self.replay is None:
             return  # the link reconnected for a replay that isn't playing yet: nothing could spawn in it
-        if self.running and self.poses:
-            self._sync_meshes(depsgraph, mesh_settle)
         if not (self.running and self.poses):
             return
+        if self.replay is not None:
+            self._sync_replay(depsgraph)
+        self._sync_meshes(depsgraph, mesh_settle)
         if self.late:
             self._check_late(depsgraph)
         for obj in depsgraph.objects:
             arm = obj.original
+            if self.replay is not None and arm.get('dlr_replay_entity'):
+                continue  # a replay's own heroes (_sync_replay)
             if (obj.type != 'ARMATURE' or not arm.get('dlrig') or arm.name in self.puppets
                     or arm.name in self.declined or not arm.visible_get()):
                 continue
@@ -2082,10 +2177,8 @@ class Link:
             self.send_poses(depsgraph)
 
     def _sync_replay(self, depsgraph):
-        """A demo spawns nothing: only rigs baked from it (Crop) go in, each posing its own hero of the replay. Heroes
-        the Replay panel hides are folded away."""
-        if not (self.running and self.poses):
-            return
+        """Rigs baked from the playing demo (Crop) pose its own heroes. Heroes the Replay panel hides are folded away.
+        """
         players = getattr(depsgraph.scene, 'dlr_replay_players', ())
         hidden = {p.entity for p in players if p.hide}
         if hidden != set(self.replay_hidden):
@@ -2110,8 +2203,6 @@ class Link:
             except (OSError, ValueError) as error:
                 self.declined.add(arm.name)
                 self.error = f'{arm.name}: {error}'
-        if self.puppets:
-            self.send_poses(depsgraph)
 
     def _fold_hidden(self):
         for entity, slot in list(self.replay_hidden.items()) + list(self.replay_stale.items()):
@@ -2192,8 +2283,7 @@ class Link:
             pass
         if puppet.replay:
             return
-        if self.con and self.con.alive:
-            self.con.send(f'ent_remove {puppet.entity}')
+        self._remove_entity(puppet.entity)
         self._save_spawned()
 
     def send_poses(self, depsgraph, settle=0.0):
@@ -2227,7 +2317,14 @@ class Link:
                     continue
                 arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj)
                 continue
-            commands = prop.commands(obj)
+            if prop.entity >= CLIENT_ONLY:
+                move = prop.client_move(obj)
+                if move:
+                    self.poses.client_move(prop.entity, *move)
+                    self.demo_pulse()
+                commands = ()
+            else:
+                commands = prop.commands(obj)
             if commands:
                 self.con.send(*commands)
                 self.setpos_at = time.time()
@@ -2240,7 +2337,7 @@ class Link:
                                     transform=True)
                 except OSError as error:
                     self.error = f'pose: {error}'
-            elif time.time() - self.setpos_at < PROP_SETTLE:
+            elif time.time() - self.setpos_at < PROP_SETTLE and prop.entity < CLIENT_ONLY:
                 arrived = False
         if not arrived and time.time() - self.setpos_at < SETPOS_NUDGE:
             self.nudge()
@@ -2259,16 +2356,23 @@ class Link:
             if changed:
                 self.demo_pulse()
             return True
-        commands = puppet.bodygroup_commands(obj)
+        client = puppet.entity >= CLIENT_ONLY
+        if self.replay is not None and data != puppet.last:
+            self.demo_pulse()
+        puppet.last = data
+        commands = () if client else puppet.bodygroup_commands(obj)
         if commands:
             self.con.send(*commands)
             self.setpos_at = time.time()
             self.settle_console()
         # The entity's bounds decide culling: keep the entity with the pose.
         if puppet.origin is None or math.dist(anchor, puppet.origin) > FOLLOW_DISTANCE:
-            self.con.send('ent_setpos {} {:.2f} {:.2f} {:.2f}'.format(puppet.entity, *anchor))
+            if client:
+                self.poses.client_move(puppet.entity, anchor, (0.0, 0.0, 0.0))
+            else:
+                self.con.send('ent_setpos {} {:.2f} {:.2f} {:.2f}'.format(puppet.entity, *anchor))
+                self.setpos_at = time.time()
             puppet.origin = anchor
-            self.setpos_at = time.time()
         try:
             bound = self.poses.pose(puppet.slot, puppet.model, data, len(puppet.bones), entity=puppet.entity)
         except OSError as error:
@@ -3728,9 +3832,8 @@ class DLR_PT_game(bpy.types.Panel):
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
-                if lk.replay is None:  # a demo spawns nothing
-                    col.operator('dlr.game_model_browser', icon='ADD')
-                    col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
+                col.operator('dlr.game_model_browser', icon='ADD')
+                col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
             row = uitext.buttons(context, col, DLR_OT_game_disconnect.bl_label,
                                  *([DLR_OT_game_quit.bl_label] if _session else []))

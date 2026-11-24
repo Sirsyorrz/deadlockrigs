@@ -691,6 +691,18 @@ static void __fastcall bounds_hook(uptr object) {
     gBoundsOriginal(object);
 }
 
+// The scene node of the entity at `index` (and the entity), or 0.
+static uptr entity_node(u32 index, uptr *instance_out) {
+    uptr list, chunk, instance, node, owner;
+    if (!gEntityList || !safe_read(gEntityList, &list, 8) || !list || !safe_read(list + 8 * (index >> 9), &chunk, 8) ||
+        !chunk || !safe_read(chunk + IDENTITY_STRIDE * (index & 511), &instance, 8) || !instance ||
+        !safe_read(instance + ENTITY_SCENE_NODE, &node, 8) || !node || !safe_read(node + NODE_OWNER, &owner, 8) ||
+        owner != instance)
+        return 0;
+    *instance_out = instance;
+    return node;
+}
+
 // Pose recorder: while on, every player pawn's world-space pose is copied into a ring in a shared file (like the
 // frame file) right after the game builds it, tagged with the clock. The add-on drains it while a demo plays fast.
 #define RECORD_SLOTS 1024
@@ -1075,57 +1087,400 @@ static struct {
     u64 handle;
 } gJit = {{'D', 'L', 'R', 'J'}};
 
-static void jit_load(void) {
-    static void *system;
-    static JitLoadFn load;
-    static ResourceStatusFn status;
-    static PurgeFn purge;
-    static ResourceNameFn set_name;
+static struct {
+    void *system;
+    JitLoadFn load;
+    ResourceStatusFn status;
+    PurgeFn purge;
+    ResourceNameFn set_name;
+} gRes;
+
+static void resolve_jit(void) {
+    HANDLE rs = GetModuleHandleW(L"resourcesystem.dll"), tier0 = GetModuleHandleW(L"tier0.dll");
+    HANDLE engine = GetModuleHandleW(L"engine2.dll");
+    gRes.set_name = engine ? (ResourceNameFn)SIGNATURE((uptr)engine, RESOURCE_NAME) : 0;
+    Factory factory = rs ? (Factory)GetProcAddress(rs, "CreateInterface") : 0;
+    uptr table = 0, fn_load = 0, fn_status;
+    gRes.system = factory ? factory("ResourceSystem013", 0) : 0;
+    gRes.purge = tier0 ? (PurgeFn)GetProcAddress(tier0, "?Purge@CBufferString@@QEAAXH@Z") : 0;
+    if (gRes.system && gRes.purge && gRes.set_name && safe_read((uptr)gRes.system, &table, 8) &&
+        safe_read(table + RS_JIT_SLOT * 8, &fn_load, 8) && safe_read(table + RS_STATUS_SLOT * 8, &fn_status, 8) &&
+        bytes_equal((const u8 *)fn_load, kJitPrologue, sizeof(kJitPrologue))) {
+        gRes.load = (JitLoadFn)fn_load;
+        gRes.status = (ResourceStatusFn)fn_status;
+    } else {
+        char note[128] = "jit load: resource system slots differ (game update?) ";
+        u64 n = slen(note);
+        uptr values[3] = {(uptr)gRes.system, gRes.system ? table - (uptr)rs : 0,
+                          gRes.system ? fn_load - (uptr)rs : 0};
+        for (int v = 0; v < 3 && n < sizeof(note) - 18; v++, note[n++] = ' ')
+            for (int shift = 36; shift >= 0; shift -= 4)
+                note[n++] = "0123456789abcdef"[(values[v] >> shift) & 15];
+        note[n - 1] = 0;
+        log_line(note);
+    }
+    gJit.available = gRes.load != 0;
+}
+
+// Main thread. path: the resource's name as the game writes it ("models/props/barrel_03.vmdl", no _c). Returns its
+// status after (3: resident), -1 when the resource system isn't there; before, if given, its status before.
+static i32 resource_load(const char *path, int query, i32 *before, u64 *handle) {
     static int tried;
     if (!tried) {
         tried = 1;
-        HANDLE rs = GetModuleHandleW(L"resourcesystem.dll"), tier0 = GetModuleHandleW(L"tier0.dll");
-        HANDLE engine = GetModuleHandleW(L"engine2.dll");
-        set_name = engine ? (ResourceNameFn)SIGNATURE((uptr)engine, RESOURCE_NAME) : 0;
-        Factory factory = rs ? (Factory)GetProcAddress(rs, "CreateInterface") : 0;
-        uptr table = 0, fn_load = 0, fn_status;
-        system = factory ? factory("ResourceSystem013", 0) : 0;
-        purge = tier0 ? (PurgeFn)GetProcAddress(tier0, "?Purge@CBufferString@@QEAAXH@Z") : 0;
-        if (system && purge && set_name && safe_read((uptr)system, &table, 8) && safe_read(table + RS_JIT_SLOT * 8, &fn_load, 8) &&
-            safe_read(table + RS_STATUS_SLOT * 8, &fn_status, 8) &&
-            bytes_equal((const u8 *)fn_load, kJitPrologue, sizeof(kJitPrologue))) {
-            load = (JitLoadFn)fn_load;
-            status = (ResourceStatusFn)fn_status;
-        } else {
-            char note[128] = "jit load: resource system slots differ (game update?) ";
-            u64 n = slen(note);
-            uptr values[3] = {(uptr)system, system ? table - (uptr)rs : 0, system ? fn_load - (uptr)rs : 0};
-            for (int v = 0; v < 3 && n < sizeof(note) - 18; v++, note[n++] = ' ')
-                for (int shift = 36; shift >= 0; shift -= 4)
-                    note[n++] = "0123456789abcdef"[(values[v] >> shift) & 15];
-            note[n - 1] = 0;
-            log_line(note);
-        }
-        gJit.available = load != 0;
+        resolve_jit();
     }
+    if (!gRes.load)
+        return -1;
+    static struct ResourceName name;
+    memset(&name, 0, sizeof(name));
+    name.allocated = 0xc0000000u | sizeof(name.text);
+    gRes.set_name(&name, path);
+    i32 was = gRes.status(gRes.system, &name);
+    u64 loaded = was == 3 || query ? was == 3 : gRes.load(gRes.system, &name, "JustInTimeManifest");
+    i32 after = gRes.status(gRes.system, &name);
+    gRes.purge(&name, 0);
+    if (before)
+        *before = was;
+    if (handle)
+        *handle = loaded;
+    return after;
+}
+
+static void jit_load(void) {
+    if (!gJit.available)
+        resource_load("", 1, 0, 0);
     u32 request = gJitRequest;
     if (request == gJit.done)
         return;
     gJit.handle = 0;
-    gJit.before = gJit.after = -1;
-    if (load) {
-        static struct ResourceName name;
-        memset(&name, 0, sizeof(name));
-        name.allocated = 0xc0000000u | sizeof(name.text);
-        int query = gJitPath[0] == '?';  // status only
-        set_name(&name, gJitPath + query);
-        gJit.before = status(system, &name);
-        gJit.handle = gJit.before == 3 || query ? gJit.before == 3 : load(system, &name, "JustInTimeManifest");
-        gJit.after = status(system, &name);
-        purge(&name, 0);
+    gJit.before = -1;
+    int query = gJitPath[0] == '?';  // status only
+    gJit.after = resource_load(gJitPath + query, query, &gJit.before, &gJit.handle);
+    if (gJit.after >= 0)
         log_line(gJitPath);
-    }
     gJit.done = request;
+}
+
+// Client-side entities, made the way the game's own CEntitySpawner<T>::Spawn sites do it (CTempEnts::PhysicsProp,
+// client ragdolls): keyvalues, create by classname, have the resource service load what they use, queue the spawn
+// and run the queue. A demo has no server for ent_create, so this is how replays get props, puppets and lights.
+// They also outlive demo seeks (the networked entities are made anew). Keyvalues are all strings, like
+// ent_create's. Client-only entities have indices >= 0x4000; only those can be moved or removed from here.
+#define SPAWN_TEXT 2048
+#define SPAWN_QUEUE 64
+#define SYS_KV_ALLOCATOR 0xcf8
+#define KV_CTOR_ALLOCATOR_CHECK 0x2f  // lea rax, [rcx+0xcf8] in the keyvalues ctor: the allocator it expects
+#define KV_REFCOUNT 0x20
+#define RS_PRECACHE_SLOT 35  // IGameResourceService::PrecacheEntitiesAndConfirmResourcesAreLoaded
+#define IDENTITY_FLAGS 0x30
+#define IDENTITY_SPAWN_FAILED (1u << 9)
+#define CLIENT_ONLY_INDEX 0x4000
+struct KeyId {
+    u32 hash, minus_one;
+    const char *name;
+};
+struct SpawnInfo {
+    uptr identity, keyvalues;
+    i32 hammer_id;
+    u32 mask;
+};
+typedef uptr(__fastcall *CreateByNameFn)(uptr, i32, const char *, i32, i32, i32, u8);
+typedef void(__fastcall *KvCtorFn)(uptr, uptr, u8);
+typedef uptr(__fastcall *KvKeyFn)(uptr, const struct KeyId *);
+typedef void(__fastcall *KvSetStringFn)(uptr, uptr, const char *);
+typedef void(__fastcall *PrecacheFn)(uptr, u32, i32, const struct SpawnInfo *, const float *);
+typedef void(__fastcall *QueueSpawnFn)(uptr, uptr, uptr);
+typedef void(__fastcall *SystemFn)(uptr);
+typedef u32(__fastcall *SpawnGroupFn)(uptr);
+typedef void(__fastcall *EntityFn)(uptr);
+typedef void(__fastcall *SetVectorFn)(uptr, const float *);
+typedef void *(__fastcall *AllocFn)(void *, u64);
+#define SPAWN_OP_CREATE 1
+#define SPAWN_OP_REMOVE 2
+#define SPAWN_OP_MOVE 3  // origin and angles (pitch yaw roll) as 6 floats where the keyvalues go
+#define JOB_FREE 0
+#define JOB_QUEUED 1
+#define JOB_DONE 2
+struct SpawnJob {
+    volatile u32 state;
+    u32 request, op, index;
+    char classname[64];
+    u32 text_size;
+    char text[SPAWN_TEXT];  // key \0 value \0 ...
+    i32 result;             // the entity index, -1 on failure
+    char message[64];
+};
+static struct SpawnJob gJobs[SPAWN_QUEUE];
+static volatile u32 gSpawnAvailable;
+static struct {
+    char magic[4];  // "DLRK"
+    u32 request, state, available;
+    i32 entity_index;
+    char message[64];
+} gSpawnReply = {{'D', 'L', 'R', 'K'}};
+
+static u32 murmur2_lower(const char *key) {
+    u32 n = (u32)slen(key), m = 0x5bd1e995, h = 0x31415926 ^ n;
+    u8 b[4];
+    const char *p = key;
+    for (; n >= 4; n -= 4, p += 4) {
+        for (int i = 0; i < 4; i++)
+            b[i] = (u8)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
+        u32 k = (u32)b[0] | (u32)b[1] << 8 | (u32)b[2] << 16 | (u32)b[3] << 24;
+        k *= m;
+        k ^= k >> 24;
+        k *= m;
+        h = h * m ^ k;
+    }
+    for (u32 i = 0; i < n; i++)
+        b[i] = (u8)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
+    switch (n) {
+    case 3:
+        h ^= (u32)b[2] << 16;  // fall through
+    case 2:
+        h ^= (u32)b[1] << 8;  // fall through
+    case 1:
+        h ^= b[0];
+        h *= m;
+    }
+    h ^= h >> 13;
+    h *= m;
+    return h ^ (h >> 15);
+}
+
+static void job_note(struct SpawnJob *job, const char *text) {
+    u64 n = slen(text);
+    if (n > sizeof(job->message) - 1)
+        n = sizeof(job->message) - 1;
+    memcpy(job->message, text, n);
+    job->message[n] = 0;
+}
+
+static struct {
+    uptr system_ptr, resource_ptr;
+    CreateByNameFn create;
+    KvCtorFn kv_ctor;
+    KvKeyFn kv_key;
+    KvSetStringFn kv_set;
+    QueueSpawnFn queue_spawn;
+    SystemFn execute;
+    SpawnGroupFn spawn_group;
+    EntityFn remove;
+    SetVectorFn set_origin, set_angles;
+    void *mem;
+    AllocFn alloc;
+} gSpawnFns;
+
+static int resolve_spawn(void) {
+    HANDLE tier0 = GetModuleHandleW(L"tier0.dll");
+    void **mem_var = tier0 ? (void **)GetProcAddress(tier0, "g_pMemAlloc") : 0;
+    uptr vtable;
+    gSpawnFns.system_ptr = SIGNATURE(gClient, ENT_SYSTEM);
+    gSpawnFns.resource_ptr = SIGNATURE(gClient, RESOURCE_SERVICE);
+    gSpawnFns.create = (CreateByNameFn)SIGNATURE(gClient, CREATE_BY_NAME);
+    gSpawnFns.kv_ctor = (KvCtorFn)SIGNATURE(gClient, KV_CTOR);
+    gSpawnFns.kv_key = (KvKeyFn)SIGNATURE(gClient, KV_KEY);
+    gSpawnFns.kv_set = (KvSetStringFn)SIGNATURE(gClient, KV_SET_STRING);
+    gSpawnFns.queue_spawn = (QueueSpawnFn)SIGNATURE(gClient, QUEUE_SPAWN);
+    gSpawnFns.execute = (SystemFn)SIGNATURE(gClient, EXECUTE_QUEUED);
+    gSpawnFns.spawn_group = (SpawnGroupFn)SIGNATURE(gClient, SPAWN_GROUP);
+    gSpawnFns.remove = (EntityFn)SIGNATURE(gClient, ENT_REMOVE);
+    gSpawnFns.set_origin = (SetVectorFn)SIGNATURE(gClient, ENT_SET_ORIGIN);
+    gSpawnFns.set_angles = (SetVectorFn)SIGNATURE(gClient, NODE_SET_ANGLES);
+    static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
+    if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
+        safe_read((uptr)gSpawnFns.mem, &vtable, 8))
+        safe_read(vtable + 8, &gSpawnFns.alloc, 8);
+    return gSpawnFns.system_ptr && gSpawnFns.resource_ptr && gSpawnFns.create && gSpawnFns.kv_ctor &&
+           gSpawnFns.kv_key && gSpawnFns.kv_set && gSpawnFns.queue_spawn && gSpawnFns.execute &&
+           gSpawnFns.spawn_group && gSpawnFns.remove && gSpawnFns.set_origin && gSpawnFns.set_angles &&
+           gSpawnFns.alloc && bytes_equal((const u8 *)gSpawnFns.kv_ctor + KV_CTOR_ALLOCATOR_CHECK, allocator_lea, 7);
+}
+
+// The client-only entity at `index` (its instance), checked against its identity, or 0.
+static uptr client_entity(u32 index) {
+    uptr instance, identity;
+    u32 handle;
+    if (index < CLIENT_ONLY_INDEX || !entity_node(index, &instance) ||
+        !safe_read(instance + ENTITY_IDENTITY, &identity, 8) || !safe_read(identity + IDENTITY_HANDLE, &handle, 4) ||
+        (handle & 0x7fff) != index)
+        return 0;
+    return instance;
+}
+
+static const char *keyvalue(const char *text, u32 size, const char *wanted) {
+    for (u32 at = 0; at < size && text[at];) {
+        const char *key = text + at;
+        at += (u32)slen(key) + 1;
+        if (at >= size)
+            break;
+        const char *value = text + at;
+        at += (u32)slen(value) + 1;
+        u32 i = 0;
+        while (key[i] && (key[i] | 32) == (wanted[i] | 32))
+            i++;
+        if (!key[i] && !wanted[i])
+            return value;
+    }
+    return 0;
+}
+
+static void create_entity(struct SpawnJob *job, uptr system) {
+    uptr resource = 0, resource_vtable = 0, precache = 0;
+    if (!safe_read(gSpawnFns.resource_ptr, &resource, 8) || !resource || !safe_read(resource, &resource_vtable, 8) ||
+        !safe_read(resource_vtable + RS_PRECACHE_SLOT * 8, &precache, 8)) {
+        job_note(job, "no resource service");
+        return;
+    }
+    // Strings the keyvalues may keep pointers to: never freed (a few hundred bytes a spawn).
+    char *text = gSpawnFns.alloc(gSpawnFns.mem, job->text_size + 1);
+    char *classname = gSpawnFns.alloc(gSpawnFns.mem, sizeof(job->classname));
+    uptr kv = (uptr)gSpawnFns.alloc(gSpawnFns.mem, 0x38);
+    if (!text || !classname || !kv) {
+        job_note(job, "out of memory");
+        return;
+    }
+    memcpy(text, job->text, job->text_size);
+    text[job->text_size] = 0;
+    memcpy(classname, job->classname, sizeof(job->classname));
+    gSpawnFns.kv_ctor(kv, system + SYS_KV_ALLOCATOR, 3);
+    (*(volatile u16 *)(kv + KV_REFCOUNT))++;
+    for (u32 at = 0; at < job->text_size && text[at];) {
+        const char *key = text + at;
+        at += (u32)slen(key) + 1;
+        if (at > job->text_size)
+            break;
+        const char *value = text + at;
+        at += (u32)slen(value) + 1;
+        struct KeyId id = {murmur2_lower(key), 0xffffffffu, key};
+        uptr slot = gSpawnFns.kv_key(kv, &id);
+        if (slot)
+            gSpawnFns.kv_set(kv, slot, value);
+    }
+    // The precache below only registers a model the map's manifests don't list (status 1), and the entity then
+    // draws ERROR: load it first, the way engine2 does just in time.
+    const char *model = keyvalue(text, job->text_size, "model");
+    if (model && resource_load(model, 0, 0, 0) == 0) {
+        job_note(job, "no such model");
+        return;
+    }
+    uptr entity = gSpawnFns.create(system, -1, classname, 0, -1, -1, 0), identity = 0;
+    u32 handle = 0, flags = 0;
+    if (!entity || !safe_read(entity + ENTITY_IDENTITY, &identity, 8) || !identity) {
+        job_note(job, "unknown or not spawnable classname");
+        return;
+    }
+    // movaps reads it
+    static const float world[12] __attribute__((aligned(16))) = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    struct SpawnInfo info = {identity, kv, -1, 0x1ffff};
+    ((PrecacheFn)precache)(resource, gSpawnFns.spawn_group(system), 1, &info, world);
+    safe_read(identity + IDENTITY_FLAGS, &flags, 4);
+    if (flags & IDENTITY_SPAWN_FAILED) {
+        job_note(job, "its resources did not load");
+        return;
+    }
+    gSpawnFns.queue_spawn(system, identity, kv);
+    gSpawnFns.execute(system);
+    safe_read(identity + IDENTITY_HANDLE, &handle, 4);
+    job->result = (i32)(handle & 0x7fff);
+}
+
+static void run_job(struct SpawnJob *job, uptr system) {
+    job->result = -1;
+    job->message[0] = 0;
+    if (job->op == SPAWN_OP_CREATE) {
+        create_entity(job, system);
+        return;
+    }
+    uptr instance = client_entity(job->index), node;
+    if (!instance) {
+        job_note(job, "no client-only entity at that index");
+        return;
+    }
+    if (job->op == SPAWN_OP_REMOVE) {
+        gSpawnFns.remove(instance);
+    } else if (job->op == SPAWN_OP_MOVE && job->text_size >= 24 && safe_read(instance + ENTITY_SCENE_NODE, &node, 8) &&
+               node) {
+        float values[6];
+        memcpy(values, job->text, sizeof(values));
+        gSpawnFns.set_origin(instance, values);
+        gSpawnFns.set_angles(node, values + 3);
+    } else {
+        job_note(job, "bad request");
+        return;
+    }
+    job->result = (i32)job->index;
+}
+
+// Main thread only (SetUpView): entity creation and spawning are main-thread work in the game too. Jobs run in the
+// order they were sent.
+static void spawn_entities(void) {
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        gSpawnAvailable = resolve_spawn();
+        if (!gSpawnAvailable)
+            log_line("client entities: signatures not found (game update?)");
+    }
+    for (;;) {
+        struct SpawnJob *next = 0;
+        for (u32 i = 0; i < SPAWN_QUEUE; i++) {
+            struct SpawnJob *job = &gJobs[i];
+            if (__atomic_load_n(&job->state, __ATOMIC_ACQUIRE) == JOB_QUEUED &&
+                (!next || (i32)(job->request - next->request) < 0))
+                next = job;
+        }
+        if (!next)
+            return;
+        uptr system = 0;
+        if (!gSpawnAvailable || !safe_read(gSpawnFns.system_ptr, &system, 8) || !system) {
+            next->result = -1;
+            job_note(next, "client entities unavailable");
+        } else {
+            run_job(next, system);
+        }
+        __atomic_store_n(&next->state, JOB_DONE, __ATOMIC_RELEASE);
+    }
+}
+
+// Net thread: queue a request (once per request number) and reply with its state.
+static void spawn_request(const u8 *packet, u32 n) {
+    u32 request = *(const u32 *)(packet + 4);
+    struct SpawnJob *job = 0, *oldest = 0;
+    int oldest_free = 0;
+    for (u32 i = 0; i < SPAWN_QUEUE && !job; i++) {
+        struct SpawnJob *j = &gJobs[i];
+        u32 state = __atomic_load_n(&j->state, __ATOMIC_ACQUIRE);
+        if (state != JOB_FREE && j->request == request)
+            job = j;
+        else if (state == JOB_FREE && !oldest_free)
+            oldest = j, oldest_free = 1;
+        else if (state == JOB_DONE && !oldest_free && (!oldest || (i32)(j->request - oldest->request) < 0))
+            oldest = j;
+    }
+    if (!job && oldest) {
+        u32 size = n - 80;
+        if (size > SPAWN_TEXT)
+            size = SPAWN_TEXT;
+        job = oldest;
+        job->request = request;
+        job->op = *(const u32 *)(packet + 8);
+        job->index = *(const u32 *)(packet + 12);
+        memcpy(job->classname, packet + 16, 64);
+        job->classname[63] = 0;
+        memcpy(job->text, packet + 80, size);
+        job->text_size = size;
+        job->result = -1;
+        job->message[0] = 0;
+        __atomic_store_n(&job->state, JOB_QUEUED, __ATOMIC_RELEASE);
+    }
+    gSpawnReply.request = request;
+    gSpawnReply.available = gSpawnAvailable;
+    gSpawnReply.state = job ? __atomic_load_n(&job->state, __ATOMIC_ACQUIRE) : JOB_FREE;
+    gSpawnReply.entity_index = job && gSpawnReply.state == JOB_DONE ? job->result : -1;
+    memcpy(gSpawnReply.message, job && gSpawnReply.state == JOB_DONE ? job->message : (job ? "" : "queue full"),
+           job ? sizeof(gSpawnReply.message) : 11);
 }
 
 static void __fastcall setup_hook(void *self, uptr opaque) {
@@ -1145,6 +1500,7 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     QueryPerformanceCounter(&time_now);
     update_time(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
     jit_load();
+    spawn_entities();
     if (time_now - gLastPacket <= RELEASE_AFTER * gFrequency)
         place_transforms();
 
@@ -1382,6 +1738,14 @@ static DWORD WINAPI net_thread(void *arg) {
             u32 reply[4] = {0, gRec.on, mapped, gRec.view ? *(volatile u32 *)(gRec.view + 8) : 0};
             memcpy(reply, "DLRR", 4);
             sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
+            continue;
+        }
+        if (n >= 80 && bytes_equal(packet, (const u8 *)"DLRK", 4)) {
+            // request u32 (each new number runs once), op u32 (1 create, 2 remove, 3 move), entity index u32,
+            // classname[64], then keyvalues "key\0value\0..." (create) or origin + angles f32[6] (move)
+            // -> "DLRK", request, state (1 queued, 2 done), available, entity index, message[64]
+            spawn_request(packet, (u32)n);
+            sendto(s, (const char *)&gSpawnReply, sizeof(gSpawnReply), 0, &from, from_len);
             continue;
         }
         if ((n == 68 || n == 72) && bytes_equal(packet, (const u8 *)"DLRL", 4)) {
