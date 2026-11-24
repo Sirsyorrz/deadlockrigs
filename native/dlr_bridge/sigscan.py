@@ -17,7 +17,8 @@ import pefile
 
 GAME = os.path.expanduser('~/.local/share/Steam/steamapps/common/Deadlock/game')
 MODULES = {'client': f'{GAME}/citadel/bin/win64/client.dll', 'tier0': f'{GAME}/bin/win64/tier0.dll',
-           'server': f'{GAME}/citadel/bin/win64/server.dll', 'engine2': f'{GAME}/bin/win64/engine2.dll'}
+           'server': f'{GAME}/citadel/bin/win64/server.dll', 'engine2': f'{GAME}/bin/win64/engine2.dll',
+           'scenesystem': f'{GAME}/bin/win64/scenesystem.dll'}
 
 # name, module, kind, rva (client 6865 / tier0 of the same date)
 #   func: signature at the address; ret: the return address of the call just before it; ref: a global, found
@@ -62,6 +63,12 @@ TARGETS = [
     # C_BaseEntity::AddToInterpolationList(entity, list, flag): network updates keep putting entities back on the
     # list whose pass decides they are ready to draw; client-only entities get none
     ('ENT_INTERPOLATE', 'client', 'func', 0x18f2270),
+    # C_OmniLight2's light update (entity, 1): rebuilds its light scene objects from the entity's fields (what
+    # RenderingChanged queues; castshadows 0/1 switches between 1 and 6 cube faces)
+    ('LIGHT_UPDATE', 'client', 'func', 0x138a920),
+    # Scene system work for one view (light binning: once per scene view, shadow views included) while its frame is
+    # being rendered; its first argument is the view, the camera origin at +0x4a0 (scenesystem of the same date)
+    ('SCENE_VIEW', 'scenesystem', 'func', 0x1b95e0),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 

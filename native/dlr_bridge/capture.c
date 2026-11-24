@@ -726,9 +726,8 @@ static i32 acquire_hook(void *device, u64 swapchain, u64 timeout, u64 semaphore,
     return vk.acquire(device, swapchain, timeout, semaphore, fence, index);
 }
 
-// What a presented image shows is set up a frame or two before its present (measured: an image presented right
-// after the bridge applied a camera can still show the previous one). Frames are tagged with the camera and clock
-// state seen two presents earlier, so a tag never claims more than the pixels show.
+// What a presented image shows: the main view the scene system rendered last (bridge.c, view marks). Without marks
+// (the game's own camera, or no scene view hook) the camera and clock state seen two presents earlier.
 static struct {
     u32 applied_seq, step_done, views;
 } gTagHistory[3];
@@ -747,6 +746,14 @@ static void count_present(void) {
 static void tag_slot(int slot) {
     u32 earlier = (u32)((gCap.presents + 1) % 3);  // two presents ago
     gCap.ring[slot].present = gCap.presents;
+    u32 rendered = gRenderedMark;
+    if (rendered && gStatus.views - gViewMarks[rendered - 1].views < VIEW_MARKS / 2) {  // not a stale mark
+        struct ViewMark *m = &gViewMarks[rendered - 1];
+        gCap.ring[slot].applied_seq = m->applied_seq;
+        gCap.ring[slot].step_done = m->step_done;
+        gCap.ring[slot].views = m->views;
+        return;
+    }
     gCap.ring[slot].applied_seq = gTagHistory[earlier].applied_seq;
     gCap.ring[slot].step_done = gTagHistory[earlier].step_done;
     gCap.ring[slot].views = gTagHistory[earlier].views;

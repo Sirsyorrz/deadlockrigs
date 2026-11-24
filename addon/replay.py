@@ -3,6 +3,7 @@
 Frame f of the timeline shows demo tick f * 64 / fps. The game draws entities INTERP_TICKS behind its clock, so the
 game time (client curtime) that shows tick T is (T + server_start_tick + INTERP_TICKS) / 64."""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -129,6 +130,9 @@ _seek_lock = threading.Lock()
 def request_seek(frame, rate, play=False):
     """Show the frame in the game. play: then let the demo run on in real time (the timeline is playing)."""
     with _seek_lock:
+        if _seek['busy'] and _seek.get('asked') == (frame, rate, play):
+            return  # the same frame twice is no scrubbing
+        _seek['asked'] = (frame, rate, play)
         _seek['scrub'] |= _seek['busy'] and not play
         _seek['want'] = (frame, rate, play)
         _seek['busy'] = True
@@ -214,8 +218,29 @@ def _playback_stopped(scene, _depsgraph=None):
     if lk is None or not lk.replay_playing:
         return
     lk.replay_playing = False
-    if _live(scene) is not None:
-        request_seek(scene.frame_current, fps(scene))
+    if _live(scene) is None:
+        return
+    rate = fps(scene)
+    frame = scene.frame_current
+    # Stop where the game is (it runs on its own clock, a little off Blender's): the timeline goes to the game's
+    # frame, rounded up so the seek is a short step forward. Seeking Blender's frame instead goes back through the
+    # demo's last full packet whenever the game was ahead: a jump back and forth on every pause.
+    try:
+        lk.demo_hold(True)
+        # demo_pause lands a frame or two later
+        now, end = -1.0, time.time() + 0.2
+        while time.time() < end:
+            before, now = now, lk.poses.time(True, lk.time_step)['game_time']
+            if now == before:
+                break
+            time.sleep(0.02)
+    except OSError:
+        now = -1.0
+    if now > 0 and abs(lk.replay.game_time(frame, rate) - now) < PLAY_DRIFT:
+        frame = math.ceil(lk.replay.frame(now, rate) - 1e-3)
+        if frame != scene.frame_current:
+            scene.frame_current = frame
+    request_seek(frame, rate)
 
 
 def _attach(lk, path, info):

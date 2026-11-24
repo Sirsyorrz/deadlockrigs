@@ -740,7 +740,7 @@ static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
 static void *install_entry_hook(uptr address, void *hook) {
     u8 *target = (u8 *)address;
     u8 *near = 0;
-    for (uptr at = (gClient - 0x10000) & ~0xffffull; !near && at > gClient - 0x70000000; at -= 0x10000)
+    for (uptr at = (address - 0x10000) & ~0xffffull; !near && at > address - 0x70000000; at -= 0x10000)
         near = VirtualAlloc((void *)at, 0x1000, 0x3000, 0x40);
     if (!near || address % 8)
         return 0;
@@ -1111,6 +1111,27 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 #define SPAWN_OP_CREATE 1
 #define SPAWN_OP_REMOVE 2
 #define SPAWN_OP_MOVE 3  // origin and angles (pitch yaw roll) as 6 floats where the keyvalues go
+#define SPAWN_OP_LIGHT 4  // a light's settings in place: two struct LightKeys (as it is, all zero to skip the check;
+                          // as it becomes)
+// C_OmniLight2 fields (client 6865), found by spawning lights that differ in one keyvalue. The add-on's idea of the
+// current values must match them before anything is written: a moved field fails the check instead of corrupting.
+#define LIGHT_COLOR_MODE 0xbb4
+#define LIGHT_COLOR 0xbb8  // r g b a
+#define LIGHT_BRIGHTNESS 0xbc0
+#define LIGHT_DIRECT 0xbc8
+#define LIGHT_SKIRT 0xcb4
+#define LIGHT_SIZE 0xcbc  // 3 floats
+#define LIGHT_RANGE 0xcc8
+#define LIGHT_CAST_SHADOWS 0xcec
+#define LIGHT_FOG 0xd18
+#define LIGHT_INNER_ANGLE 0xf20
+#define LIGHT_OUTER_ANGLE 0xf24
+struct LightKeys {
+    u8 color[4];
+    i32 color_mode, direct, cast_shadows, fog;
+    float brightness, skirt, size[3], range, inner_angle, outer_angle;
+};
+typedef void(__fastcall *LightUpdateFn)(uptr, u8);
 #define JOB_FREE 0
 #define JOB_QUEUED 1
 #define JOB_DONE 2
@@ -1181,6 +1202,7 @@ static struct {
     EntityFn remove;
     SetVectorFn set_origin, set_angles;
     InterpolateFn interpolate;
+    LightUpdateFn light_update;
     void *mem;
     AllocFn alloc;
 } gSpawnFns;
@@ -1202,6 +1224,7 @@ static int resolve_spawn(void) {
     gSpawnFns.set_origin = (SetVectorFn)SIGNATURE(gClient, ENT_SET_ORIGIN);
     gSpawnFns.set_angles = (SetVectorFn)SIGNATURE(gClient, NODE_SET_ANGLES);
     gSpawnFns.interpolate = (InterpolateFn)SIGNATURE(gClient, ENT_INTERPOLATE);
+    gSpawnFns.light_update = (LightUpdateFn)SIGNATURE(gClient, LIGHT_UPDATE);
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
         safe_read((uptr)gSpawnFns.mem, &vtable, 8))
@@ -1349,6 +1372,46 @@ static void create_entity(struct SpawnJob *job, uptr system) {
     watch_ready((u32)job->result);
 }
 
+static int light_keys(uptr instance, struct LightKeys *k) {
+    return safe_read(instance + LIGHT_COLOR, k->color, 4) &&
+           safe_read(instance + LIGHT_COLOR_MODE, &k->color_mode, 4) &&
+           safe_read(instance + LIGHT_DIRECT, &k->direct, 4) &&
+           safe_read(instance + LIGHT_CAST_SHADOWS, &k->cast_shadows, 4) &&
+           safe_read(instance + LIGHT_FOG, &k->fog, 4) && safe_read(instance + LIGHT_BRIGHTNESS, &k->brightness, 4) &&
+           safe_read(instance + LIGHT_SKIRT, &k->skirt, 4) && safe_read(instance + LIGHT_SIZE, k->size, 12) &&
+           safe_read(instance + LIGHT_RANGE, &k->range, 4) &&
+           safe_read(instance + LIGHT_INNER_ANGLE, &k->inner_angle, 4) &&
+           safe_read(instance + LIGHT_OUTER_ANGLE, &k->outer_angle, 4);
+}
+
+// Main thread. Changing a light by respawning it leaves the scene dark for a frame or more (in a paused demo until
+// the next pulse) and flickers while a slider is dragged; in place it changes on the next frame, paused or not.
+static void set_light(struct SpawnJob *job, uptr instance) {
+    struct LightKeys was, now, want;
+    memcpy(&was, job->text, sizeof(was));
+    memcpy(&want, job->text + sizeof(was), sizeof(want));
+    static const struct LightKeys unchecked;
+    int check = !bytes_equal((const u8 *)&was, (const u8 *)&unchecked, sizeof(was));
+    if (!gSpawnFns.light_update || !light_keys(instance, &now) ||
+        (check && !bytes_equal((const u8 *)&now, (const u8 *)&was, sizeof(now)))) {
+        job_note(job, "light fields differ (game update?)");
+        return;
+    }
+    memcpy((void *)(instance + LIGHT_COLOR), want.color, 4);
+    *(i32 *)(instance + LIGHT_COLOR_MODE) = want.color_mode;
+    *(i32 *)(instance + LIGHT_DIRECT) = want.direct;
+    *(i32 *)(instance + LIGHT_CAST_SHADOWS) = want.cast_shadows;
+    *(i32 *)(instance + LIGHT_FOG) = want.fog;
+    *(float *)(instance + LIGHT_BRIGHTNESS) = want.brightness;
+    *(float *)(instance + LIGHT_SKIRT) = want.skirt;
+    memcpy((void *)(instance + LIGHT_SIZE), want.size, 12);
+    *(float *)(instance + LIGHT_RANGE) = want.range;
+    *(float *)(instance + LIGHT_INNER_ANGLE) = want.inner_angle;
+    *(float *)(instance + LIGHT_OUTER_ANGLE) = want.outer_angle;
+    gSpawnFns.light_update(instance, 1);
+    job->result = (i32)job->index;
+}
+
 static void run_job(struct SpawnJob *job, uptr system) {
     job->result = -1;
     job->message[0] = 0;
@@ -1359,6 +1422,13 @@ static void run_job(struct SpawnJob *job, uptr system) {
     uptr instance = client_entity(job->index), node;
     if (!instance) {
         job_note(job, "no client-only entity at that index");
+        return;
+    }
+    if (job->op == SPAWN_OP_LIGHT) {
+        if (job->text_size == 2 * sizeof(struct LightKeys))
+            set_light(job, instance);
+        else
+            job_note(job, "bad request");
         return;
     }
     if (job->op == SPAWN_OP_REMOVE) {
@@ -1449,6 +1519,48 @@ static void spawn_request(const u8 *packet, u32 n) {
            job ? sizeof(gSpawnReply.message) : 11);
 }
 
+// Which main view a presented image shows. How far SetUpView runs ahead of the present that shows its view changes
+// with load (measured: the pixels one present behind the state at the present, and in a 1280x720 demo level with
+// it), so a tag taken at the present can name a camera the pixels don't show yet, or one they already left. Each
+// bridge-driven view carries its number in the low bits of the origin's x (at most 15 ulp: ~0.01 units at 16000),
+// and the scene system reads it back while it renders that view; the present after it shows it.
+#define VIEW_MARKS 16
+struct ViewMark {
+    float origin[3];
+    u32 applied_seq, step_done, views;
+};
+static struct ViewMark gViewMarks[VIEW_MARKS];
+static volatile u32 gRenderedMark;  // the last rendered main view's mark + 1; 0 until one was seen
+typedef u64(__fastcall *SceneViewFn)(uptr, u64, u64, u64);
+static SceneViewFn gSceneViewOriginal;
+
+static void mark_view(uptr view, u32 seq) {
+    u32 mark = gStatus.views % VIEW_MARKS, bits;
+    memcpy(&bits, (void *)(view + VIEW_ORIGIN), 4);
+    bits = (bits & ~(u32)(VIEW_MARKS - 1)) | mark;
+    memcpy((void *)(view + VIEW_ORIGIN), &bits, 4);
+    memcpy((void *)(view + VIEW_AUX_ORIGIN), &bits, 4);
+    memcpy((void *)(view + VIEW_EXTRA_ORIGIN), &bits, 4);
+    struct ViewMark *m = &gViewMarks[mark];
+    memcpy(m->origin, (void *)(view + VIEW_ORIGIN), 12);
+    m->applied_seq = seq;
+    m->step_done = gTime.step_done;
+    m->views = gStatus.views;
+}
+
+// Any thread, once per scene view (shadow views too: their origins match no mark).
+static u64 __fastcall scene_view_hook(uptr view, u64 a2, u64 a3, u64 a4) {
+    float origin[3];
+    u32 bits;
+    if (view && safe_read(view + VIEW_ORIGIN, origin, 12)) {
+        memcpy(&bits, origin, 4);
+        u32 mark = bits % VIEW_MARKS;
+        if (floats_equal(gViewMarks[mark].origin, origin, 3))
+            gRenderedMark = mark + 1;
+    }
+    return gSceneViewOriginal(view, a2, a3, a4);
+}
+
 static void __fastcall setup_hook(void *self, uptr opaque) {
     uptr caller = (uptr)__builtin_return_address(0);
     gOriginal(self, opaque);
@@ -1488,6 +1600,8 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
         *(float *)(view + VIEW_FOV) = c.fov;
     if (c.aspect > 0.01f)
         *(float *)(view + VIEW_ASPECT) = c.aspect;
+    if (gSceneViewOriginal)
+        mark_view(view, c.seq);
     gStatus.applied_seq = c.seq;
 }
 
@@ -1859,6 +1973,10 @@ static DWORD WINAPI worker(void *arg) {
         return 0;
     }
     gStatus.state = 1;
+    uptr scenesystem = (uptr)GetModuleHandleW(L"scenesystem.dll");
+    uptr scene_view = scenesystem ? SIGNATURE(scenesystem, SCENE_VIEW) : 0;
+    if (scene_view)
+        gSceneViewOriginal = (SceneViewFn)install_entry_hook(scene_view, (void *)&scene_view_hook);
     if (!gSkeleton || !gEntityList || !bytes_equal((const u8 *)gSkeleton, kSkeletonPrologue, sizeof(kSkeletonPrologue)))
         set_message("camera hook installed; skeleton routine differs: no posing");
     else if (!(gSkeletonOriginal = (SkeletonFn)install_entry_hook(gSkeleton, (void *)&skeleton_hook)))

@@ -87,8 +87,9 @@ REPLAY_STEP_MAX = 4.0
 REPLAY_TOLERANCE = 1e-3
 # a seek gets to its time through the last REPLAY_PREROLL seconds in steps of REPLAY_RUN_STEP, like playback
 REPLAY_PREROLL = 1.0
-REPLAY_CREPT = 0.05
+REPLAY_CREPT = 0.008  # half a 60 fps frame: a paused demo doesn't creep, a frame step back must not count as there
 REPLAY_RUN_STEP = 1 / 30
+CUT_FRAMES = 2  # a capture skips this many frames after its camera (see capture_stream)
 PAWN_SLOT = POSE_SLOTS - 1  # holds the player's own hero folded away
 STALE_RAGDOLLS = 8
 DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a changed pose  # pose slots a replay may use folding away ragdolls left over from before a seek
@@ -485,6 +486,12 @@ class PoseChannel:
     def client_move(self, entity, origin, angles):
         """Place a client-only entity: game units, angles pitch yaw roll. Lands on the next game frame."""
         self._client(3, entity, body=struct.pack('<6f', *origin, *angles), wait=False)
+
+    def client_light(self, entity, want, was=None):
+        """Change a client-only light_omni2's settings in place (light_struct packing). With was (what it has now)
+        the bridge checks the game's fields hold that first and the call waits: ValueError if they don't."""
+        body = (was if was is not None else bytes(_LIGHT_KEYS.size)) + want
+        self._client(4, entity, body=body, wait=was is not None)
 
     def skeleton(self, slot, wait=2.0):
         """Bone names, parents and inverse binds (game model space) of the slot's model. A freshly bound slot has
@@ -919,9 +926,22 @@ class LateSpawn:
         self.next_check = 0.0
 
 
+_LIGHT_KEYS = struct.Struct('<4B4i8f')  # bridge.c struct LightKeys
+
+
+def light_struct(keys):
+    """light_entity keys as the bridge's struct LightKeys (what it can change in place)."""
+    r, g, b = (int(v) for v in keys['color'].split())
+    return _LIGHT_KEYS.pack(r, g, b, 255, int(keys['colormode']), int(keys['directlight']), int(keys['castshadows']),
+                            int(keys['fog']), float(keys['brightness']), float(keys['skirt']),
+                            *(float(v) for v in keys['size_params'].split()), float(keys['range']),
+                            float(keys['inner_angle']), float(keys['outer_angle']))
+
+
 class GameLight:
     """A runtime light entity kept at a Blender light. Moves go by console (ent_setpos/ent_setang, a server tick
-    later); any other change (energy, colour, cone, shadows) spawns it again."""
+    later); any other change (energy, colour, cone, shadows) spawns it again, or for a client-only light is made in
+    place by the bridge."""
 
     def __init__(self, obj_name, entity, name, spec):
         self.obj_name, self.entity, self.name, self.spec = obj_name, entity, name, spec
@@ -1422,6 +1442,10 @@ class Link:
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
         self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
         self.replay_playing = False  # the timeline plays: the demo runs on its own clock, Blender follows
+        # The viewport shows no stream frame set up before this bridge view number: a seek replays the demo from
+        # its last full packet and steps through the preroll, all drawn, and that is a jump back and forth.
+        self.frames_after = 0
+        self.light_in_place = True  # True: untried, 'checked', False: the bridge can't (respawn instead)
         self.settle_nudges = 0
         self.frames_error = ''  # why the bridge's frame capture didn't start
         self.pawn_at = None
@@ -2053,6 +2077,8 @@ class Link:
                 self.remove_light(light)
                 continue
             classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
+            if (classname, keys) != light.spec and self._light_in_place(light, classname, keys):
+                light.spec = (classname, keys)
             if (classname, keys) != light.spec:
                 self.remove_light(light)
                 try:
@@ -2062,9 +2088,9 @@ class Link:
                     self.error = f'{obj.name}: {error}'
                 continue
             if light.entity >= CLIENT_ONLY:
+                # a paused demo moves a light without a pulse
                 if light.moved(origin, angles):
                     self.poses.client_move(light.entity, origin, angles)
-                    self.demo_pulse()
                 continue
             commands = light.commands(origin, angles)
             if commands:
@@ -2073,6 +2099,25 @@ class Link:
         if moved:
             self.setpos_at = time.time()
             self.settle_console()
+
+    def _light_in_place(self, light, classname, keys):
+        """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
+        first change of a session checks the game's fields are where the bridge expects them."""
+        old_class, old_keys = light.spec
+        if (light.entity < CLIENT_ONLY or not self.light_in_place or classname != old_class
+                or keys.get('enabled') != old_keys.get('enabled')):
+            return False
+        try:
+            checked = self.light_in_place == 'checked'
+            self.poses.client_light(light.entity, light_struct(keys), None if checked else light_struct(old_keys))
+            self.light_in_place = 'checked'
+            return True
+        except (ValueError, KeyError) as error:
+            self.light_in_place = False
+            print(f'Deadlock: lights change by respawning ({error})')
+        except OSError:
+            pass
+        return False
 
     def hide_player(self):
         """Fold the player's own hero (the session needs one, and it stands where the shots are) into a point: every
@@ -2400,6 +2445,11 @@ class Link:
                     latest = self.stream.wait(shows_view)  # the stream thread restarted the frames meanwhile
                 if latest is None:
                     raise TimeoutError('no game frame with the camera from the bridge')
+                # Frame tags are exact (bridge view marks): the first frame after a camera cut is drawn without
+                # the game's temporal history (the world comes out dark). Two frames later it has caught up.
+                first = latest[3]['views']
+                settled = self.stream.wait(lambda tags: shows_view(tags) and tags['views'] >= first + CUT_FRAMES)
+                latest = settled or latest
             else:
                 if not self.bridge.wait_applied(seq):
                     raise TimeoutError('the game did not take the camera')
@@ -2452,12 +2502,22 @@ class Link:
         quick: no preroll (about a second faster; blends and aim smoothing can be off a little), for scrubbing.
         False if it didn't get there in time."""
         with self.seek_lock:
+            self.frames_after = math.inf
             try:
-                done = self._replay_seek(target, timeout, exact, 0.0 if quick else REPLAY_PREROLL)
-                self.replay_rough = quick or (self.replay_rough and not done)
-                return done
+                return self._replay_seek(target, timeout, exact, 0.0 if quick else REPLAY_PREROLL)
             finally:
                 self.demo_hold(hold)
+                self.frames_after = self._views_now()
+
+    def _views_now(self):
+        try:
+            return self.bridge.status()['views'] if self.bridge else 0
+        except OSError:
+            return 0
+
+    def shows_frame(self, tags):
+        """A stream frame may go to the viewport: not one drawn while a seek was on its way."""
+        return tags is None or tags['views'] >= self.frames_after
 
     def _replay_seek(self, target, timeout, exact, preroll):
         if not self.poses:
@@ -2485,6 +2545,10 @@ class Link:
                 if ragdolls is None:
                     ragdolls = self._ragdolls()
                 state = self._replay_goto(target - preroll, clock, end)
+                # rough: shown without running through the frames before (a preroll-less goto or one big step)
+                self.replay_rough = not preroll
+            elif not preroll and target - state['game_time'] > REPLAY_RUN_STEP * 1.5:
+                self.replay_rough = True
             if state['game_time'] < target - REPLAY_TOLERANCE:
                 self.demo_hold(False)
             state = self._replay_march(target, state, clock, end, preroll)
@@ -2856,6 +2920,8 @@ def _stream_texture(lk, region_width):
     if latest is None:
         return None
     buf, arrived, seq = latest[:3]
+    if _stream_tex is not None and not lk.shows_frame(latest[3] if len(latest) > 3 else None):
+        return _stream_tex
     if _stream_tex is None or _stream_tex[0] != seq:
         w, h = lk.stream.size
         texels = np.frombuffer(buf, np.float32)
