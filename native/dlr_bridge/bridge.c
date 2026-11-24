@@ -237,6 +237,25 @@ static void game_server_dll(WCHAR *out) {
     wcopy(out + n, tail);
 }
 
+// Whether a resource the add-on writes (game path, no _c) is on disk in the overlay (<overlay>\\bin\\win64 holds
+// this file).
+static int overlay_has(const char *path) {
+    WCHAR full[768];
+    DWORD n = GetModuleFileNameW(gModule, full, 512);
+    for (int up = 0; up < 3; up++) {  // file name, win64, bin
+        while (n && full[n - 1] != '\\' && full[n - 1] != '/')
+            n--;
+        if (up < 2 && n)
+            n--;
+    }
+    for (const char *c = path; *c && n < 760; c++)
+        full[n++] = *c == '/' ? '\\' : (WCHAR)(u8)*c;
+    full[n++] = '_';
+    full[n++] = 'c';
+    full[n] = 0;
+    return GetFileAttributesW(full) != 0xffffffffu;
+}
+
 // The bridge writes into the game's memory: it only ever starts in an -insecure (no VAC) process. Matched as a
 // whole argument, so "-insecure_x" or a path containing it doesn't count.
 static int has_insecure(void) {
@@ -1409,8 +1428,14 @@ static void create_entity(struct SpawnJob *job, uptr system) {
     }
     // The precache below only registers a model the map's manifests don't list (status 1), and the entity then
     // draws ERROR: load it first, the way engine2 does just in time.
+    // A missing file loads too, as the ERROR model. Only the add-on's own models can be missing (game models are
+    // picked from the VPKs' file list); those are loose files in the overlay, which a session end clears.
     const char *model = keyvalue(text, job->text_size, "model");
-    if (model && resource_load(model, 0, 0, 0) == 0) {
+    static const char own[] = "models/dlrigs/";
+    u32 own_model = 0;
+    while (model && own[own_model] && (model[own_model] | 32) == own[own_model])
+        own_model++;
+    if (model && ((!own[own_model] && !overlay_has(model)) || resource_load(model, 0, 0, 0) == 0)) {
         job_note(job, "no such model");
         return;
     }
