@@ -60,6 +60,7 @@ SEND_INTERVAL = 1 / 60
 FRAME = '.dlr_game_frame'
 ENGINE_ID = 'DLR_DEADLOCK_GAME'
 BRIDGE_PORT = 29001
+LIVE_FIND_FOR = 5.0  # s after an export to find its model's vertex buffer before giving up on live vertices
 _BRIDGE_COMMAND = struct.Struct('<4sII3f3fff')
 _BRIDGE_STATUS = struct.Struct('<4sIIIIii3f3fff96s')
 _POSE_HEAD = struct.Struct('<4sIIII64s')  # slot, entity index (0 = newest unclaimed by model), flags, count, model
@@ -762,6 +763,17 @@ def search_game_models(text, limit=MODEL_SEARCH_MAX):
     return [model for _, _, model in hits[:limit]]
 
 
+def _shape_key_values(obj, depsgraph):
+    """The object's shape key values as drivers and animation set them in this depsgraph (None: no keys)."""
+    key = getattr(obj.data, 'shape_keys', None)
+    if key is None:
+        return None
+    key = key.evaluated_get(depsgraph)
+    values = np.empty(len(key.key_blocks), np.float32)
+    key.key_blocks.foreach_get('value', values)
+    return values.tobytes()
+
+
 def scene_prop_models():
     return sorted({m for m in (prop_model(obj) for obj in bpy.data.objects) if m})
 
@@ -769,11 +781,19 @@ def scene_prop_models():
 class GameMesh:
     """An object's own mesh, exported as a game model (gamemodel.export) and drawn by a GameProp."""
 
-    def __init__(self, model, scale, skin=None):
+    def __init__(self, model, scale, skin=None, layout=None):
         self.model, self.scale = model, scale
         # skinned (gamemodel.Skin's armature name): posed by the rig, scale is where it sits on the rig
         self.skin = skin
         self.changed_at = None  # when the mesh, its materials or its scale last changed, until exported again
+        self.rebuild = False  # materials or scale changed, or the topology: only a new export carries that
+        self.exported_at = time.time()
+        # live vertices (VertexChannel): the model's vertex buffer in the game, the bytes in it, and the shape
+        # key values they were made with
+        self.layout = layout
+        self.handle = None
+        self.current = layout.rows.tobytes() if layout is not None else b''
+        self.keys = None
 
 
 class GameProp:
@@ -1150,6 +1170,117 @@ def frames_path(port=BRIDGE_PORT):
     return f'/dev/shm/dlr-frames-{port}'  # the same tmpfs in Steam's containers (game and Blender) and the host
 
 
+def verts_path(port=BRIDGE_PORT):
+    if sys.platform == 'win32':
+        return os.path.join(tempfile.gettempdir(), f'dlr-verts-{port}')
+    return f'/dev/shm/dlr-verts-{port}'
+
+
+class VertexChannel:
+    """New vertices for models the game already loaded (live_vertices): the bridge knows every vertex buffer the
+    renderer's allocator made since hook(), finds a model's by its exact size, and copies ranges of a shared file
+    into it before the next frame. A model only qualifies when it loaded after hook()."""
+
+    HOOK_TIMEOUT = 30.0  # the bridge scans the game's memory once
+    COPIES = 64
+
+    def __init__(self, port=BRIDGE_PORT):
+        self.addr = ('127.0.0.1', port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.lock = threading.Lock()
+        self.path = verts_path(port)
+        self.game_path = self.path if sys.platform == 'win32' else 'Z:' + self.path.replace('/', '\\')
+        self.file = None
+        self.map = None
+        self.size = 0
+
+    def _ask(self, packet, timeout=2.0):
+        with self.lock:
+            self.sock.setblocking(False)
+            try:
+                while True:
+                    self.sock.recvfrom(65536)
+            except (BlockingIOError, OSError):
+                pass
+            self.sock.settimeout(timeout)
+            self.sock.sendto(b'DLRV' + packet, self.addr)
+            return self.sock.recvfrom(65536)[0]
+
+    def hook(self):
+        """Hook the allocator (once per game; again is harmless). False: this bridge or renderer can't."""
+        data = self._ask(struct.pack('<IQ', 4, 0), self.HOOK_TIMEOUT)
+        return len(data) >= 12 and struct.unpack_from('<I', data, 8)[0] > 0
+
+    def find(self, size, expect):
+        """The vertex buffer of exactly `size` bytes holding `expect` (checked at its start, middle and end), or
+        None."""
+        data = self._ask(struct.pack('<IQQ', 1, size, 0))
+        found = struct.unpack_from('<I', data, 4)[0]
+        handles = struct.unpack_from(f'<{2 * found}Q', data, 12)[0::2]
+        part = min(1024, len(expect))
+        checks = sorted({0, (len(expect) - part) // 2, len(expect) - part})
+        for handle in handles:
+            for at in checks:
+                reply = self._ask(struct.pack('<IQII', 3, handle, at, part))
+                state, length = struct.unpack_from('<II', reply, 4)
+                if state != 0 or reply[12:12 + length] != expect[at:at + part]:
+                    break
+            else:
+                return handle
+        return None
+
+    def _reserve(self, size):
+        if self.map is not None and size <= self.size:
+            return
+        size = max(size, 2 * self.size, 1 << 22)
+        if self.map is not None:
+            self.map.close()
+        if self.file is None:
+            self.file = open(self.path, 'w+b')
+        self.file.truncate(size)
+        self.map = mmap.mmap(self.file.fileno(), size)
+        self.size = size
+        reply = self._ask(struct.pack('<IQ256s', 5, size, self.game_path.encode()[:255]))
+        if struct.unpack_from('<I', reply, 4)[0] != 0:
+            raise OSError('vertices: ' + reply[12:76].split(b'\0')[0].decode(errors='replace'))
+
+    def upload(self, writes):
+        """writes: [(handle, bytes)], each the whole buffer. Returns the handles the game no longer has."""
+        gone = []
+        for start in range(0, len(writes), self.COPIES):
+            batch = writes[start:start + self.COPIES]
+            self._reserve(sum(len(b) for _, b in batch))
+            ranges, at = [], 0
+            for handle, data in batch:
+                self.map[at:at + len(data)] = data
+                ranges.append(struct.pack('<QIIQ', handle, 0, len(data), at))
+                at += len(data)
+            reply = self._ask(struct.pack('<II', 6, len(batch)) + b''.join(ranges))
+            state, skipped = struct.unpack_from('<II', reply, 4)
+            if state != 0 or skipped:
+                # which ones: each that doesn't read back is gone (a model unloaded, or the allocator moved it)
+                for handle, data in batch:
+                    back = self._ask(struct.pack('<IQII', 3, handle, 0, min(256, len(data))))
+                    if struct.unpack_from('<I', back, 4)[0] != 0:
+                        gone.append(handle)
+                if state != 0 and not gone:
+                    raise OSError('vertices: ' + reply[12:76].split(b'\0')[0].decode(errors='replace'))
+        return gone
+
+    def close(self):
+        if self.map is not None:
+            self.map.close()
+            self.map = None
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+        self.sock.close()
+
+
 class BridgeFrames:
     """The game's own frames: the bridge copies each presented image on the GPU into a shared file, tagged with
     the camera and clock step it shows. Exact pixels at the game's render size, no window grab, no guessed
@@ -1418,6 +1549,8 @@ class Link:
         self.start_camera = None
         self.history = deque(maxlen=120)  # (time sent, View), for pairing stream frames with views
         self.poses = None
+        self.verts = None  # VertexChannel: shape keys of game meshes without an export
+        self.model_salt = f'{random.getrandbits(32):08x}'
         self.puppets = {}  # armature name -> Puppet
         self.props = {}  # object name -> GameProp
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
@@ -1578,6 +1711,15 @@ class Link:
             bridge.close()
         else:
             self.poses = PoseChannel()
+            # before anything spawns: only models loaded after this can take live vertices
+            verts = VertexChannel()
+            try:
+                if verts.hook():
+                    self.verts = verts
+            except OSError as error:
+                gamelaunch.log(f'live vertices off: {error}')
+            if self.verts is None:
+                verts.close()
         if self.bridge is None and not self.launched:
             # The console camera rewrites the user's own camera and HUD settings: only in a game Blender started.
             self.con.close()
@@ -1709,6 +1851,9 @@ class Link:
         if self.poses:
             self.poses.close()
             self.poses = None
+        if self.verts:
+            self.verts.close()
+            self.verts = None
         if self.bridge:
             self.bridge.release()
             self.bridge.close()
@@ -2168,6 +2313,7 @@ class Link:
                 if obj is not None and obj.data and obj.data.name not in (data or ()):
                     continue
                 mesh.changed_at = now
+                mesh.rebuild |= names is None
 
     def meshes_settled(self):
         """Some changed game mesh has been still long enough to export."""
@@ -2197,20 +2343,67 @@ class Link:
             mesh = self.meshes.get(orig.name)
             if mesh is not None:
                 if len(scale) != len(mesh.scale) or max(abs(a - b) for a, b in zip(scale, mesh.scale)) > 1e-4:
-                    mesh.scale, mesh.changed_at = scale, now
+                    mesh.scale, mesh.changed_at, mesh.rebuild = scale, now, True
+                if self._live(orig, depsgraph, mesh, now, wait=not settle):
+                    continue
                 if mesh.changed_at is None or now - mesh.changed_at < settle:
                     continue
             game = game or game_dir()
             try:
-                model = gamemodel.export(orig, depsgraph, game, scale)
+                model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '')
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
                 continue
-            self.meshes[orig.name] = GameMesh(model, scale, mod.object.name if mod else None)
+            mesh = GameMesh(model, scale, mod.object.name if mod else None, layout)
+            mesh.keys = _shape_key_values(orig, depsgraph)
+            self.meshes[orig.name] = mesh
         # Hidden, taken out or gone: exported afresh if it comes back (the files of an unchanged mesh are kept).
         for name in set(self.meshes) - wanted:
             del self.meshes[name]
+
+    def _live(self, obj, depsgraph, mesh, now, wait=False):
+        """Shape keys moved or the mesh was edited without changing its topology: the new vertices go into the model
+        the game has loaded, no export. True when that is done (or nothing changed), False when it needs one.
+        wait (renders): a model still loading is waited for rather than drawn as it was."""
+        if mesh.rebuild or mesh.layout is None or self.verts is None:
+            return False
+        keys = _shape_key_values(obj, depsgraph)
+        if mesh.changed_at is None and keys == mesh.keys:
+            return True
+        while mesh.handle is None:
+            try:
+                mesh.handle = self.verts.find(mesh.layout.size, mesh.current)
+            except OSError:
+                mesh.handle = None
+            if mesh.handle is None and wait and time.time() - mesh.exported_at < LIVE_FIND_FOR:
+                time.sleep(0.1)
+                continue
+            if mesh.handle is None:
+                # not drawn yet (a model loads ~1 s after its entity), else it never will be: export afresh
+                if time.time() - mesh.exported_at > LIVE_FIND_FOR:
+                    mesh.rebuild = True
+                    mesh.changed_at = mesh.changed_at or now
+                    return False
+                return mesh.changed_at is None
+        data = gamemodel.live_vertices(obj, depsgraph, mesh.layout, mesh.scale if not mesh.skin else (1, 1, 1))
+        if data is None:
+            mesh.rebuild = True
+            mesh.changed_at = mesh.changed_at or now
+            return False
+        if data != mesh.current:
+            try:
+                gone = self.verts.upload([(mesh.handle, data)])
+            except OSError as error:
+                self.error = f'{obj.name}: {error}'
+                return True
+            if gone:
+                mesh.handle = None  # moved by the allocator: found again by its bytes next time
+                return True
+            mesh.current = data
+        mesh.keys = keys
+        mesh.changed_at = None
+        return True
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""

@@ -226,14 +226,42 @@ def _corner_arrays(mesh):
             bitangents)
 
 
-def mesh_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
-    """(positions in game units, packed tangent frames, uvs, triangles, material index per triangle) of an object's
-    evaluated mesh in its own space with scale applied, axes turned to the game's (x forward), one vertex per
-    distinct corner. A negative scale mirrors it. The game culls back faces: an open mesh (some edge with one face)
-    gets each triangle twice, the copy facing the other way, unless its material has Backface Culling on.
-    Tangents (for normal maps) are Blender's, from the active uv map. With a Skin: in the rig's rest shape (the
-    pose Blender deformed it with undone), in armature space, and also returns its (bone names, per vertex bone
-    indices into them, weights), scale unused."""
+@dataclass
+class Loops:
+    """An evaluated mesh per Blender face corner (loop), in game model space: position (game units), normal,
+    tangent, bitangent, uv (the game's v), the vertex; the triangles (their loops, facing out) and materials; with
+    a skin, per vertex bone indices and weights. Triangulation can change as the mesh moves; per loop nothing does."""
+    pos: np.ndarray
+    normals: np.ndarray
+    tangents: np.ndarray
+    bitangents: np.ndarray
+    uv: np.ndarray
+    verts: np.ndarray
+    tris: np.ndarray
+    mat: np.ndarray
+    is_open: bool
+    skin: tuple = None  # (bone names, bones, weights) per vertex
+
+
+@dataclass
+class Corners:
+    """Per triangle corner of the game model (mesh_arrays): position, packed tangent frame, uv, the Blender vertex
+    and loop it comes from, +1 or -1 for the back-facing copy of an open mesh; the triangles' materials; with a skin,
+    per corner bone indices and weights."""
+    pos: np.ndarray
+    frames: np.ndarray
+    uv: np.ndarray
+    verts: np.ndarray
+    loops: np.ndarray
+    sign: np.ndarray
+    mat: np.ndarray
+    skin: tuple = None
+
+
+def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
+    """An object's evaluated mesh as Loops, in its own space with scale applied, axes turned to the game's
+    (x forward). A negative scale mirrors it. Tangents (for normal maps) are Blender's, from the active uv map. With
+    a Skin: in the rig's rest shape (the pose Blender deformed it with undone), in armature space, scale unused."""
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh()
     triangulated = None
@@ -242,65 +270,89 @@ def mesh_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
             bone_order, vbones, vweights, blend = _skin_weights(mesh, obj, skin)
         if mesh.uv_layers.active is not None and _has_ngons(mesh):
             triangulated = _ngons_triangulated(mesh)
-        loops, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(
+        tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(
             triangulated or mesh)
     finally:
         if triangulated is not None:
             import bpy
             bpy.data.meshes.remove(triangulated)
         evaluated.to_mesh_clear()
-    nt = len(mat)
-    if not nt:
+    if not len(mat):
         raise NoFaces(f'{obj.name} has no faces')
     if skin is not None:
         # undo the pose per vertex: rest = blend^-1 @ space @ deformed
         undo = np.linalg.inv(blend) @ skin.space
         lin, shift = undo[:, :3, :3], undo[:, :3, 3]
         mirrored = np.linalg.det(skin.space[:3, :3]) < 0
+        loop_lin = lin[vert_of_loop]
+        co = (np.einsum('cij,cj->ci', loop_lin, co[vert_of_loop]) + shift[vert_of_loop]).astype(np.float32)
+        normals = np.einsum('cji,cj->ci', np.linalg.inv(loop_lin), normals).astype(np.float32)
+        tangents = np.einsum('cij,cj->ci', loop_lin, tangents).astype(np.float32)
+        bitangents = np.einsum('cij,cj->ci', loop_lin, bitangents).astype(np.float32)
     else:
         scale = np.array(scale, np.float32)
         scale = np.copysign(np.maximum(np.abs(scale), 1e-6), scale)
         mirrored = np.prod(scale) < 0
+        co = co[vert_of_loop] * scale
+        normals = normals / scale
+        # tangent and bitangent lie along the surface: they scale like positions
+        tangents, bitangents = tangents * scale, bitangents * scale
     if mirrored:
-        loops = loops.reshape(-1, 3)[:, ::-1].reshape(-1)  # mirrored: keep the faces facing out
-    if is_open:
+        tris = tris.reshape(-1, 3)[:, ::-1].reshape(-1)  # mirrored: keep the faces facing out
+    # Blender +y is game +x (GAME_FROM_BLENDER turns 90 degrees about z).
+    return Loops((co @ TURN.T / UNIT).astype(np.float32), normals @ TURN.T, tangents @ TURN.T, bitangents @ TURN.T,
+                 uv * [1, -1] + [0, 1],  # the game's v runs down from the top of the image
+                 vert_of_loop, tris, mat, is_open, None if skin is None else (bone_order, vbones, vweights))
+
+
+def _pack(lp, loops, sign):
+    """Packed tangent frames of these loops (sign -1: the back-facing copy)."""
+    normals = lp.normals[loops] * sign[:, None]
+    normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    tangents = lp.tangents[loops]
+    tangents = tangents - normals * np.einsum('ij,ij->i', tangents, normals)[:, None]
+    # The game's bitangent is w cross(n, t); w picks Blender's, so Blender's tangent-space normals carry over.
+    w = np.where(np.einsum('ij,ij->i', np.cross(normals, tangents), lp.bitangents[loops]) < 0, -1.0, 1.0)
+    return pack_frames(normals, tangents, w)
+
+
+def corner_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None, lp=None):
+    """The game model's triangle corners (Corners) of loop_arrays. The game culls back faces: an open mesh (some
+    edge with one face) gets each triangle twice, the copy facing the other way, unless its material has Backface
+    Culling on."""
+    lp = lp or loop_arrays(obj, depsgraph, scale, skin)
+    loops, mat = lp.tris, lp.mat
+    nt = len(mat)
+    if lp.is_open:
         both = np.repeat(_two_sided(obj, int(mat.max()) + 1)[mat], 3)
         flipped = loops.reshape(-1, 3)[:, ::-1].reshape(-1)[both]
         loops = np.concatenate([loops, flipped])
         mat = np.concatenate([mat, mat[both[::3]]])
     sign = np.ones(len(loops), np.float32)
     sign[nt * 3:] = -1
-    verts = vert_of_loop[loops]
-    if skin is not None:
-        corner_lin = lin[verts]
-        co = (np.einsum('cij,cj->ci', corner_lin, co[verts]) + shift[verts]).astype(np.float32)
-        normals = np.einsum('cji,cj->ci', np.linalg.inv(corner_lin), normals[loops]).astype(np.float32)
-        normals *= sign[:, None]
-        tangents = np.einsum('cij,cj->ci', corner_lin, tangents[loops]).astype(np.float32)
-        bitangents = np.einsum('cij,cj->ci', corner_lin, bitangents[loops]).astype(np.float32)
-    else:
-        co = co[verts] * scale
-        normals = normals[loops] / scale * sign[:, None]
-        # tangent and bitangent lie along the surface: they scale like positions
-        tangents, bitangents = tangents[loops] * scale, bitangents[loops] * scale
-    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
-    uv = uv[loops] * [1, -1] + [0, 1]  # the game's v runs down from the top of the image
-    # Blender +y is game +x (GAME_FROM_BLENDER turns 90 degrees about z).
-    pos = co @ TURN.T / UNIT
-    normals, tangents, bitangents = normals @ TURN.T, tangents @ TURN.T, bitangents @ TURN.T
-    tangents -= normals * np.einsum('ij,ij->i', tangents, normals)[:, None]
-    # The game's bitangent is w cross(n, t); w picks Blender's, so Blender's tangent-space normals carry over.
-    w = np.where(np.einsum('ij,ij->i', np.cross(normals, tangents), bitangents) < 0, -1.0, 1.0)
-    frames = pack_frames(normals, tangents, w)
-    # Corners alike in position, frame and uv share a vertex.
-    rows = [np.round(pos, 4), frames[:, None].astype(np.float64), np.round(uv, 5)]
-    if skin is not None:
-        rows += [vbones[verts], np.round(vweights[verts], 4)]
+    verts = lp.verts[loops]
+    return Corners(lp.pos[loops], _pack(lp, loops, sign), lp.uv[loops], verts, loops, sign, mat,
+                   None if lp.skin is None else (lp.skin[0], lp.skin[1][verts], lp.skin[2][verts]))
+
+
+def mesh_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
+    """(positions, packed tangent frames, uvs, triangles, material index per triangle, the corner each vertex is
+    made from) of corner_arrays, one vertex per distinct corner; with a Skin also (bone names, per vertex bone
+    indices into them, weights). Corners share a vertex when they come from the same Blender vertex with the same
+    frame and uv (not by position: lips cut apart sit on each other at rest and must part when the face moves), so
+    the vertices stay the same while shape keys or bones move the mesh (live_vertices)."""
+    return _dedupe(corner_arrays(obj, depsgraph, scale, skin))
+
+
+def _dedupe(c):
+    rows = [c.verts[:, None].astype(np.float64), c.frames[:, None].astype(np.float64), np.round(c.uv, 5)]
+    if c.skin is not None:
+        rows += [c.skin[1], np.round(c.skin[2], 4)]
     _, first, index = np.unique(np.concatenate(rows, axis=1), axis=0, return_index=True, return_inverse=True)
-    out = pos[first], frames[first], uv[first], index.reshape(-1).astype(np.uint32), mat
-    if skin is None:
+    out = c.pos[first], c.frames[first], c.uv[first], index.reshape(-1).astype(np.uint32), c.mat, first
+    if c.skin is None:
         return out
-    return out + ((bone_order, vbones[verts][first], vweights[verts][first]),)
+    return out + ((c.skin[0], c.skin[1][first], c.skin[2][first]),)
 
 
 def _image_floats(image):
@@ -677,7 +729,6 @@ def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None):
         raise ValueError(f'{MODEL_TEMPLATE} changed its vertex layout')
     for f in fields:
         _set_int(f, 'm_nOffset', VERTEX_FIELDS[(f['m_pSemanticName'].v, f['m_nSemanticIndex'].v)])
-    layout = [('pos', '<f4', 3), ('uv', '<f2', 2), ('normal', '<u4')]
     vertex_size = VERTEX_SIZE
     if skin is not None:
         for semantic, shader_semantic, fmt, offset in SKIN_FIELDS:
@@ -687,14 +738,10 @@ def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None):
             f['m_Format'] = s2res.Node(s2res.UINT32, fmt)
             _set_int(f, 'm_nOffset', offset)
             fields.append(f)
-        layout += [('bones', 'u1', 4), ('weights', 'u1', 4)]
         vertex_size = SKIN_VERTEX_SIZE
     vb['m_inputLayoutFields'].v = fields
 
-    rows = np.zeros(len(pos), layout)
-    rows['pos'], rows['uv'], rows['normal'] = pos, uv, frames
-    if skin is not None:
-        rows['bones'], rows['weights'] = skin.bones, skin.weights
+    rows = _vertex_rows(pos, frames, uv, skin)
     index_size = 2 if len(pos) <= 0xFFFF else 4
     vblock, iblock = vb['m_nBlockIndex'].v, ib['m_nBlockIndex'].v
     res.blocks[vblock].data = rows.tobytes()
@@ -739,19 +786,22 @@ def model_name(obj):
     return re.sub(r'[^a-z0-9_]+', '_', obj.name.lower()).strip('_') or 'mesh'
 
 
-def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0)):
-    """Write an object's mesh as a game model into the session overlay; its path ('models/dlrigs/custom/x.vmdl').
-    '' when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity only scales
-    uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an edit needs a
-    new name."""
+def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt=''):
+    """Write an object's mesh as a game model into the session overlay: its path ('models/dlrigs/custom/x.vmdl')
+    and Layout, ('', None) when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity
+    only scales uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an
+    edit needs a new name (or, same topology, live_vertices into the loaded one). salt goes into the name: a model
+    whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it."""
     root = overlay_root(game)
     skin = skin_of(obj, depsgraph)
     try:
-        arrays = mesh_arrays(obj, depsgraph, scale, skin)
+        lp = loop_arrays(obj, depsgraph, scale, skin)
     except NoFaces:
-        return ''
-    pos, frames, uv, indices, mat = arrays[:5]
-    skin_data = _skin_data(skin, pos, *arrays[5]) if skin else None
+        return '', None
+    corners = corner_arrays(obj, depsgraph, lp=lp)
+    arrays = _dedupe(corners)
+    pos, frames, uv, indices, mat, corner_of = arrays[:6]
+    skin_data = _skin_data(skin, pos, *arrays[6]) if skin else None
     tri_indices = indices.reshape(-1, 3)
     order = np.argsort(mat, kind='stable')
     tri_indices, mat = tri_indices[order], mat[order]
@@ -763,12 +813,60 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0)):
         material = slots[slot_index].material if slot_index < len(slots) else None
         groups.append((write_material(game, root, material), first, count))
     indices = tri_indices.reshape(-1)
-    digest = [pos.tobytes(), frames.tobytes(), uv.tobytes(), indices.tobytes(), groups]
+    digest = [pos.tobytes(), frames.tobytes(), uv.tobytes(), indices.tobytes(), groups, salt]
     if skin_data:
         digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
-    _write(root, model_path, model_file(game, model_path, pos, frames, uv, indices, groups, skin_data))
-    return model_path
+    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data)
+    _write(root, model_path, data)
+    return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
+                              _vertex_rows(pos, frames, uv, skin_data), _topology(lp))
+
+
+@dataclass
+class Layout:
+    """How an exported model's vertex buffer is made from the mesh: the loop each vertex is (and -1 for a back-facing
+    copy), the rows as exported, and the topology they hold for (live_vertices refuses a different one)."""
+    loops: np.ndarray
+    sign: np.ndarray
+    rows: np.ndarray
+    topology: str
+
+    @property
+    def size(self):
+        return self.rows.nbytes
+
+
+def _vertex_rows(pos, frames, uv, skin_data=None):
+    layout = [('pos', '<f4', 3), ('uv', '<f2', 2), ('normal', '<u4')]
+    if skin_data is not None:
+        layout += [('bones', 'u1', 4), ('weights', 'u1', 4)]
+    rows = np.zeros(len(pos), layout)
+    rows['pos'], rows['uv'], rows['normal'] = pos, uv, frames
+    if skin_data is not None:
+        rows['bones'], rows['weights'] = skin_data.bones, skin_data.weights
+    return rows
+
+
+def _topology(lp):
+    """What a model's vertices are made of, as a hash: each loop's vertex, uv and material, and the skin weights."""
+    material = np.full(len(lp.verts), -1, np.int32)
+    material[lp.tris] = np.repeat(lp.mat, 3)
+    parts = [lp.verts.tobytes(), material.tobytes(), np.round(lp.uv, 5).astype(np.float32).tobytes(), lp.is_open]
+    if lp.skin is not None:
+        parts += [lp.skin[1].astype(np.int32).tobytes(), np.round(lp.skin[2], 3).astype(np.float32).tobytes()]
+    return _short_hash(*parts)
+
+
+def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0)):
+    """The vertex buffer bytes of an exported model for the mesh as it is now (shape keys, modifiers, a skinned
+    mesh's rest shape under its current shape keys), or None when its topology changed (export it again)."""
+    lp = loop_arrays(obj, depsgraph, scale, skin_of(obj, depsgraph))
+    if _topology(lp) != layout.topology:
+        return None
+    rows = layout.rows.copy()
+    rows['pos'], rows['normal'] = lp.pos[layout.loops], _pack(lp, layout.loops, layout.sign)
+    return rows.tobytes()
 
 
 def _skin_data(skin, pos, order, vbones, vweights):
