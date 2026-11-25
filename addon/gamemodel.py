@@ -382,6 +382,47 @@ def _image_floats(image):
     return px.reshape(h, w, 4)[::-1]
 
 
+def _tile_floats(image, number):
+    """A UDIM tile's stored values like _image_floats (image.pixels only holds the first tile), from its packed data
+    or its file; None when it can't be read (missing, or a Blender before 5.3 without imbuf pixel buffers)."""
+    import bpy
+    import imbuf
+    if not hasattr(imbuf, 'load_from_buffer') or not hasattr(imbuf.types.ImBuf, 'with_buffer'):
+        return None
+    data = next((p.packed_file.data for p in image.packed_files if p.tile_number == number and p.packed_file), None)
+    try:
+        if data is not None:
+            buf = imbuf.load_from_buffer(data)
+        else:
+            path = bpy.path.abspath(image.filepath_raw or image.filepath, library=image.library)
+            u, v = (number - 1001) % 10 + 1, (number - 1001) // 10 + 1
+            buf = imbuf.load(path.replace('<UDIM>', str(number)).replace('<UVTILE>', f'u{u}_v{v}'))
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+    try:
+        with buf.with_buffer() as view:
+            px = np.array(view, copy=True)
+    finally:
+        buf.free()
+    px = px.astype(np.float32) / 255 if px.dtype == np.uint8 else px.astype(np.float32)
+    if px.ndim == 2:
+        px = px[..., None]
+    if px.shape[2] < 3:
+        px = np.concatenate([np.repeat(px[..., :1], 3, axis=2), px[..., 1:2]], axis=2)
+    if px.shape[2] == 3:
+        px = np.concatenate([px, np.ones(px.shape[:2] + (1,), np.float32)], axis=2)
+    return px[::-1]
+
+
+def _load_image(image, tile=None):
+    if tile is None:
+        return _shrink(_image_floats(image))
+    px = _tile_floats(image, tile)
+    if px is None and image.tiles and tile == image.tiles[0].number:
+        px = _image_floats(image)
+    return None if px is None else _shrink(px)
+
+
 def _shrink(px):
     while max(px.shape[:2]) > MAX_TEXTURE:
         px = s2res._half_size(px)
@@ -402,8 +443,8 @@ def _linked_image(socket):
         node = node.inputs[0].links[0].from_node
     if node.type != 'TEX_IMAGE' or node.image is None or node.image.size[0] <= 0:
         return None
-    if node.inputs['Vector'].is_linked or node.projection != 'FLAT':
-        return None  # read through other coordinates: nodecolor samples it
+    if node.inputs['Vector'].is_linked or node.projection != 'FLAT' or node.image.source == 'TILED':
+        return None  # other coordinates or UDIM tiles: nodecolor samples it
     if channel is None and output == 'Alpha':
         channel = 3
     return node.image, channel
@@ -508,7 +549,7 @@ def material_reader(obj=None, depsgraph=None):
                 texels_cache[key] = nodecolor.Texels(obj, depsgraph, shape, slots or None)
             return texels_cache[key]
 
-        return nodecolor.Material(lambda img: _shrink(_image_floats(img)), MAX_TEXTURE, texels, uv_names)
+        return nodecolor.Material(_load_image, MAX_TEXTURE, texels, uv_names)
 
     return reader
 

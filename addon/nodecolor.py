@@ -310,7 +310,8 @@ class Texels:
         uv = self.uv_maps.get(self.active_uv)
         if uv is not None and len(self.tris):
             p = uv[self.tris][..., :2].astype(np.float64)
-            p -= np.floor(p.min(axis=1, keepdims=True))  # tiles past 0..1 repeat
+            tile = np.floor(p.min(axis=1, keepdims=True))
+            p -= tile  # tiles past 0..1 repeat
             x, y = p[..., 0] * w, (1 - p[..., 1]) * h
             x0 = np.clip(np.ceil(x.min(1) - 0.5), 0, w - 1).astype(np.int64)
             x1 = np.clip(np.floor(x.max(1) - 0.5), 0, w - 1).astype(np.int64)
@@ -342,6 +343,7 @@ class Texels:
                 bary[flat] = np.stack([w0, w1, w2], axis=1)[inside]
                 start = stop
         tri, bary = tri.reshape(h, w), bary.reshape(h, w, 3)
+        tiles = tile[:, 0].astype(np.float32) if uv is not None and len(self.tris) else np.zeros((1, 2), np.float32)
         for _ in range(DILATE):
             empty = tri < 0
             if not empty.any() or empty.all():
@@ -354,6 +356,7 @@ class Texels:
                     bary[fill] = np.roll(bary, (dy, dx), axis=(0, 1))[fill]
                     empty &= ~fill
         self.tri, self.bary, self.covered = tri, bary, tri >= 0
+        self.tile = np.where(self.covered[..., None], tiles[np.maximum(tri, 0)], 0).astype(np.float32)
 
     def per_loop(self, values):
         """(h, w, k) of a per-loop (n, k) array, 0 where no triangle reaches."""
@@ -415,14 +418,21 @@ class Material:
         self._texels = {}
         self._images = {}
 
-    def image(self, image):
-        px = self._images.get(image.name)
-        if px is None:
-            px = self.load_image(image).copy()
-            if not image.is_float and image.colorspace_settings.name.lower() in ('srgb', 'srgb (legacy)'):
-                px[..., :3] = _srgb_to_linear(px[..., :3])
-            self._images[image.name] = px
-        return px
+    def image(self, image, tile=None):
+        key = (image.name, tile)
+        if key not in self._images:
+            px = self.load_image(image) if tile is None else self.load_image(image, tile)
+            if px is not None:
+                px = px.copy()
+                if not image.is_float and image.colorspace_settings.name.lower() in ('srgb', 'srgb (legacy)'):
+                    px[..., :3] = _srgb_to_linear(px[..., :3])
+            self._images[key] = px
+        return self._images[key]
+
+    def tiles(self, image):
+        """A UDIM image's tiles that could be read: {number: pixels}."""
+        out = {t.number: self.image(image, t.number) for t in image.tiles}
+        return {n: px for n, px in out.items() if px is not None}
 
     def shape_for(self, sock):
         sizes = []
@@ -527,8 +537,11 @@ class Evaluator:
         image = node.image
         if image is None or image.size[0] <= 0 or node.projection != 'FLAT':
             raise Unsupported(node.name)
-        px = self.material.image(image)
         vec = self.socket(node.inputs['Vector'], groups) if node.inputs['Vector'].is_linked else self._uv()
+        if image.source == 'TILED':
+            got = self._tiled(image, vec, node.interpolation == 'Closest')
+            return Value(got[..., 3], 'f') if out.name == 'Alpha' else Value(got[..., :3], 'c')
+        px = self.material.image(image)
         if vec.grid and px.shape[:2] == tuple(self.shape):
             got = px
         else:
@@ -537,6 +550,22 @@ class Evaluator:
         if out.name == 'Alpha':
             return Value(got[..., 3], 'f')
         return Value(got[..., :3], 'c')
+
+    def _tiled(self, image, vec, closest):
+        """A UDIM image read per texel from the tile its uv falls in (1001 + u + 10 v); missing tiles are black."""
+        uv = vec.data if vec.spatial else np.broadcast_to(vec.data, tuple(self.shape) + (3,))
+        if vec.grid and self.material.texels_for is not None:
+            # the layout grid is the uv folded into 0..1 per triangle: put back the tile each texel came from
+            offset = self.material.texels(self.shape).tile
+            uv = uv.copy()
+            uv[..., :2] += offset
+        number = 1001 + np.floor(uv[..., 0]).astype(np.int64) + 10 * np.floor(uv[..., 1]).astype(np.int64)
+        got = np.zeros(uv.shape[:-1] + (4,), np.float32)
+        for n, px in self.material.tiles(image).items():
+            inside = number == n
+            if inside.any():
+                got[inside] = sample(px, uv[inside], 'REPEAT', closest)
+        return got
 
     def _uvmap(self, node, out, groups):
         return self._uv(node.uv_map or None)
