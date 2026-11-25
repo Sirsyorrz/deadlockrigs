@@ -1,4 +1,5 @@
-// Vertex buffers of loaded models, rewritten from Blender (faces). Included by capture.c.
+// Vertex buffers of loaded models, rewritten from Blender (faces). Included by capture.c. The D3D11 renderer's
+// side (CreateBuffer/Release hooks, UpdateSubresource in the present) is in capture_dx11.c and shares gVerts.
 //
 // The game skins on the GPU: a compute pass reads each skinned model's own vertex buffer (the one made when the
 // model loaded) every frame and writes the posed vertices into a shared pool, so new rest-space vertices copied
@@ -379,6 +380,9 @@ static int verts_map(const u8 *path, u64 size) {
     return gVerts.view != 0;
 }
 
+static int dx_verts_request(u32 op, const u8 *packet, u32 n, u8 *reply);
+static u32 dx_verts_hooked(void);
+
 // Net thread. "DLRV" op u32, then:
 // 1 find (size u64 [, slack u64]) -> "DLRV", count, live count, up to 128 x (handle u64, size u64 | usage << 40)
 // 2 write (handle u64, offset u32, bytes...) / 3 read (handle u64, offset u32, length u32)
@@ -404,6 +408,10 @@ static int verts_request(const u8 *packet, u32 n, u8 *reply) {
         *(u32 *)(reply + 4) = found;
         return 12 + 16 * found;
     }
+    if (op == 4 && gCap.backend == 2) {
+        *(u32 *)(reply + 4) = *(u32 *)(reply + 8) = dx_verts_hooked();
+        return 12;
+    }
     if (op == 4) {
         *(u32 *)(reply + 4) = verts_hook_vma();
         *(u32 *)(reply + 8) = gVerts.vma_slots;
@@ -424,6 +432,8 @@ static int verts_request(const u8 *packet, u32 n, u8 *reply) {
             memcpy(message, "could not map the vertex file", 30);
         return 12 + 64;
     }
+    if (gCap.backend == 2)
+        return dx_verts_request(op, packet, n, reply);
     if (!gVerts.create_buffer || !gCap.device) {
         memcpy(message, "no device yet", 14);
         return 12 + 64;

@@ -5,6 +5,11 @@
 // shared file. Included by capture.c.
 //
 // No depth yet: Game Plates need the Vulkan renderer.
+//
+// Live vertices (verts.c's protocol): ID3D11Device::CreateBuffer is swapped in the device class's vtable to list
+// every vertex/shader-resource buffer (immutable ones are made default so they can be written), the buffer class's
+// Release to drop freed ones; writes are UpdateSubresource calls on the immediate context in the present (the
+// game's render thread), reads a copy into a staging buffer mapped there.
 
 typedef i32 HRESULT;
 typedef struct {
@@ -23,12 +28,16 @@ static const GUID kIID_IDXGISwapChain1 = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3
 #define SWAPCHAIN_PRESENT 8
 #define SWAPCHAIN_GET_BUFFER 9
 #define SWAPCHAIN_PRESENT1 22
+#define DEVICE_CREATE_BUFFER 3
 #define DEVICE_CREATE_TEXTURE2D 5
 #define DEVICE_GET_IMMEDIATE_CONTEXT 40
 #define TEXTURE2D_GET_DESC 10
 #define CONTEXT_MAP 14
 #define CONTEXT_UNMAP 15
+#define CONTEXT_COPY_SUBRESOURCE_REGION 46
 #define CONTEXT_COPY_RESOURCE 47
+#define CONTEXT_UPDATE_SUBRESOURCE 48
+#define COM_ADD_REF 1
 
 #define DXGI_PRESENT_TEST 1u
 #define D3D11_USAGE_STAGING 3u
@@ -59,6 +68,37 @@ typedef HRESULT(__stdcall *DxCreateDeviceAndSwapChain)(void *, u32, HANDLE, u32,
 typedef HANDLE(__stdcall *CreateWindowExWFn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HANDLE,
                                              HANDLE, HANDLE, void *);
 typedef BOOL(__stdcall *DestroyWindowFn)(HANDLE);
+
+IMPORT DWORD WINAPI GetCurrentThreadId(void);
+
+struct BufferDesc {
+    u32 size, usage, bind, cpu_access, misc, stride;
+};
+struct Box {
+    u32 left, top, front, right, bottom, back;
+};
+typedef HRESULT(__stdcall *DxCreateBuffer)(void *, const struct BufferDesc *, const void *, void **);
+typedef u32(__stdcall *DxRelease)(void *);
+
+#define D3D11_USAGE_DEFAULT 0u
+#define D3D11_USAGE_IMMUTABLE 1u
+#define D3D11_BIND_VERTEX_BUFFER 1u
+#define D3D11_BIND_SHADER_RESOURCE 8u
+#define DX_VTABLES 4
+
+// Hooked vtables and their originals: the game's device and buffers are expected to share the probe's classes, but
+// any other class seen is hooked too.
+static struct {
+    struct {
+        void **vtable;
+        void *original;
+    } create[DX_VTABLES], release[DX_VTABLES];
+    u32 creates, releases;
+    volatile u32 listing;  // set by the add-on's hook request: only buffers made after it are listed, like Vulkan
+    volatile u32 owner;  // thread holding gVerts.lock inside a Release (it may release more buffers)
+    void *staging;       // 4 KB readback buffer
+    u8 small[4096];
+} gDxV;
 
 static struct {
     DxPresent present;
@@ -116,6 +156,9 @@ static int dx_busy(void) {
 static void dx_reset(void) {
     while (dx_busy())
         Sleep(1);
+    if (gDxV.staging)
+        RELEASE(gDxV.staging);
+    gDxV.staging = 0;
     if (gDx.context) {
         dx_drop_staging();
         RELEASE(gDx.context);
@@ -147,24 +190,34 @@ static void dx_advance(void) {
     }
 }
 
-static void dx_capture(void *swapchain) {
+static void dx_hook_create(void **vtable);
+
+// The game's device and immediate context, from the swapchain being presented. 0: none.
+static int dx_bind(void *swapchain) {
     void *device = 0;
     if (((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, SWAPCHAIN_GET_DEVICE))(
             swapchain, &kIID_ID3D11Device, &device) < 0 || !device) {
         cap_fail("the game's swapchain has no D3D11 device");
-        return;
+        return 0;
     }
     if (device != gDx.device) {
         dx_reset();
         gDx.device = device;
+        dx_hook_create(*(void ***)device);  // normally the probe's class, already hooked
         ((void(__stdcall *)(void *, void **))VT(device, DEVICE_GET_IMMEDIATE_CONTEXT))(device, &gDx.context);
         if (!gDx.context) {
             cap_fail("no D3D11 immediate context");
-            return;
+            return 0;
         }
     } else {
         RELEASE(device);
     }
+    return gDx.context != 0;
+}
+
+static void dx_capture(void *swapchain) {
+    if (!dx_bind(swapchain))
+        return;
     dx_advance();
     void *back = 0;
     if (((HRESULT(__stdcall *)(void *, u32, const GUID *, void **))VT(swapchain, SWAPCHAIN_GET_BUFFER))(
@@ -228,10 +281,14 @@ static void dx_capture(void *swapchain) {
         gCap.message[0] = 0;
 }
 
+static void dx_verts_present(void *swapchain);
+
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
         return;
     count_present();
+    if (__atomic_load_n(&gVerts.pending, __ATOMIC_ACQUIRE) != gVerts.done)
+        dx_verts_present(swapchain);
     if (!(flags & DXGI_PRESENT_TEST) && gCap.wanted && gCap.path_set)
         dx_capture(swapchain);
 }
@@ -285,6 +342,241 @@ static void dx_fail(const char *text) {
     gDx.failed = 1;
 }
 
+static int swap_vtable_entry(void **entry, void *hook, void **original);
+
+static void *dx_original(void *object, int release) {
+    void **vtable = *(void ***)object;
+    u32 count = release ? gDxV.releases : gDxV.creates;
+    for (u32 i = 0; i < count; i++)
+        if ((release ? gDxV.release[i].vtable : gDxV.create[i].vtable) == vtable)
+            return release ? gDxV.release[i].original : gDxV.create[i].original;
+    return 0;
+}
+
+static u32 __stdcall dx_buffer_release(void *buffer) {
+    DxRelease original = (DxRelease)dx_original(buffer, 1);
+    // Held across the real Release, so the present can't take a reference to a buffer being freed under it.
+    u32 me = GetCurrentThreadId(), mine = __atomic_load_n(&gDxV.owner, __ATOMIC_ACQUIRE) == me;
+    if (!mine) {
+        verts_lock();
+        gDxV.owner = me;
+    }
+    u32 left = original(buffer);
+    if (!left)
+        for (u32 i = 0; i < gVerts.count; i++)
+            if (gVerts.live[i].handle == (u64)(uptr)buffer) {
+                gVerts.live[i] = gVerts.live[--gVerts.count];
+                break;
+            }
+    if (!mine) {
+        gDxV.owner = 0;
+        verts_unlock();
+    }
+    return left;
+}
+
+static void dx_hook_release(void **vtable) {
+    if (gDxV.releases >= DX_VTABLES || vtable[COM_RELEASE] == (void *)dx_buffer_release)
+        return;
+    gDxV.release[gDxV.releases].vtable = vtable;
+    gDxV.release[gDxV.releases].original = vtable[COM_RELEASE];
+    __atomic_store_n(&gDxV.releases, gDxV.releases + 1, __ATOMIC_RELEASE);
+    void *unused;
+    swap_vtable_entry(&vtable[COM_RELEASE], (void *)dx_buffer_release, &unused);
+}
+
+static HRESULT __stdcall dx_create_buffer(void *device, const struct BufferDesc *desc, const void *data, void **out) {
+    DxCreateBuffer original = (DxCreateBuffer)dx_original(device, 0);
+    struct BufferDesc copy;
+    int track = __atomic_load_n(&gDxV.listing, __ATOMIC_ACQUIRE) && desc && out && (desc->bind & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE)) &&
+                (desc->usage == D3D11_USAGE_DEFAULT || desc->usage == D3D11_USAGE_IMMUTABLE);
+    if (track && desc->usage == D3D11_USAGE_IMMUTABLE) {
+        copy = *desc;
+        copy.usage = D3D11_USAGE_DEFAULT;
+        desc = &copy;
+    }
+    HRESULT hr = original(device, desc, data, out);
+    if (hr < 0 && desc == &copy) {
+        copy.usage = D3D11_USAGE_IMMUTABLE;  // the driver refused: the game's buffer as asked, just not written
+        track = 0;
+        hr = original(device, &copy, data, out);
+    }
+    if (hr < 0 || !track || !*out)
+        return hr;
+    void **vtable = *(void ***)*out;
+    if (vtable[COM_RELEASE] != (void *)dx_buffer_release) {
+        verts_lock();
+        dx_hook_release(vtable);
+        verts_unlock();
+    }
+    verts_lock();
+    if (gVerts.count < VERT_BUFFERS) {
+        gVerts.live[gVerts.count].handle = (u64)(uptr)*out;
+        gVerts.live[gVerts.count].size = desc->size;
+        gVerts.live[gVerts.count].usage = desc->bind;
+        gVerts.live[gVerts.count].bound = 1;
+        gVerts.count++;
+    } else {
+        gVerts.overflow++;
+    }
+    verts_unlock();
+    return hr;
+}
+
+static void dx_hook_create(void **vtable) {
+    if (gDxV.creates >= DX_VTABLES || vtable[DEVICE_CREATE_BUFFER] == (void *)dx_create_buffer)
+        return;
+    gDxV.create[gDxV.creates].vtable = vtable;
+    gDxV.create[gDxV.creates].original = vtable[DEVICE_CREATE_BUFFER];
+    __atomic_store_n(&gDxV.creates, gDxV.creates + 1, __ATOMIC_RELEASE);
+    void *unused;
+    if (swap_vtable_entry(&vtable[DEVICE_CREATE_BUFFER], (void *)dx_create_buffer, &unused) && gDxV.creates == 1)
+        log_line("verts: D3D11 buffer hooks installed");
+}
+
+static u32 dx_verts_hooked(void) {
+    if (gDxV.creates)
+        __atomic_store_n(&gDxV.listing, 1, __ATOMIC_RELEASE);
+    return gDxV.creates;
+}
+
+// A reference to a listed buffer at least `end` bytes long, taken under the lock (0: gone or too small).
+static void *dx_hold(u64 handle, u64 end) {
+    void *buffer = 0;
+    verts_lock();
+    for (u32 i = 0; i < gVerts.count; i++)
+        if (gVerts.live[i].handle == handle) {
+            if (end <= gVerts.live[i].size) {
+                buffer = (void *)(uptr)handle;
+                ((u32(__stdcall *)(void *))VT(buffer, COM_ADD_REF))(buffer);
+            }
+            break;
+        }
+    verts_unlock();
+    return buffer;
+}
+
+// Render thread, in the game's present: the writes land before the next frame's work.
+static void dx_verts_present(void *swapchain) {
+    u32 pending = __atomic_load_n(&gVerts.pending, __ATOMIC_ACQUIRE);
+    if (gVerts.op == 0 || !dx_bind(swapchain)) {
+        if (!gDx.context)
+            verts_fail("no D3D11 context");
+        __atomic_store_n(&gVerts.done, pending, __ATOMIC_RELEASE);
+        return;
+    }
+    void *context = gDx.context;
+    gVerts.skipped = 0;
+    u32 written = 0;
+    for (u32 i = 0; i < gVerts.copy_count; i++) {
+        u32 offset = gVerts.copies[i].offset, length = gVerts.copies[i].length;
+        void *buffer = dx_hold(gVerts.copies[i].target, (u64)offset + length);
+        if (!buffer) {
+            gVerts.skipped++;
+            continue;
+        }
+        struct Box box = {offset, 0, 0, offset + length, 1, 1};
+        if (gVerts.op == 1) {
+            const u8 *from = gVerts.copies[i].staging == ~0ull ? gDxV.small : gVerts.view + gVerts.copies[i].staging;
+            ((void(__stdcall *)(void *, void *, u32, const struct Box *, const void *, u32, u32))VT(
+                context, CONTEXT_UPDATE_SUBRESOURCE))(context, buffer, 0, &box, from, 0, 0);
+            written++;
+        } else {
+            if (!gDxV.staging) {
+                struct BufferDesc desc = {sizeof(gDxV.small), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+                if (((HRESULT(__stdcall *)(void *, const struct BufferDesc *, const void *, void **))VT(
+                        gDx.device, DEVICE_CREATE_BUFFER))(gDx.device, &desc, 0, &gDxV.staging) < 0)
+                    gDxV.staging = 0;
+            }
+            struct MappedSubresource mapped;
+            if (gDxV.staging) {
+                ((void(__stdcall *)(void *, void *, u32, u32, u32, u32, void *, u32, const struct Box *))VT(
+                    context, CONTEXT_COPY_SUBRESOURCE_REGION))(context, gDxV.staging, 0, 0, 0, 0, buffer, 0, &box);
+                if (((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
+                        context, CONTEXT_MAP))(context, gDxV.staging, 0, D3D11_MAP_READ, 0, &mapped) >= 0) {
+                    memcpy(gDxV.small, mapped.data, length);
+                    ((void(__stdcall *)(void *, void *, u32))VT(context, CONTEXT_UNMAP))(context, gDxV.staging, 0);
+                    written++;
+                } else {
+                    verts_fail("could not map the D3D11 readback buffer");
+                }
+            } else {
+                verts_fail("could not create the D3D11 readback buffer");
+            }
+        }
+        RELEASE(buffer);
+    }
+    if (!written && !gVerts.message[0])
+        verts_fail("buffer gone or too small");
+    __atomic_store_n(&gVerts.done, pending, __ATOMIC_RELEASE);
+}
+
+// verts_request for ops 2, 3 and 6 with the D3D11 renderer: no staging copy, the present reads the file directly.
+static int dx_verts_request(u32 op, const u8 *packet, u32 n, u8 *reply) {
+    u32 *state = (u32 *)(reply + 4), *length = (u32 *)(reply + 8);
+    char *message = (char *)reply + 12;
+    if (!gDxV.creates) {
+        memcpy(message, "no D3D11 buffer hooks", 22);
+        return 12 + 64;
+    }
+    u32 count = 0;
+    if (op == 2 || op == 3) {
+        u32 len = op == 2 ? n - 20 : n >= 24 ? *(const u32 *)(packet + 20) : 0;
+        if (n < 20 || !len || len > sizeof(gDxV.small)) {
+            memcpy(message, "bad length", 11);
+            return 12 + 64;
+        }
+        gVerts.copies[0].target = *(const u64 *)(packet + 8);
+        gVerts.copies[0].offset = *(const u32 *)(packet + 16);
+        gVerts.copies[0].length = len;
+        gVerts.copies[0].staging = ~0ull;
+        if (op == 2)
+            memcpy(gDxV.small, packet + 20, len);
+        count = 1;
+    } else if (op == 6 && n >= 12) {
+        count = *(const u32 *)(packet + 8);
+        if (!count || count > VERT_COPIES || n < 12 + 24 * count) {
+            memcpy(message, "bad copy list", 14);
+            return 12 + 64;
+        }
+        for (u32 i = 0; i < count; i++) {
+            const u8 *c = packet + 12 + 24 * i;
+            u64 from = *(const u64 *)(c + 16);
+            u32 len = *(const u32 *)(c + 12);
+            if (!gVerts.view || from + len > gVerts.view_size) {
+                memcpy(message, "copy outside the vertex file", 29);
+                return 12 + 64;
+            }
+            gVerts.copies[i].target = *(const u64 *)c;
+            gVerts.copies[i].offset = *(const u32 *)(c + 8);
+            gVerts.copies[i].length = len;
+            gVerts.copies[i].staging = from;
+        }
+    } else {
+        memcpy(message, "refused", 8);
+        return 12 + 64;
+    }
+    gVerts.message[0] = 0;
+    gVerts.copy_count = count;
+    if (!verts_run(op == 3 ? 2 : 1)) {
+        *state = 1;
+        memcpy(message, "timed out", 10);
+        return 12 + 64;
+    }
+    *length = gVerts.skipped;
+    if (gVerts.message[0]) {
+        memcpy(message, gVerts.message, 63);
+        return 12 + 64;
+    }
+    *state = 0;
+    if (op == 3) {
+        *length = gVerts.copies[0].length;
+        memcpy(reply + 12, gDxV.small, *length);
+        return 12 + *length;
+    }
+    return 12 + 64;
+}
+
 static void install_dx11(void) {
     gCap.backend = 2;
     HANDLE d3d11 = GetModuleHandleW(L"d3d11.dll");
@@ -327,6 +619,8 @@ static void install_dx11(void) {
         swap_vtable_entry(&vtable1[SWAPCHAIN_PRESENT1], (void *)dx_present1_hook, (void **)&gDx.present1);
         RELEASE(swapchain1);
     }
+    if (ok && device)
+        dx_hook_create(*(void ***)device);
     RELEASE(swapchain);
     if (context)
         RELEASE(context);

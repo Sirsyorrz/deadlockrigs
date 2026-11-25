@@ -24,3 +24,4 @@ MapViewOfFile
 UnmapViewOfFile
 ReadFile
 MultiByteToWideChar
+GetCurrentThreadId
