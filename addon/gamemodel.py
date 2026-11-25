@@ -183,40 +183,137 @@ def skin_of(obj, depsgraph):
     arm_eval = arm.evaluated_get(depsgraph)
     rest_pose = arm.data.pose_position == 'REST'
     names = {g.name for g in obj.vertex_groups}
+    bones = arm.data.bones
+    n = len(bones)
+    # foreach_get gives each matrix column by column
+    rests = np.empty(n * 16, np.float32)
+    bones.foreach_get('matrix_local', rests)
+    rests = rests.reshape(n, 4, 4).transpose(0, 2, 1).astype(np.float64)
+    deforms = np.tile(np.eye(4), (n, 1, 1))
+    if not rest_pose:
+        poses = np.empty(n * 16, np.float32)
+        arm_eval.pose.bones.foreach_get('matrix', poses)
+        deforms = poses.reshape(n, 4, 4).transpose(0, 2, 1).astype(np.float64) @ np.linalg.inv(rests)
     deform, rest = {}, {}
-    for bone in arm.data.bones:
+    for i, bone in enumerate(bones):
         if bone.use_deform and bone.name in names:
-            rest[bone.name] = _np(bone.matrix_local)
-            deform[bone.name] = (np.eye(4) if rest_pose else
-                                 _np(arm_eval.pose.bones[bone.name].matrix) @ np.linalg.inv(rest[bone.name]))
+            rest[bone.name] = rests[i]
+            deform[bone.name] = deforms[i]
     space = np.linalg.inv(_np(arm_eval.matrix_world)) @ _np(obj.evaluated_get(depsgraph).matrix_world)
     return Skin(arm.name, space, deform, rest)
 
 
-def _skin_weights(mesh, obj, skin):
-    """Per vertex: the 4 strongest deform bones (as names), their weights normalised (0 where none), and the
-    matrix Blender deformed it with (the weighted mean of the bones' deforms, as the Armature modifier blends)."""
-    group_names = [g.name for g in obj.vertex_groups]
-    nv = len(mesh.vertices)
-    bones = np.full((nv, 4), -1, np.int32)
-    weights = np.zeros((nv, 4), np.float64)
+@dataclass
+class Weights:
+    """A skinned mesh's deform weights as read from its vertex groups: the bones (names), one entry per vertex and
+    bone it is weighted to (vertex, bone, weight), and per vertex the 4 strongest bones and their weights
+    normalised (-1 and 0 where none). Reading them is the slow part of loop_arrays; live_vertices reuses them."""
+    order: list
+    vert: np.ndarray
+    bone: np.ndarray
+    weight: np.ndarray
+    top_bones: np.ndarray
+    top_weights: np.ndarray
+
+
+def read_weights(mesh, obj, skin):
     order = list(skin.deform)
     index = {name: i for i, name in enumerate(order)}
-    deforms = np.stack([skin.deform[n] for n in order]) if order else np.zeros((0, 4, 4))
+    bone_of_group = np.array([index.get(g.name, -1) for g in obj.vertex_groups] + [-1], np.int32)
+    entries = [(v.index, g.group, g.weight) for v in mesh.vertices for g in v.groups]
+    flat = np.array(entries, np.float64).reshape(-1, 3)
+    vert = flat[:, 0].astype(np.int64)
+    bone = bone_of_group[np.minimum(flat[:, 1].astype(np.int64), len(bone_of_group) - 1)]
+    weight = flat[:, 2]
+    keep = (bone >= 0) & (weight > 0)
+    vert, bone, weight = vert[keep], bone[keep], weight[keep]
+    nv = len(mesh.vertices)
+    top_bones = np.full((nv, 4), -1, np.int32)
+    top_weights = np.zeros((nv, 4), np.float64)
+    # strongest first, ties to the higher bone index
+    by = np.lexsort((-bone, -weight, vert))
+    v, b, w = vert[by], bone[by], weight[by]
+    rank = np.arange(len(v)) - np.searchsorted(v, v)
+    top = rank < 4
+    top_bones[v[top], rank[top]] = b[top]
+    top_weights[v[top], rank[top]] = w[top]
+    top_weights /= np.maximum(top_weights.sum(1, keepdims=True), 1e-30)
+    return Weights(order, vert, bone, weight, top_bones, top_weights)
+
+
+def _skin_weights(mesh, obj, skin, read=None):
+    """Per vertex: the 4 strongest deform bones (as names), their weights normalised (0 where none), and the
+    matrix Blender deformed it with (the weighted mean of the bones' deforms, as the Armature modifier blends).
+    read: Weights from before (the same vertex groups), else they are read now."""
+    nv = len(mesh.vertices)
+    read = read or read_weights(mesh, obj, skin)
+    return read.order, read.top_bones, read.top_weights, _blend(read, skin, nv)
+
+
+def _blend(read, skin, nv, verts=None):
+    """Per vertex (of verts, all without) the deform matrix Blender blended from its bones."""
+    vert, bone, weight = read.vert, read.bone, read.weight
+    if verts is not None:
+        local = np.full(nv, -1, np.int64)
+        local[verts] = np.arange(len(verts))
+        keep = local[vert] >= 0
+        vert, bone, weight, nv = local[vert[keep]], bone[keep], weight[keep], len(verts)
     blend = np.tile(np.eye(4), (nv, 1, 1))
-    for v in mesh.vertices:
-        found = [(g.weight, index[group_names[g.group]]) for g in v.groups
-                 if g.group < len(group_names) and group_names[g.group] in index and g.weight > 0]
-        if not found:
-            continue
-        total = sum(w for w, _ in found)
-        blend[v.index] = sum(w * deforms[b] for w, b in found) / total
-        found.sort(reverse=True)
-        top = found[:4]
-        kept = sum(w for w, _ in top)
-        for k, (w, b) in enumerate(top):
-            bones[v.index, k], weights[v.index, k] = b, w / kept
-    return order, bones, weights, blend
+    if len(vert):
+        deforms = np.stack([skin.deform[n] for n in read.order])[:, :3].reshape(len(read.order), 12)
+        total = np.bincount(vert, weight, nv)
+        has = total > 0
+        weighted = deforms[bone] * weight[:, None]
+        mixed = np.stack([np.bincount(vert, weighted[:, k], nv) for k in range(12)], axis=1)
+        blend[has, :3] = (mixed[has] / total[has, None]).reshape(-1, 3, 4)
+    return blend
+
+
+KEY_REGION_EPSILON = 1e-5
+
+
+@dataclass
+class Region:
+    """The part of a skinned mesh its shape keys move: the vertices of every face with a vertex some key moves (so
+    their normals too), and the model's vertex rows on them. Unedited, only these rows change (live_vertices)."""
+    verts: np.ndarray
+    rows: np.ndarray
+    row_verts: np.ndarray  # per row, its vertex as an index into verts
+    vert_count: int
+    loop_count: int
+
+
+def key_region(obj, vert_of_loop, row_loops):
+    """The Region of a mesh whose only modifier is the rig's Armature (else None: other modifiers may move or
+    rebuild anything), or None without shape keys."""
+    key = getattr(obj.data, 'shape_keys', None)
+    if key is None or not key.use_relative or any(
+            (m.show_viewport or m.show_render) and m.type != 'ARMATURE' for m in obj.modifiers):
+        return None
+    mesh = obj.data
+    nv = len(mesh.vertices)
+    if len(vert_of_loop) != len(mesh.loops):
+        return None
+    basis = np.empty(nv * 3, np.float32)
+    key.reference_key.data.foreach_get('co', basis)
+    moved = np.zeros(nv, bool)
+    co = np.empty(nv * 3, np.float32)
+    for block in key.key_blocks:
+        block.data.foreach_get('co', co)
+        # imported keys carry float noise over the whole mesh; 0.01 mm is far below what the game shows
+        moved |= np.any(np.abs(co - basis).reshape(-1, 3) > KEY_REGION_EPSILON, axis=1)
+    totals = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get('loop_total', totals)
+    face_of_loop = np.repeat(np.arange(len(totals)), totals)
+    face_moved = np.bincount(face_of_loop, moved[vert_of_loop], len(totals)) > 0
+    near = np.zeros(nv, bool)
+    near[vert_of_loop[face_moved[face_of_loop]]] = True
+    verts = np.flatnonzero(near)
+    local = np.full(nv, -1, np.int64)
+    local[verts] = np.arange(len(verts))
+    row_local = local[vert_of_loop[row_loops]]
+    rows = np.flatnonzero(row_local >= 0)
+    return Region(verts, rows, row_local[rows], nv, len(vert_of_loop))
 
 
 def _corner_arrays(mesh, with_tangents=True):
@@ -225,14 +322,21 @@ def _corner_arrays(mesh, with_tangents=True):
     nt = len(tris)
     loops = np.empty(nt * 3, np.int32)
     tris.foreach_get('loops', loops)
-    mat = np.empty(nt, np.int32)
-    tris.foreach_get('material_index', mat)
+    # through the attributes: loop_triangles' material_index and loops' indices are ~50x slower
+    face_of_tri = np.empty(nt, np.int32)
+    mesh.loop_triangle_polygons.foreach_get('value', face_of_tri)
+    mat = np.zeros(nt, np.int32)
+    face_mat = mesh.attributes.get('material_index')
+    if face_mat is not None and face_mat.domain == 'FACE' and nt:
+        per_face = np.empty(len(mesh.polygons), np.int32)
+        face_mat.data.foreach_get('value', per_face)
+        mat = per_face[face_of_tri]
     nl = len(mesh.loops)
     edge_of_loop = np.empty(nl, np.int32)
-    mesh.loops.foreach_get('edge_index', edge_of_loop)
+    mesh.attributes['.corner_edge'].data.foreach_get('value', edge_of_loop)
     is_open = bool(np.any(np.bincount(edge_of_loop, minlength=len(mesh.edges)) == 1))
     vert_of_loop = np.empty(nl, np.int32)
-    mesh.loops.foreach_get('vertex_index', vert_of_loop)
+    mesh.attributes['.corner_vert'].data.foreach_get('value', vert_of_loop)
     co = np.empty(len(mesh.vertices) * 3, np.float32)
     mesh.vertices.foreach_get('co', co)
     normals = np.empty(nl * 3, np.float32)
@@ -270,6 +374,7 @@ class Loops:
     is_open: bool
     skin: tuple = None  # (bone names, bones, weights) per vertex
     colors: np.ndarray = None  # the active colour attribute per loop, sRGB bytes
+    weights: Weights = None
 
 
 @dataclass
@@ -300,17 +405,21 @@ def _loop_colors(mesh, vert_of_loop):
     return colors[vert_of_loop] if attr.domain == 'POINT' else colors
 
 
-def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
+def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None, weights=None, frames=None):
     """An object's evaluated mesh as Loops, in its own space with scale applied, axes turned to the game's
     (x forward). A negative scale mirrors it. Tangents (for normal maps) are Blender's, from the active uv map. With
-    a Skin: in the rig's rest shape (the pose Blender deformed it with undone), in armature space, scale unused."""
+    a Skin: in the rig's rest shape (the pose Blender deformed it with undone), in armature space, scale unused.
+    weights: the skin's Weights read before. frames: (tangents, bitangents) per loop to use as they are rather than
+    have Blender compute them (the slow part of a mesh moved by shape keys)."""
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh()
     try:
         if skin is not None:
-            bone_order, vbones, vweights, blend = _skin_weights(mesh, obj, skin)
-        ngons = mesh.uv_layers.active is not None and _has_ngons(mesh)
-        tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(mesh, not ngons)
+            weights = weights or read_weights(mesh, obj, skin)
+            bone_order, vbones, vweights, blend = _skin_weights(mesh, obj, skin, weights)
+        ngons = frames is None and mesh.uv_layers.active is not None and _has_ngons(mesh)
+        tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(
+            mesh, frames is None and not ngons)
         if ngons and len(mat):
             tangents, bitangents = _ngon_tangents(mesh, mesh.uv_layers.active.name)
         colors = _loop_colors(mesh, vert_of_loop)
@@ -323,11 +432,14 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
         undo = np.linalg.inv(blend) @ skin.space
         lin, shift = undo[:, :3, :3], undo[:, :3, 3]
         mirrored = np.linalg.det(skin.space[:3, :3]) < 0
-        loop_lin = lin[vert_of_loop]
-        co = (np.einsum('cij,cj->ci', loop_lin, co[vert_of_loop]) + shift[vert_of_loop]).astype(np.float32)
-        normals = np.einsum('cji,cj->ci', np.linalg.inv(loop_lin), normals).astype(np.float32)
-        tangents = np.einsum('cij,cj->ci', loop_lin, tangents).astype(np.float32)
-        bitangents = np.einsum('cij,cj->ci', loop_lin, bitangents).astype(np.float32)
+        co = (np.einsum('vij,vj->vi', lin, co) + shift)[vert_of_loop].astype(np.float32)
+        # normals go by the inverse transpose: undo^-1 = space^-1 @ blend, no inverse per loop
+        redo = (np.linalg.inv(skin.space) @ blend)[:, :3, :3]
+        normals = np.einsum('cji,cj->ci', redo[vert_of_loop], normals).astype(np.float32)
+        if frames is None:
+            loop_lin = lin[vert_of_loop]
+            tangents = np.einsum('cij,cj->ci', loop_lin, tangents).astype(np.float32)
+            bitangents = np.einsum('cij,cj->ci', loop_lin, bitangents).astype(np.float32)
     else:
         scale = np.array(scale, np.float32)
         scale = np.copysign(np.maximum(np.abs(scale), 1e-6), scale)
@@ -339,19 +451,24 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
     if mirrored:
         tris = tris.reshape(-1, 3)[:, ::-1].reshape(-1)  # mirrored: keep the faces facing out
     # Blender +y is game +x (GAME_FROM_BLENDER turns 90 degrees about z).
-    return Loops((co @ TURN.T / UNIT).astype(np.float32), normals @ TURN.T, tangents @ TURN.T, bitangents @ TURN.T,
+    tangents, bitangents = (tangents @ TURN.T, bitangents @ TURN.T) if frames is None else frames
+    return Loops((co @ TURN.T / UNIT).astype(np.float32), normals @ TURN.T, tangents, bitangents,
                  uv * [1, -1] + [0, 1],  # the game's v runs down from the top of the image
-                 vert_of_loop, tris, mat, is_open, None if skin is None else (bone_order, vbones, vweights), colors)
+                 vert_of_loop, tris, mat, is_open, None if skin is None else (bone_order, vbones, vweights), colors,
+                 weights if skin is not None else None)
 
 
 def _pack(lp, loops, sign):
     """Packed tangent frames of these loops (sign -1: the back-facing copy)."""
-    normals = lp.normals[loops] * sign[:, None]
+    return _pack_frames(lp.normals[loops], lp.tangents[loops], lp.bitangents[loops], sign)
+
+
+def _pack_frames(normals, tangents, bitangents, sign):
+    normals = normals * sign[:, None]
     normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
-    tangents = lp.tangents[loops]
     tangents = tangents - normals * np.einsum('ij,ij->i', tangents, normals)[:, None]
     # The game's bitangent is w cross(n, t); w picks Blender's, so Blender's tangent-space normals carry over.
-    w = np.where(np.einsum('ij,ij->i', np.cross(normals, tangents), lp.bitangents[loops]) < 0, -1.0, 1.0)
+    w = np.where(np.einsum('ij,ij->i', np.cross(normals, tangents), bitangents) < 0, -1.0, 1.0)
     return pack_frames(normals, tangents, w)
 
 
@@ -1015,7 +1132,8 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
                               _vertex_rows(pos, frames, uv, skin_data, colors), _topology(lp), bounds,
-                              frozenset(written))
+                              frozenset(written), lp.weights, (lp.tangents, lp.bitangents),
+                              key_region(obj, lp.verts, corners.loops[corner_of]) if skin else None)
 
 
 def may_deform(obj):
@@ -1045,6 +1163,9 @@ class Layout:
     topology: str
     bounds: tuple = None  # (min, max) culling box written into a model whose vertices move live
     written: frozenset = frozenset()  # names of the Blender materials made into vmats ('' none), not game ones
+    weights: Weights = None  # as exported, reused while only shape keys move the mesh
+    frames: tuple = None  # (tangents, bitangents) per loop as exported, likewise
+    region: Region = None
 
     @property
     def size(self):
@@ -1078,18 +1199,55 @@ def _topology(lp):
     return _short_hash(*parts)
 
 
-def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0)):
+def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0), edited=True, current=None):
     """The vertex buffer bytes of an exported model for the mesh as it is now (shape keys, modifiers, a skinned
     mesh's rest shape under its current shape keys), or None when its topology changed or it left its culling box
-    (export it again)."""
-    lp = loop_arrays(obj, depsgraph, scale, skin_of(obj, depsgraph))
-    if _topology(lp) != layout.topology:
+    (export it again). Not edited (only shape key values or the pose changed): the exported weights and tangents
+    are reused, a fraction of the time; with its Region and current (the bytes in the game now) only the rows shape
+    keys move are made."""
+    reuse = not edited
+    if reuse and layout.region is not None and layout.weights is not None and current is not None:
+        return _region_vertices(obj, depsgraph, layout, current)
+    lp = loop_arrays(obj, depsgraph, scale, skin_of(obj, depsgraph), layout.weights if reuse else None,
+                     layout.frames if reuse else None)
+    # unedited, only a modifier could change the topology, and then the loop count with it
+    if (len(lp.verts) != len(layout.frames[0]) if reuse and layout.frames is not None
+            else _topology(lp) != layout.topology):
         return None
     pos = lp.pos[layout.loops]
     if layout.bounds is not None and (np.any(pos < layout.bounds[0]) or np.any(pos > layout.bounds[1])):
         return None  # the game would cull it by the old box
     rows = layout.rows.copy()
     rows['pos'], rows['normal'] = pos, _pack(lp, layout.loops, layout.sign)
+    return rows.tobytes()
+
+
+def _region_vertices(obj, depsgraph, layout, current):
+    """live_vertices of an unedited skinned mesh with a Region: the rows on it from the evaluated mesh, as
+    loop_arrays makes them, the others as they are."""
+    region = layout.region
+    skin = skin_of(obj, depsgraph)
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        if len(mesh.vertices) != region.vert_count or len(mesh.loops) != region.loop_count:
+            return None
+        co = np.empty(region.vert_count * 3, np.float32)
+        mesh.vertices.foreach_get('co', co)
+        normals = np.empty(region.loop_count * 3, np.float32)
+        mesh.corner_normals.foreach_get('vector', normals)
+    finally:
+        evaluated.to_mesh_clear()
+    blend = _blend(layout.weights, skin, region.vert_count, region.verts)
+    undo = np.linalg.inv(blend) @ skin.space
+    co = (np.einsum('vij,vj->vi', undo[:, :3, :3], co.reshape(-1, 3)[region.verts]) + undo[:, :3, 3]).astype(np.float32)
+    redo = (np.linalg.inv(skin.space) @ blend)[:, :3, :3]
+    loops = layout.loops[region.rows]
+    normals = np.einsum('cji,cj->ci', redo[region.row_verts], normals.reshape(-1, 3)[loops]).astype(np.float32)
+    rows = np.frombuffer(current, layout.rows.dtype).copy()
+    rows['pos'][region.rows] = (co[region.row_verts] @ TURN.T / UNIT).astype(np.float32)
+    rows['normal'][region.rows] = _pack_frames(normals @ TURN.T, layout.frames[0][loops], layout.frames[1][loops],
+                                               layout.sign[region.rows])
     return rows.tobytes()
 
 

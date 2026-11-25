@@ -823,6 +823,7 @@ class GameMesh:
         self.current = layout.rows.tobytes() if layout is not None else b''
         self.keys = None
         self.stale = frozenset()  # buffers of its size from before the export: not this model's
+        self.edited = False  # its mesh was edited since: live vertices read weights and tangents afresh
 
 
 class GameProp:
@@ -1585,6 +1586,7 @@ class Link:
         self.poses = None
         self.verts = None  # VertexChannel: shape keys of game meshes without an export
         self.model_salt = f'{random.getrandbits(32):08x}'
+        self.pending_verts = []  # (GameMesh, bytes) for _upload_verts
         self.puppets = {}  # armature name -> Puppet
         self.props = {}  # object name -> GameProp
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
@@ -2352,6 +2354,7 @@ class Link:
                 if obj is not None and obj.data and obj.data.name not in (data or ()):
                     continue
                 mesh.changed_at = now
+                mesh.edited = True
                 mesh.rebuild |= names is None
 
     def meshes_settled(self):
@@ -2408,6 +2411,7 @@ class Link:
                 except OSError:
                     pass
             self.meshes[orig.name] = mesh
+        self._upload_verts()
         # Hidden, taken out or gone: exported afresh if it comes back (the files of an unchanged mesh are kept).
         for name in set(self.meshes) - wanted:
             del self.meshes[name]
@@ -2436,24 +2440,35 @@ class Link:
                     mesh.changed_at = mesh.changed_at or now
                     return False
                 return mesh.changed_at is None
-        data = gamemodel.live_vertices(obj, depsgraph, mesh.layout, mesh.scale if not mesh.skin else (1, 1, 1))
+        data = gamemodel.live_vertices(obj, depsgraph, mesh.layout, mesh.scale if not mesh.skin else (1, 1, 1),
+                                       mesh.edited, mesh.current)
         if data is None:
             mesh.rebuild = True
             mesh.changed_at = mesh.changed_at or now
             return False
         if data != mesh.current:
-            try:
-                gone = self.verts.upload([(mesh.handle, data)])
-            except OSError as error:
-                self.error = f'{obj.name}: {error}'
-                return True
-            if gone:
-                mesh.handle = None  # moved by the allocator: found again by its bytes next time
-                return True
-            mesh.current = data
+            self.pending_verts.append((mesh, data))
         mesh.keys = keys
         mesh.changed_at = None
+        mesh.edited = False
         return True
+
+    def _upload_verts(self):
+        """Every mesh's new vertices in one go: the bridge copies them on one frame, so they show together."""
+        pending, self.pending_verts = self.pending_verts, []
+        if not pending:
+            return
+        try:
+            gone = set(self.verts.upload([(mesh.handle, data) for mesh, data in pending]))
+        except OSError as error:
+            self.error = f'vertices: {error}'
+            gone = {mesh.handle for mesh, _ in pending}
+        for mesh, data in pending:
+            if mesh.handle in gone:
+                mesh.handle = None  # moved by the allocator (or failed): found again by its bytes next time
+                mesh.keys = None
+            else:
+                mesh.current = data
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""
@@ -2639,8 +2654,12 @@ class Link:
         """The rig's own meshes are our models in the game, so its hero model is folded away."""
         if not rig_meshes_in_game(arm):
             return False
-        own = [name for name, mesh in self.meshes.items() if mesh.skin == arm.name
-               and (obj := bpy.data.objects.get(name)) is not None and rig_own_mesh(obj, arm)]
+        # every one the game should show, not just the ones exported: one that failed would leave a hole
+        near = set(arm.children_recursive)
+        for collection in arm.users_collection:
+            near.update(collection.all_objects)
+        own = [obj.name for obj in near if obj.type in MESH_TYPES and obj.visible_get()
+               and puppet_armature(obj) == arm and rig_own_mesh(obj, arm) and wants_game_mesh(obj)]
         return bool(own) and all(name in self.props for name in own)
 
     def _send_pose(self, puppet, obj, hidden=()):
@@ -4294,10 +4313,29 @@ def _mark_mesh_edits(_scene, depsgraph):
                or (isinstance(u.id, bpy.types.Image) and u.id.type not in ('RENDER_RESULT', 'COMPOSITING'))]
     if shading:
         lk.mesh_changed(materials=_materials_using({i.original for i in shading}))
-        return
     geometry = {u.id.original.name for u in updates if isinstance(u.id, bpy.types.Object) and u.is_updated_geometry}
     if geometry:
-        lk.mesh_changed(geometry, {u.id.original.name for u in updates if isinstance(u.id, bpy.types.Mesh)})
+        lk.mesh_changed(geometry, _edited_meshes(lk, {u.id.original.name for u in updates
+                                                      if isinstance(u.id, bpy.types.Mesh)}))
+
+
+_last_modes = {}  # game mesh object -> its mode at the last update
+
+
+def _edited_meshes(lk, updated):
+    """The updated Mesh datablocks that were edited (edit mode, sculpt, painting, also the update leaving it). In
+    object or pose mode an update is drivers setting shape keys as the rig moves, which doesn't change the mesh's
+    weights or topology (live vertices read them afresh only after an edit)."""
+    edited = set()
+    for name in lk.meshes:
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.data is None:
+            continue
+        mode, before = obj.mode, _last_modes.get(name, 'OBJECT')
+        _last_modes[name] = mode
+        if obj.data.name in updated and not (mode in ('OBJECT', 'POSE') and before in ('OBJECT', 'POSE')):
+            edited.add(obj.data.name)
+    return edited
 
 
 def _materials_using(ids):
