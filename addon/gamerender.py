@@ -561,6 +561,7 @@ class Puppet:
         self.mesh_bones = _mesh_bones(arm, {name: i for i, name in enumerate(names)}) if bones else {}
         self.bodygroups = {}  # group -> choice last sent
         self.last = None  # the pose last sent: a paused replay is pulsed only when it changes
+        self.turned_off = False
 
     def bodygroup_commands(self, obj):
         """ent_fire lines for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
@@ -2606,7 +2607,9 @@ class Link:
             if arm is None or arm.type != 'ARMATURE':
                 self.remove_puppet(puppet)
                 continue
-            hidden = range(len(puppet.bones)) if self._rig_drawn(arm) else puppet.hidden_bones(depsgraph)
+            drawn = self._rig_drawn(arm)
+            self._turn_off(puppet, drawn)
+            hidden = range(len(puppet.bones)) if drawn else puppet.hidden_bones(depsgraph)
             arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden)
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
@@ -2649,6 +2652,15 @@ class Link:
         if not arrived and time.time() - self.setpos_at < SETPOS_NUDGE:
             self.nudge()
         return arrived
+
+    def _turn_off(self, puppet, off):
+        """Hide the hero model while the rig's own meshes stand in for it. Scale-0 bones alone leave its face and
+        collar drawn at rest (the game poses those itself), filling the rig's open mouth."""
+        if off == puppet.turned_off or puppet.entity >= CLIENT_ONLY or not (self.con and self.con.alive):
+            return
+        self.con.send(f'ent_fire {puppet.entity} {"TurnOff" if off else "TurnOn"}')
+        self.settle_console()
+        puppet.turned_off = off
 
     def _rig_drawn(self, arm):
         """The rig's own meshes are our models in the game, so its hero model is folded away."""
