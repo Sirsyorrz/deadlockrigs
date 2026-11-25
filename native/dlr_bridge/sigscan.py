@@ -20,54 +20,57 @@ MODULES = {'client': f'{GAME}/citadel/bin/win64/client.dll', 'tier0': f'{GAME}/b
            'server': f'{GAME}/citadel/bin/win64/server.dll', 'engine2': f'{GAME}/bin/win64/engine2.dll',
            'scenesystem': f'{GAME}/bin/win64/scenesystem.dll'}
 
-# name, module, kind, rva (client 6865 / tier0 of the same date)
+# name, module, kind, rva (client 6868 / tier0 of the same date)
 #   func: signature at the address; ret: the return address of the call just before it; ref: a global, found
 #   through an instruction that references it (the signature covers that instruction)
 TARGETS = [
-    ('SETUP', 'client', 'func', 0x1a12110),
-    ('CALLER', 'client', 'ret', 0x1a0bb34),
-    ('SETUP_DELEGATE', 'client', 'func', 0x5ee460),
-    ('SKELETON', 'client', 'func', 0x188b4f0),
-    ('ENTITY_LIST', 'client', 'ref', 0x3632e68),
+    ('SETUP', 'client', 'func', 0x1a107a0),
+    ('CALLER', 'client', 'ret', 0x1a0a1c4),
+    ('SETUP_DELEGATE', 'client', 'func', 0x5ef290),
+    ('SKELETON', 'client', 'func', 0x1889c80),
+    ('ENTITY_LIST', 'client', 'ref', 0x362ea68),
     # Recomputes a scene object's world bounds from its matrix and hands them to the scene system (called right after
     # the game writes the matrix of a moved model; found by trapping writes to a prop's scene object matrix)
-    ('SCENE_BOUNDS', 'client', 'func', 0x54f570),
-    ('CLIENT_GLOBALS', 'client', 'ref', 0x3471cc0),
-    ('CVAR_SET', 'tier0', 'func', 0x20fe50),
+    ('SCENE_BOUNDS', 'client', 'func', 0x550270),
+    ('CLIENT_GLOBALS', 'client', 'ref', 0x346d9c0),
+    ('CVAR_SET', 'tier0', 'func', 0x20fd10),
     # CCitadelGameRules::BuildGameSessionManifest and the routine adding one resource path to a manifest (found
     # with Modlock's patterns, data/game_signatures.txtpb "game-rules.manifest-builder" / "game-rules.add-resource")
-    ('MANIFEST', 'server', 'func', 0x9f2e20),
-    ('ADD_RESOURCE', 'server', 'func', 0x1f4c050),
+    ('MANIFEST', 'server', 'func', 0x9f63d0),
+    ('ADD_RESOURCE', 'server', 'func', 0x1f4d300),
     # Fills a resource name (CBufferString with a 200-byte inline buffer, then two hashes at +0xd0/+0xd8) from a path:
     # what IResourceSystem's by-name calls take (engine2 builds one before its just-in-time load)
-    ('RESOURCE_NAME', 'engine2', 'func', 0x3eb740),
+    ('RESOURCE_NAME', 'engine2', 'func', 0x3ebef0),
     # Client-side entities (what CTempEnts::PhysicsProp and the other CEntitySpawner<T>::Spawn sites do):
     # CGameEntitySystem pointer, CreateEntityByName(system, spawn group, classname, ...), CEntityKeyValues ctor /
     # find-or-create key / set string, IGameResourceService (its PrecacheEntitiesAndConfirmResourcesAreLoaded slot
     # loads the entity's model), QueueSpawnEntity(system, identity, keyvalues), ExecuteQueuedCreation(system) and
     # UTIL_Remove (client-only entities only, like cl_ent_remove)
-    ('ENT_SYSTEM', 'client', 'ref', 0x3fec6d8),
-    ('CREATE_BY_NAME', 'client', 'func', 0x21806d0),
-    ('KV_CTOR', 'client', 'func', 0x2197e10),
-    ('KV_KEY', 'client', 'func', 0x21990e0),
-    ('KV_SET_STRING', 'client', 'func', 0x2199ff0),
-    ('RESOURCE_SERVICE', 'client', 'ref', 0x3fefbb8),
-    ('QUEUE_SPAWN', 'client', 'func', 0x218c350),
-    ('EXECUTE_QUEUED', 'client', 'func', 0x2183990),
-    ('ENT_REMOVE', 'client', 'func', 0x1811480),
+    ('ENT_SYSTEM', 'client', 'ref', 0x3fe7058),
+    ('CREATE_BY_NAME', 'client', 'func', 0x217ed40),
+    ('KV_CTOR', 'client', 'func', 0x2196480),
+    ('KV_KEY', 'client', 'func', 0x2197750),
+    ('KV_SET_STRING', 'client', 'func', 0x2198660),
+    ('RESOURCE_SERVICE', 'client', 'ref', 0x3fea538),
+    ('QUEUE_SPAWN', 'client', 'func', 0x218a9c0),
+    ('EXECUTE_QUEUED', 'client', 'func', 0x2182000),
+    ('ENT_REMOVE', 'client', 'func', 0x180fc10),
     # CGameEntitySystem::GetActiveSpawnGroup (system+0x1f68): the group the spawner sites spawn into
-    ('SPAWN_GROUP', 'client', 'func', 0x2186680),
+    ('SPAWN_GROUP', 'client', 'func', 0x2184cf0),
     # C_BaseEntity::SetAbsOrigin(entity, xyz) and CGameSceneNode::SetAbsAngles(node, pyr), as cl_ent_setpos/setang
-    ('ENT_SET_ORIGIN', 'client', 'func', 0xaa0020),
-    ('NODE_SET_ANGLES', 'client', 'func', 0x1804ab0),
+    ('ENT_SET_ORIGIN', 'client', 'func', 0xa9e750),
+    ('NODE_SET_ANGLES', 'client', 'func', 0x1803240),
     # C_BaseEntity::AddToInterpolationList(entity, list, flag): network updates keep putting entities back on the
     # list whose pass decides they are ready to draw; client-only entities get none
-    ('ENT_INTERPOLATE', 'client', 'func', 0x18f2270),
+    ('ENT_INTERPOLATE', 'client', 'func', 0x18f0a00),
     # C_OmniLight2's light update (entity, 1): rebuilds its light scene objects from the entity's fields (what
     # RenderingChanged queues; castshadows 0/1 switches between 1 and 6 cube faces)
-    ('LIGHT_UPDATE', 'client', 'func', 0x138a920),
+    ('LIGHT_UPDATE', 'client', 'func', 0x1389050),
     # Scene system work for one view (light binning: once per scene view, shadow views included) while its frame is
     # being rendered; its first argument is the view, the camera origin at +0x4a0 (scenesystem of the same date)
+    # The deferred lighting setup's test of the view's decal-shadow flag (cmp byte [rbp+0xa0], 0; mov; je): with
+    # decal shadows on (match maps) the lighting shader variant has no shadow atlas, so local lights cast nothing
+    ('DECAL_SHADOWS', 'client', 'func', 0x63525a),
     ('SCENE_VIEW', 'scenesystem', 'func', 0x1b95e0),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
@@ -155,7 +158,7 @@ def references(mod, target):
 
 def gen():
     mods = {name: Module(path) for name, path in MODULES.items()}
-    lines = ['// Generated by sigscan.py gen from client 6865 / its tier0. kind: 0 = match + delta, 1 = rel32 at',
+    lines = ['// Generated by sigscan.py gen from client 6868 / its tier0. kind: 0 = match + delta, 1 = rel32 at',
              '// match + delta (target = its end + rel32). Wildcards are 0 in the mask.', '']
     for name, module, kind, rva in TARGETS:
         mod = mods[module]

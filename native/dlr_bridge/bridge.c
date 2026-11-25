@@ -1941,6 +1941,23 @@ static DWORD WINAPI net_thread(void *arg) {
     }
 }
 
+// Match maps (Midtown) render with decal shadows, which pick a deferred lighting shader variant without the shadow
+// atlas: lights the add-on spawns there draw their shadow maps but nothing samples them. Taking the branch that skips
+// decal shadows selects the variant with dynamic shadows; nothing else in those maps casts shadows into the atlas.
+static void disable_decal_shadows(void) {
+    u8 *branch = (u8 *)SIGNATURE(gClient, DECAL_SHADOWS);
+    if (!branch || branch[11] != 0x74) {  // je, after cmp byte [rbp+0xa0], 0 (7 bytes) and a 4-byte mov
+        log_line("decal shadow switch not found: spawned lights cast no shadows in match maps");
+        return;
+    }
+    DWORD old;
+    if (!VirtualProtect(branch + 11, 1, 0x40, &old))
+        return;
+    branch[11] = 0xeb;
+    VirtualProtect(branch + 11, 1, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), branch + 11, 1);
+}
+
 static DWORD WINAPI worker(void *arg) {
     (void)arg;
     CloseHandle(CreateThread(0, 0, net_thread, 0, 0, 0));
@@ -1962,6 +1979,7 @@ static DWORD WINAPI worker(void *arg) {
         set_message("client.dll signatures not found (game update?): camera hook not installed");
         return 0;
     }
+    disable_decal_shadows();
     if (!resolve_cache()) {
         gStatus.state = 2;
         set_message("camera cache layout differs: camera hook not installed");
