@@ -1588,6 +1588,9 @@ class Link:
         self.verts = None  # VertexChannel: shape keys of game meshes without an export
         self.model_salt = f'{random.getrandbits(32):08x}'
         self.pending_verts = []  # (GameMesh, bytes) for _upload_verts
+        # model -> (vertex buffer or None, its bytes) of models given live vertices: the game keeps a loaded model,
+        # so the same model spawned again draws these, not its file's
+        self.live_models = {}
         self.puppets = {}  # armature name -> Puppet
         self.props = {}  # object name -> GameProp
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
@@ -2404,9 +2407,13 @@ class Link:
             old = self.meshes.get(orig.name)
             mesh = GameMesh(model, scale, mod.object.name if mod else None, layout)
             mesh.keys = _shape_key_values(orig, depsgraph)
+            live = self.live_models.get(model)
+            if live is not None:
+                mesh.handle, mesh.current = live
+                mesh.keys = None  # written afresh from the mesh as it is now
             if old is not None and old.model == model:
                 mesh.stale = old.stale  # the same model again: the game still has it loaded
-            elif layout is not None and self.verts is not None:
+            elif live is None and layout is not None and self.verts is not None:
                 try:
                     mesh.stale = frozenset(self.verts.buffers(layout.size))
                 except OSError:
@@ -2470,6 +2477,7 @@ class Link:
                 mesh.keys = None
             else:
                 mesh.current = data
+            self.live_models[mesh.model] = (mesh.handle, mesh.current)
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""
