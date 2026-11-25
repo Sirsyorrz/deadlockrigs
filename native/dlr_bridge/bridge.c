@@ -1372,6 +1372,70 @@ static void create_entity(struct SpawnJob *job, uptr system) {
     watch_ready((u32)job->result);
 }
 
+// Match maps (Midtown) render with decal shadows, which pick a deferred lighting shader variant without the shadow
+// atlas: a spawned light draws its shadow map there but nothing samples it. Taking the branch that skips decal
+// shadows selects the variant with dynamic shadows, at the cost of the blob shadows under heroes and units (the
+// map's only sun-like shadows; its sun is baked and draws no cascades). So it is taken only while a spawned light
+// casts shadows; the game reads the branch every frame.
+#define SHADOW_LIGHTS 64
+static struct {
+    u32 index;
+    uptr instance;  // 0 until found: a fresh entity may not be reachable by index yet
+} gLights[SHADOW_LIGHTS];
+static u8 *gDecalBranch;
+static int gDecalSkipped;
+
+static void find_decal_branch(void) {
+    u8 *match = (u8 *)SIGNATURE(gClient, DECAL_SHADOWS);
+    if (match && match[11] == 0x74)  // je, after cmp byte [rbp+0xa0], 0 (7 bytes) and a 4-byte mov
+        gDecalBranch = match + 11;
+    else
+        log_line("decal shadow switch not found: spawned lights cast no shadows in match maps");
+}
+
+static void track_light(u32 index) {
+    for (u32 i = 0; i < SHADOW_LIGHTS; i++)
+        if (!gLights[i].index) {
+            gLights[i].index = index;
+            gLights[i].instance = 0;
+            return;
+        }
+}
+
+static void forget_light(u32 index) {
+    for (u32 i = 0; i < SHADOW_LIGHTS; i++)
+        if (gLights[i].index == index)
+            gLights[i].index = 0;
+}
+
+static void update_decal_shadows(void) {
+    if (!gDecalBranch)
+        return;
+    int skip = 0;
+    for (u32 i = 0; i < SHADOW_LIGHTS; i++) {
+        if (!gLights[i].index)
+            continue;
+        uptr instance = client_entity(gLights[i].index);
+        if (gLights[i].instance && instance != gLights[i].instance) {  // gone (map change) or the index reused
+            gLights[i].index = 0;
+            continue;
+        }
+        gLights[i].instance = instance;
+        i32 cast_shadows = 0;
+        if (instance && safe_read(instance + LIGHT_CAST_SHADOWS, &cast_shadows, 4) && cast_shadows)
+            skip = 1;
+    }
+    if (skip == gDecalSkipped)
+        return;
+    DWORD old;
+    if (!VirtualProtect(gDecalBranch, 1, 0x40, &old))
+        return;
+    *(volatile u8 *)gDecalBranch = skip ? 0xeb : 0x74;  // jmp / je
+    VirtualProtect(gDecalBranch, 1, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), gDecalBranch, 1);
+    gDecalSkipped = skip;
+}
+
 static int light_keys(uptr instance, struct LightKeys *k) {
     return safe_read(instance + LIGHT_COLOR, k->color, 4) &&
            safe_read(instance + LIGHT_COLOR_MODE, &k->color_mode, 4) &&
@@ -1417,6 +1481,8 @@ static void run_job(struct SpawnJob *job, uptr system) {
     job->message[0] = 0;
     if (job->op == SPAWN_OP_CREATE) {
         create_entity(job, system);
+        if (job->result >= 0 && bytes_equal((const u8 *)job->classname, (const u8 *)"light_", 6))
+            track_light((u32)job->result);
         return;
     }
     uptr instance = client_entity(job->index), node;
@@ -1432,6 +1498,7 @@ static void run_job(struct SpawnJob *job, uptr system) {
         return;
     }
     if (job->op == SPAWN_OP_REMOVE) {
+        forget_light(job->index);
         gSpawnFns.remove(instance);
     } else if (job->op == SPAWN_OP_MOVE && job->text_size >= 24 && safe_read(instance + ENTITY_SCENE_NODE, &node, 8) &&
                node) {
@@ -1459,6 +1526,7 @@ static void spawn_entities(void) {
     }
     if (gSpawnAvailable)
         make_ready();
+    update_decal_shadows();
     for (;;) {
         struct SpawnJob *next = 0;
         for (u32 i = 0; i < SPAWN_QUEUE; i++) {
@@ -1941,23 +2009,6 @@ static DWORD WINAPI net_thread(void *arg) {
     }
 }
 
-// Match maps (Midtown) render with decal shadows, which pick a deferred lighting shader variant without the shadow
-// atlas: lights the add-on spawns there draw their shadow maps but nothing samples them. Taking the branch that skips
-// decal shadows selects the variant with dynamic shadows; nothing else in those maps casts shadows into the atlas.
-static void disable_decal_shadows(void) {
-    u8 *branch = (u8 *)SIGNATURE(gClient, DECAL_SHADOWS);
-    if (!branch || branch[11] != 0x74) {  // je, after cmp byte [rbp+0xa0], 0 (7 bytes) and a 4-byte mov
-        log_line("decal shadow switch not found: spawned lights cast no shadows in match maps");
-        return;
-    }
-    DWORD old;
-    if (!VirtualProtect(branch + 11, 1, 0x40, &old))
-        return;
-    branch[11] = 0xeb;
-    VirtualProtect(branch + 11, 1, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), branch + 11, 1);
-}
-
 static DWORD WINAPI worker(void *arg) {
     (void)arg;
     CloseHandle(CreateThread(0, 0, net_thread, 0, 0, 0));
@@ -1979,7 +2030,7 @@ static DWORD WINAPI worker(void *arg) {
         set_message("client.dll signatures not found (game update?): camera hook not installed");
         return 0;
     }
-    disable_decal_shadows();
+    find_decal_branch();
     if (!resolve_cache()) {
         gStatus.state = 2;
         set_message("camera cache layout differs: camera hook not installed");
