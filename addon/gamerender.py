@@ -115,6 +115,9 @@ CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or remo
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
 LIGHT_KEY = 'dlr_game_light'  # Object.dlr_game_light: the game draws a light at this Blender light
 MESH_KEY = 'dlr_game_mesh'  # Object.dlr_game_mesh (on by default): the game draws this object's mesh as a model
+# Object.dlr_game_rig_meshes (armatures, on by default): the rig's own meshes are drawn as models (face rig: shape
+# keys, face bones, added mouth parts) and the hero model the rig poses is folded away
+RIG_MESH_KEY = 'dlr_game_rig_meshes'
 MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}
 # A changed mesh is exported again once it has been still this long: an edit or a drag would otherwise make a model
 # (and a new entity) per step.
@@ -535,11 +538,15 @@ class Puppet:
     space to Blender, G: Blender world to game world), so no per-bone axis convention is needed. Game bones the rig
     lacks follow their nearest ancestor it has."""
 
-    def __init__(self, arm_name, slot, entity, model, names, parents, inv_binds, arm):
+    def __init__(self, arm_name, slot, entity, model, names, parents, inv_binds, arm, skinned=False):
         self.arm_name, self.slot, self.entity, self.model = arm_name, slot, entity, model
         self.origin = None
         bones = arm.data.bones if arm.type == 'ARMATURE' else {}
         self.bones = []  # (blender bone name, Rest^-1 * K * Bind) per game bone
+        # An exported skinned mesh (gamemodel) is in armature space, culled by its rest bounds about the entity: the
+        # entity goes where the armature origin would be if it had carried the bones, not among the bones.
+        self.binds = np.array([_transform_matrix(t).inverted().translation for t in inv_binds], np.float64) \
+            if skinned else None
         for i, name in enumerate(names):
             own = i
             while own >= 0 and names[own] not in bones:
@@ -594,6 +601,11 @@ class Puppet:
         if hidden:
             out[sorted(hidden), 3] = 0.0
         pos = out[:, :3]
+        if self.binds is not None:
+            to_world = np.array(GAME_FROM_BLENDER @ arm.matrix_world @ BLENDER_FROM_GAME)
+            rest = self.binds @ to_world[:3, :3].T + to_world[:3, 3]
+            shift = np.median(pos - rest, axis=0)
+            return out.tobytes(), tuple(float(x) for x in to_world[:3, 3] + shift)
         # Near the feet, robust to stray helper bones (Abrams' muzzle_fx hangs metres below the floor in some clips).
         anchor = (float(np.median(pos[:, 0])), float(np.median(pos[:, 1])), float(np.percentile(pos[:, 2], 10)))
         return out.tobytes(), anchor
@@ -680,10 +692,15 @@ def rig_own_mesh(obj, arm):
     return any(obj.name in c.all_objects for c in arm.users_collection)
 
 
+def rig_meshes_in_game(arm):
+    """The rig's own meshes are drawn as our models, not its game hero model."""
+    return arm is not None and bool(arm.get('dlrig')) and getattr(arm, RIG_MESH_KEY, True)
+
+
 def wants_game_mesh(obj, map_parts=None):
     """Meshes are in the game by default, except what the game draws already (the built map with its masks, crops
-    and NPCs, Deadlock rigs' own meshes, objects that name a game model). map_parts: map_part_objects(), when
-    known."""
+    and NPCs, Deadlock rigs' own meshes unless rig_meshes_in_game, objects that name a game model). map_parts:
+    map_part_objects(), when known."""
     if obj is None or obj.type not in MESH_TYPES or not getattr(obj, MESH_KEY, True):
         return False
     if obj.get(PROP_KEY) or _is_map_object(obj) or any(k in obj for k in MAP_OBJECT_KEYS):
@@ -691,7 +708,18 @@ def wants_game_mesh(obj, map_parts=None):
     if obj.name in map_parts if map_parts is not None else _in_map_collection(obj):
         return False
     arm = puppet_armature(obj)
-    return arm is None or not arm.get('dlrig') or not rig_own_mesh(obj, arm)
+    if arm is None or not arm.get('dlrig') or not rig_own_mesh(obj, arm):
+        return True
+    # part toggles (weapon, bodygroup choices) hide a rig's meshes from the render only
+    return rig_meshes_in_game(arm) and arm.visible_get() and not obj.hide_render
+
+
+def rig_mesh_owner(obj):
+    """The rig whose own mesh obj is, drawn as our model (rig_meshes_in_game), or None."""
+    arm = puppet_armature(obj)
+    if arm is not None and rig_meshes_in_game(arm) and rig_own_mesh(obj, arm):
+        return arm
+    return None
 
 
 def prop_model(obj):
@@ -1994,7 +2022,8 @@ class Link:
             if bound is not None and bound['count']:
                 try:
                     names, parents, inv_binds = self.poses.skeleton(slot)
-                    prop.puppet = Puppet(obj.name, slot, entity, model, names, parents, inv_binds, poser)
+                    prop.puppet = Puppet(obj.name, slot, entity, model, names, parents, inv_binds, poser,
+                                         skinned=prop.skin is not None)
                 except ConnectionError:
                     # Attachments but no bones (the xmas gift box): placed whole like a static model.
                     pass
@@ -2308,12 +2337,16 @@ class Link:
                 pass
         self._save_spawned()
 
-    def mesh_changed(self, names=None, data=None):
+    def mesh_changed(self, names=None, data=None, materials=None):
         """Export these game meshes (all with None: a material or image changed) again once they are still.
         data: names of the Mesh datablocks edited; a skinned mesh's object changes geometry with every pose, so only
-        an edit of its mesh counts."""
+        an edit of its mesh counts. materials: only meshes with one of these Blender-made materials (a mesh drawn
+        with the game's own vmats ignores Blender's)."""
         now = time.time()
         for name, mesh in self.meshes.items():
+            if names is None and mesh.layout is not None and not (
+                    mesh.layout.written & materials if materials is not None else mesh.layout.written):
+                continue
             if names is None or name in names:
                 obj = bpy.data.objects.get(name) if mesh.skin and names is not None else None
                 if obj is not None and obj.data and obj.data.name not in (data or ()):
@@ -2355,8 +2388,11 @@ class Link:
                 if mesh.changed_at is None or now - mesh.changed_at < settle:
                     continue
             game = game or game_dir()
+            owner = rig_mesh_owner(orig)
             try:
-                model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '')
+                materials = gamemodel.model_materials(game, _arm_model(owner) or '') if owner else None
+                model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '',
+                                                 materials)
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
@@ -2555,7 +2591,8 @@ class Link:
             if arm is None or arm.type != 'ARMATURE':
                 self.remove_puppet(puppet)
                 continue
-            arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), puppet.hidden_bones(depsgraph))
+            hidden = range(len(puppet.bones)) if self._rig_drawn(arm) else puppet.hidden_bones(depsgraph)
+            arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden)
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
             if obj is None:
@@ -2597,6 +2634,14 @@ class Link:
         if not arrived and time.time() - self.setpos_at < SETPOS_NUDGE:
             self.nudge()
         return arrived
+
+    def _rig_drawn(self, arm):
+        """The rig's own meshes are our models in the game, so its hero model is folded away."""
+        if not rig_meshes_in_game(arm):
+            return False
+        own = [name for name, mesh in self.meshes.items() if mesh.skin == arm.name
+               and (obj := bpy.data.objects.get(name)) is not None and rig_own_mesh(obj, arm)]
+        return bool(own) and all(name in self.props for name in own)
 
     def _send_pose(self, puppet, obj, hidden=()):
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
@@ -4134,6 +4179,8 @@ def _object_toggles(context, col):
         col.prop(obj, LIGHT_KEY)
     elif obj.type in MESH_TYPES:
         col.prop(obj, MESH_KEY)
+    elif obj.type == 'ARMATURE' and obj.get('dlrig'):
+        col.prop(obj, RIG_MESH_KEY)
 
 
 def _mesh_toggled(obj, _context):
@@ -4141,6 +4188,15 @@ def _mesh_toggled(obj, _context):
         _link.declined.discard(obj.name)
     # Sends it (or takes it out) with the next viewport update.
     obj.update_tag()
+
+
+def _rig_meshes_toggled(arm, _context):
+    if _link:
+        _link.declined.discard(arm.name)
+    for obj in bpy.data.objects:
+        if obj.type in MESH_TYPES and puppet_armature(obj) is arm:
+            obj.update_tag()
+    arm.update_tag()
 
 
 def _view_menu(self, context):
@@ -4204,6 +4260,11 @@ def register():
         description='The game draws this object\'s mesh too, with its materials\' base colour or image (Deadlock '
                     'Game render engine). On for every mesh; untick to keep one out. No collision; edits are sent '
                     'once the mesh has been still for a moment')
+    bpy.types.Object.dlr_game_rig_meshes = bpy.props.BoolProperty(
+        name='Rig Meshes in Game', default=True, update=_rig_meshes_toggled,
+        description='The game draws this rig\'s own meshes, with its face rig (shape keys, face bones, mouth) and '
+                    'the hero\'s game materials, instead of the hero model. Off: the hero model, posed by the body '
+                    'bones only (the face stays at rest)')
     for panel in _shared_panels():
         panel.COMPAT_ENGINES.add(ENGINE_ID)
     if not bpy.app.timers.is_registered(_poll_frames):
@@ -4228,12 +4289,38 @@ def _mark_mesh_edits(_scene, depsgraph):
     if not (lk and lk.meshes):
         return
     updates = depsgraph.updates
-    if any(isinstance(u.id, (bpy.types.Material, bpy.types.Image, bpy.types.NodeTree)) for u in updates):
-        lk.mesh_changed()
+    # a render's result image updates after every F12 render
+    shading = [u.id for u in updates if isinstance(u.id, (bpy.types.Material, bpy.types.NodeTree))
+               or (isinstance(u.id, bpy.types.Image) and u.id.type not in ('RENDER_RESULT', 'COMPOSITING'))]
+    if shading:
+        lk.mesh_changed(materials=_materials_using({i.original for i in shading}))
         return
     geometry = {u.id.original.name for u in updates if isinstance(u.id, bpy.types.Object) and u.is_updated_geometry}
     if geometry:
         lk.mesh_changed(geometry, {u.id.original.name for u in updates if isinstance(u.id, bpy.types.Mesh)})
+
+
+def _materials_using(ids):
+    """Names of the materials that are, or use (node groups at any depth, images), one of these datablocks."""
+    found = set()
+
+    def uses(tree, seen):
+        if tree is None or tree in seen:
+            return False
+        seen.add(tree)
+        if tree in ids:
+            return True
+        for node in tree.nodes:
+            if getattr(node, 'image', None) in ids:
+                return True
+            if node.type == 'GROUP' and uses(node.node_tree, seen):
+                return True
+        return False
+
+    for material in bpy.data.materials:
+        if material in ids or uses(material.node_tree, set()):
+            found.add(material.name)
+    return found
 
 
 @bpy.app.handlers.persistent
@@ -4276,3 +4363,4 @@ def unregister():
     del bpy.types.Scene.dlr_game_world
     del bpy.types.Object.dlr_game_light
     del bpy.types.Object.dlr_game_mesh
+    del bpy.types.Object.dlr_game_rig_meshes

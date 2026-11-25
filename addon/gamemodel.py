@@ -24,9 +24,14 @@ VERTEX_FIELDS = {('POSITION', 0): 0, ('TEXCOORD', 0): 12, ('NORMAL', 0): 16}
 # skinned: then 4 bone indices (R8G8B8A8_UINT) and 4 weights summing to 255 (R8G8B8A8_UNORM), as the zip-line
 # tower's model has them
 SKIN_FIELDS = (('BLENDINDICES', 'BlendIndices', 30, 20), ('blendweight', '', 28, 24))
-SKIN_VERTEX_SIZE = 28
+# more bones than a byte indexes: 4 x R16_UINT indices, as the hero models with many cloth bones have them (wraith)
+WIDE_SKIN_FIELDS = (('BLENDINDICES', 'BlendIndices', 14, 20), ('blendweight', '', 28, 28))
+# a game material with F_VERTEX_COLOR reads COLOR (black without it): rig meshes drawn with the hero's own vmats
+# carry their vertex colours after the normal, R8G8B8A8_UNORM as the hero models have them
+COLOR_FIELD = ('COLOR', 'Color', 28)
+COLOR_SIZE = 4
 OBJECT_BONE = 'dlr_object'  # carries the vertices no bone deforms: they follow the armature object
-MAX_SKIN_BONES = 255
+MAX_SKIN_BONES = 255  # with 8-bit indices
 SKIN_FORMAT = 4  # in the path's hash: bump when the skinned file changes for the same mesh
 # game model space from Blender's armature space: x forward (Blender +y), units
 TURN = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], np.float32)
@@ -264,6 +269,7 @@ class Loops:
     mat: np.ndarray
     is_open: bool
     skin: tuple = None  # (bone names, bones, weights) per vertex
+    colors: np.ndarray = None  # the active colour attribute per loop, sRGB bytes
 
 
 @dataclass
@@ -279,6 +285,19 @@ class Corners:
     sign: np.ndarray
     mat: np.ndarray
     skin: tuple = None
+    colors: np.ndarray = None
+
+
+def _loop_colors(mesh, vert_of_loop):
+    """The active colour attribute per loop as sRGB bytes (what the game's R8G8B8A8_UNORM holds), or None."""
+    attr = mesh.color_attributes.get(mesh.color_attributes.active_color_name or '') \
+        if mesh.color_attributes.active_color_name else None
+    if attr is None:
+        return None
+    flat = np.empty(len(attr.data) * 4, np.float32)
+    attr.data.foreach_get('color_srgb', flat)
+    colors = np.clip(np.round(flat.reshape(-1, 4) * 255), 0, 255).astype(np.uint8)
+    return colors[vert_of_loop] if attr.domain == 'POINT' else colors
 
 
 def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
@@ -294,6 +313,7 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
         tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(mesh, not ngons)
         if ngons and len(mat):
             tangents, bitangents = _ngon_tangents(mesh, mesh.uv_layers.active.name)
+        colors = _loop_colors(mesh, vert_of_loop)
     finally:
         evaluated.to_mesh_clear()
     if not len(mat):
@@ -321,7 +341,7 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
     # Blender +y is game +x (GAME_FROM_BLENDER turns 90 degrees about z).
     return Loops((co @ TURN.T / UNIT).astype(np.float32), normals @ TURN.T, tangents @ TURN.T, bitangents @ TURN.T,
                  uv * [1, -1] + [0, 1],  # the game's v runs down from the top of the image
-                 vert_of_loop, tris, mat, is_open, None if skin is None else (bone_order, vbones, vweights))
+                 vert_of_loop, tris, mat, is_open, None if skin is None else (bone_order, vbones, vweights), colors)
 
 
 def _pack(lp, loops, sign):
@@ -351,7 +371,8 @@ def corner_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None, lp=None):
     sign[nt * 3:] = -1
     verts = lp.verts[loops]
     return Corners(lp.pos[loops], _pack(lp, loops, sign), lp.uv[loops], verts, loops, sign, mat,
-                   None if lp.skin is None else (lp.skin[0], lp.skin[1][verts], lp.skin[2][verts]))
+                   None if lp.skin is None else (lp.skin[0], lp.skin[1][verts], lp.skin[2][verts]),
+                   None if lp.colors is None else lp.colors[loops])
 
 
 def mesh_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
@@ -367,6 +388,8 @@ def _dedupe(c):
     rows = [c.verts[:, None].astype(np.float64), c.frames[:, None].astype(np.float64), np.round(c.uv, 5)]
     if c.skin is not None:
         rows += [c.skin[1], np.round(c.skin[2], 4)]
+    if c.colors is not None:
+        rows.append(c.colors)
     _, first, index = np.unique(np.concatenate(rows, axis=1), axis=0, return_index=True, return_inverse=True)
     out = c.pos[first], c.frames[first], c.uv[first], index.reshape(-1).astype(np.uint32), c.mat, first
     if c.skin is None:
@@ -716,6 +739,35 @@ def _set_param(root, kind, name, value):
 EMISSION_SCALE = 1.0
 
 
+def material_key(name):
+    """A material's name without Blender's .001 suffix, lower case: what the game names its vmat file."""
+    return re.sub(r'\.\d{3}$', '', name).lower()
+
+
+_model_materials = {}
+
+
+def model_materials(game, model):
+    """The materials a game model draws with, by material_key of their file name ('hazev2_head' ->
+    'models/heroes_staging/haze/materials/hazev2_head.vmat'). A rig's meshes keep the hero's own shading this
+    way: Blender's materials are a translation of these."""
+    vpk = os.path.join(game, 'citadel', 'pak01_dir.vpk')
+    key = (vpk, os.path.getmtime(vpk), model)
+    if key not in _model_materials:
+        found = {}
+        raw = gamelaunch.vpk_read(vpk, model + '_c')
+        res = s2res.read_resource(raw) if raw is not None else None
+        if res is not None and any(b.kind == 'CTRL' for b in res.blocks):
+            for mesh in res.kv3('CTRL').root['embedded_meshes'].v:
+                mdat = s2res.kv3_decode(res.blocks[mesh['m_nDataBlock'].v].data).root
+                for scene_object in mdat['m_sceneObjects'].v:
+                    for call in scene_object['m_drawCalls'].v:
+                        path = call['m_material'].v
+                        found.setdefault(material_key(os.path.splitext(os.path.basename(path))[0]), path)
+        _model_materials[key] = found
+    return _model_materials[key]
+
+
 def write_material(game, root, material, reader=None):
     """A material's vmat_c (and textures), named for its contents: 'models/dlrigs/custom/mat_<hash>.vmat'."""
     surf = surface(material, reader)
@@ -756,11 +808,14 @@ def _set_int(obj, key, value):
 
 
 def _typed(et, values, t=s2res.ARRAY_AUX):
+    if len(values) >= 256:
+        t = s2res.ARRAY_TYPED  # the short forms count in a byte (a skeleton of 256+ bones)
     return s2res.Node(t, [s2res.Node(et, v) for v in values], et=et)
 
 
 def _vectors(values, et=s2res.DOUBLE):
-    return s2res.Node(s2res.ARRAY_BYTE_LEN, [_typed(et, [float(x) for x in v]) for v in values], et=s2res.ARRAY_AUX)
+    return s2res.Node(s2res.ARRAY_TYPED if len(values) >= 256 else s2res.ARRAY_BYTE_LEN,
+                      [_typed(et, [float(x) for x in v]) for v in values], et=s2res.ARRAY_AUX)
 
 
 def _quat_xyzw(r):
@@ -828,12 +883,13 @@ def _skeleton(res, data, mdat, skin, pos):
         bone['m_bbox'] = box
         bone['m_flSphereRadius'] = _number(spheres[i])
         bones.append(bone)
-    mdat.root['m_skeleton']['m_bones'] = s2res.Node(s2res.ARRAY_BYTE_LEN, bones, et=s2res.OBJECT)
+    mdat.root['m_skeleton']['m_bones'] = s2res.Node(s2res.ARRAY_TYPED if n >= 256 else s2res.ARRAY_BYTE_LEN, bones,
+                                                    et=s2res.OBJECT)
 
 
-def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None, bounds=None):
+def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None, bounds=None, colors=None):
     """The vmdl_c bytes of a collision-free model, static or skinned (skin: SkinData). groups: [(material path,
-    first index, index count)]."""
+    first index, index count)]. colors: per vertex RGBA bytes (COLOR_FIELD)."""
     res = _template(game, MODEL_TEMPLATE)
     res.drop('RED2')
     res.drop('PHYS')
@@ -849,19 +905,24 @@ def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None, bo
         raise ValueError(f'{MODEL_TEMPLATE} changed its vertex layout')
     for f in fields:
         _set_int(f, 'm_nOffset', VERTEX_FIELDS[(f['m_pSemanticName'].v, f['m_nSemanticIndex'].v)])
-    vertex_size = VERTEX_SIZE
+    extra = []
+    if colors is not None:
+        extra.append((*COLOR_FIELD, VERTEX_SIZE))
+    shift = COLOR_SIZE if colors is not None else 0
     if skin is not None:
-        for semantic, shader_semantic, fmt, offset in SKIN_FIELDS:
-            f = copy.deepcopy(fields[1])
-            f['m_pSemanticName'].v, f['m_szShaderSemantic'].v = semantic, shader_semantic
-            f['m_nSemanticIndex'] = s2res.integer(0)
-            f['m_Format'] = s2res.Node(s2res.UINT32, fmt)
-            _set_int(f, 'm_nOffset', offset)
-            fields.append(f)
-        vertex_size = SKIN_VERTEX_SIZE
+        layout = WIDE_SKIN_FIELDS if skin.bones.dtype == np.uint16 else SKIN_FIELDS
+        extra += [(semantic, shader, fmt, offset + shift) for semantic, shader, fmt, offset in layout]
+    for semantic, shader_semantic, fmt, offset in extra:
+        f = copy.deepcopy(fields[1])
+        f['m_pSemanticName'].v, f['m_szShaderSemantic'].v = semantic, shader_semantic
+        f['m_nSemanticIndex'] = s2res.integer(0)
+        f['m_Format'] = s2res.Node(s2res.UINT32, fmt)
+        _set_int(f, 'm_nOffset', offset)
+        fields.append(f)
     vb['m_inputLayoutFields'].v = fields
 
-    rows = _vertex_rows(pos, frames, uv, skin)
+    rows = _vertex_rows(pos, frames, uv, skin, colors)
+    vertex_size = rows.itemsize
     index_size = 2 if len(pos) <= 0xFFFF else 4
     vblock, iblock = vb['m_nBlockIndex'].v, ib['m_nBlockIndex'].v
     res.blocks[vblock].data = rows.tobytes()
@@ -907,12 +968,13 @@ def model_name(obj):
     return re.sub(r'[^a-z0-9_]+', '_', obj.name.lower()).strip('_') or 'mesh'
 
 
-def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt=''):
+def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None):
     """Write an object's mesh as a game model into the session overlay: its path ('models/dlrigs/custom/x.vmdl')
     and Layout, ('', None) when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity
     only scales uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an
     edit needs a new name (or, same topology, live_vertices into the loaded one). salt goes into the name: a model
-    whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it."""
+    whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it.
+    game_materials (model_materials): materials drawn with the game's own vmat of the same name, not rebuilt."""
     root = overlay_root(game)
     skin = skin_of(obj, depsgraph)
     try:
@@ -923,27 +985,37 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt=''):
     arrays = _dedupe(corners)
     pos, frames, uv, indices, mat, corner_of = arrays[:6]
     skin_data = _skin_data(skin, pos, *arrays[6]) if skin else None
+    colors = None
+    if game_materials:
+        colors = corners.colors[corner_of] if corners.colors is not None else np.full((len(pos), 4), 255, np.uint8)
     tri_indices = indices.reshape(-1, 3)
     order = np.argsort(mat, kind='stable')
     tri_indices, mat = tri_indices[order], mat[order]
     slots = obj.material_slots
     groups = []
+    written = set()
     reader = material_reader(obj, depsgraph)
     for slot_index in np.unique(mat):
         first = int(np.searchsorted(mat, slot_index)) * 3
         count = int(np.count_nonzero(mat == slot_index)) * 3
         material = slots[slot_index].material if slot_index < len(slots) else None
-        groups.append((write_material(game, root, material, reader), first, count))
+        own = game_materials.get(material_key(material.name)) if game_materials and material else None
+        if own is None:
+            written.add(material.name if material else '')
+        groups.append((own or write_material(game, root, material, reader), first, count))
     indices = tri_indices.reshape(-1)
     digest = [pos.tobytes(), frames.tobytes(), uv.tobytes(), indices.tobytes(), groups, salt]
+    if colors is not None:
+        digest.append(colors.tobytes())
     if skin_data:
         digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
     bounds = live_bounds(pos) if skin is None and may_deform(obj) else None
-    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds)
+    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds, colors)
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
-                              _vertex_rows(pos, frames, uv, skin_data), _topology(lp), bounds)
+                              _vertex_rows(pos, frames, uv, skin_data, colors), _topology(lp), bounds,
+                              frozenset(written))
 
 
 def may_deform(obj):
@@ -972,18 +1044,23 @@ class Layout:
     rows: np.ndarray
     topology: str
     bounds: tuple = None  # (min, max) culling box written into a model whose vertices move live
+    written: frozenset = frozenset()  # names of the Blender materials made into vmats ('' none), not game ones
 
     @property
     def size(self):
         return self.rows.nbytes
 
 
-def _vertex_rows(pos, frames, uv, skin_data=None):
+def _vertex_rows(pos, frames, uv, skin_data=None, colors=None):
     layout = [('pos', '<f4', 3), ('uv', '<f2', 2), ('normal', '<u4')]
+    if colors is not None:
+        layout.append(('color', 'u1', 4))
     if skin_data is not None:
-        layout += [('bones', 'u1', 4), ('weights', 'u1', 4)]
+        layout += [('bones', '<u2' if skin_data.bones.dtype == np.uint16 else 'u1', 4), ('weights', 'u1', 4)]
     rows = np.zeros(len(pos), layout)
     rows['pos'], rows['uv'], rows['normal'] = pos, uv, frames
+    if colors is not None:
+        rows['color'] = colors
     if skin_data is not None:
         rows['bones'], rows['weights'] = skin_data.bones, skin_data.weights
     return rows
@@ -996,6 +1073,8 @@ def _topology(lp):
     parts = [lp.verts.tobytes(), material.tobytes(), np.round(lp.uv, 5).astype(np.float32).tobytes(), lp.is_open]
     if lp.skin is not None:
         parts += [lp.skin[1].astype(np.int32).tobytes(), np.round(lp.skin[2], 3).astype(np.float32).tobytes()]
+    if lp.colors is not None:
+        parts.append(lp.colors.tobytes())
     return _short_hash(*parts)
 
 
@@ -1018,8 +1097,6 @@ def _skin_data(skin, pos, order, vbones, vweights):
     """SkinData of a Skin's exported vertices: the bones some vertex uses, binds from the rig's rest, then
     OBJECT_BONE for the vertices without deform weights."""
     used = sorted({int(b) for b in np.unique(vbones) if b >= 0}, key=lambda b: order[b])
-    if len(used) + 1 > MAX_SKIN_BONES:
-        raise ValueError(f'weighted to {len(used)} bones, the game takes {MAX_SKIN_BONES - 1}')
     remap = np.full(len(order) + 1, len(used), np.int32)
     for k, b in enumerate(used):
         remap[b] = k
@@ -1037,4 +1114,5 @@ def _skin_data(skin, pos, order, vbones, vweights):
         rot = TURN @ rest[:3, :3]
         binds.append((rot / np.linalg.norm(rot, axis=0), TURN @ rest[:3, 3] / UNIT))
     binds.append((TURN.astype(np.float64), np.zeros(3)))
-    return SkinData(names, binds, bones.astype(np.uint8), quantised.astype(np.uint8))
+    wide = len(names) > MAX_SKIN_BONES
+    return SkinData(names, binds, bones.astype(np.uint16 if wide else np.uint8), quantised.astype(np.uint8))
