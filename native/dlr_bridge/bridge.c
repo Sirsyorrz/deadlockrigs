@@ -2000,6 +2000,12 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&reply, sizeof(reply), 0, &from, from_len);
             continue;
         }
+        if (n >= 16 && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
+            static u8 reply[12 + 4096];
+            int size = verts_request(packet, (u32)n, reply);
+            sendto(s, (const char *)reply, size, 0, &from, from_len);
+            continue;
+        }
         if (n == sizeof(struct Command) && bytes_equal(packet, (const u8 *)"DLRC", 4)) {
             __atomic_fetch_add(&gLock, 1, __ATOMIC_ACQ_REL);
             memcpy(&gCommand, packet, sizeof(struct Command));

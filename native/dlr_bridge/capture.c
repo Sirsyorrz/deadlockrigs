@@ -673,6 +673,8 @@ static void publish_depth(void) {
     gDepth.done = gDepth.request;
 }
 
+#include "verts.c"
+
 static uptr gRendererData;
 static u64 gRendererDataSize;
 static u32 gBarrierTried;
@@ -761,6 +763,8 @@ static void tag_slot(int slot) {
 
 static i32 present_hook(void *queue, const struct VkPresentInfo *info) {
     count_present();
+    if (gCap.device && (gVerts.busy || gVerts.pending != gVerts.done))
+        verts_present(queue);
     if (gCap.device && (gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done))
         depth_present(queue);
     if (!gCap.wanted || info->swapchain_count != 1 || info->wait_count > 8 || !gCap.path_set)
@@ -1030,6 +1034,7 @@ static void install_capture(void) {
         swap_slot(data, size, create_image, (void *)create_image_hook, (void **)&vk.create_image);
     gRendererData = data;
     gRendererDataSize = size;
+    install_verts(data, size, loader);
     if (!acquire || !swap_slot(data, size, acquire, (void *)acquire_hook, (void **)&vk.acquire)) {
         cap_fail("renderer's acquire slot not found");
         return;
