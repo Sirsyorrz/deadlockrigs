@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import gamelaunch, s2res
+from . import gamelaunch, nodecolor, s2res
 
 UNIT = 0.0254
 FOLDER = 'models/dlrigs/custom'
@@ -407,6 +407,11 @@ def surface(material):
         if image.is_float:
             px[..., :3] = _linear_to_srgb(px[..., :3])
         out.color = px
+    elif bsdf.inputs['Base Color'].is_linked:
+        linear = nodecolor.evaluate(bsdf.inputs['Base Color'], lambda img: _shrink(_image_floats(img)))
+        if linear is None:
+            linear = np.array(bsdf.inputs['Base Color'].default_value[:3], np.float32)
+        out.color = _linear_to_srgb(linear) if linear.ndim == 3 else tuple(_linear_to_srgb(linear))
     else:
         out.color = tuple(_linear_to_srgb(np.array(bsdf.inputs['Base Color'].default_value[:3])))
     strength = bsdf.inputs['Emission Strength']
