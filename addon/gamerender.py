@@ -794,6 +794,7 @@ class GameMesh:
         self.handle = None
         self.current = layout.rows.tobytes() if layout is not None else b''
         self.keys = None
+        self.stale = frozenset()  # buffers of its size from before the export: not this model's
 
 
 class GameProp:
@@ -1211,12 +1212,17 @@ class VertexChannel:
         data = self._ask(struct.pack('<IQ', 4, 0), self.HOOK_TIMEOUT)
         return len(data) >= 12 and struct.unpack_from('<I', data, 8)[0] > 0
 
-    def find(self, size, expect):
-        """The vertex buffer of exactly `size` bytes holding `expect` (checked at its start, middle and end), or
-        None."""
+    def buffers(self, size):
+        """Handles of the vertex buffers of exactly `size` bytes."""
         data = self._ask(struct.pack('<IQQ', 1, size, 0))
         found = struct.unpack_from('<I', data, 4)[0]
-        handles = struct.unpack_from(f'<{2 * found}Q', data, 12)[0::2]
+        return struct.unpack_from(f'<{2 * found}Q', data, 12)[0::2]
+
+    def find(self, size, expect, skip=()):
+        """The vertex buffer of exactly `size` bytes holding `expect` (checked at its start, middle and end), or
+        None. skip: buffers that were there before the model was exported (an earlier model with the same
+        vertices, which the game keeps loaded but no longer draws)."""
+        handles = [h for h in self.buffers(size) if h not in skip]
         part = min(1024, len(expect))
         checks = sorted({0, (len(expect) - part) // 2, len(expect) - part})
         for handle in handles:
@@ -2355,8 +2361,16 @@ class Link:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
                 continue
+            old = self.meshes.get(orig.name)
             mesh = GameMesh(model, scale, mod.object.name if mod else None, layout)
             mesh.keys = _shape_key_values(orig, depsgraph)
+            if old is not None and old.model == model:
+                mesh.stale = old.stale  # the same model again: the game still has it loaded
+            elif layout is not None and self.verts is not None:
+                try:
+                    mesh.stale = frozenset(self.verts.buffers(layout.size))
+                except OSError:
+                    pass
             self.meshes[orig.name] = mesh
         # Hidden, taken out or gone: exported afresh if it comes back (the files of an unchanged mesh are kept).
         for name in set(self.meshes) - wanted:
@@ -2373,7 +2387,7 @@ class Link:
             return True
         while mesh.handle is None:
             try:
-                mesh.handle = self.verts.find(mesh.layout.size, mesh.current)
+                mesh.handle = self.verts.find(mesh.layout.size, mesh.current, mesh.stale)
             except OSError:
                 mesh.handle = None
             if mesh.handle is None and wait and time.time() - mesh.exported_at < LIVE_FIND_FOR:
@@ -4198,6 +4212,7 @@ def register():
     for handlers in (bpy.app.handlers.render_complete, bpy.app.handlers.render_cancel):
         handlers.append(_render_finished)
     bpy.app.handlers.depsgraph_update_post.append(_mark_mesh_edits)
+    bpy.app.handlers.frame_change_post.append(_mark_frame_meshes)
 
 
 @atexit.register
@@ -4222,6 +4237,18 @@ def _mark_mesh_edits(_scene, depsgraph):
 
 
 @bpy.app.handlers.persistent
+def _mark_frame_meshes(_scene, _depsgraph):
+    # A new frame fires no depsgraph_update_post, yet an armature, physics or animated keys reshape the mesh.
+    lk = _link
+    if not (lk and lk.meshes):
+        return
+    names = [name for name, mesh in lk.meshes.items() if not mesh.skin and (obj := bpy.data.objects.get(name))
+             is not None and gamemodel.may_deform(obj)]
+    if names:
+        lk.mesh_changed(names)
+
+
+@bpy.app.handlers.persistent
 def _render_finished(*_args):
     if _link:
         _link.release_time()
@@ -4234,6 +4261,8 @@ def unregister():
             handlers.remove(_render_finished)
     if _mark_mesh_edits in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_mark_mesh_edits)
+    if _mark_frame_meshes in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(_mark_frame_meshes)
     if _link:
         _link.stop()
         _link = None

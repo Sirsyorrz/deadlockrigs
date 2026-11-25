@@ -31,6 +31,7 @@ SKIN_FORMAT = 4  # in the path's hash: bump when the skinned file changes for th
 # game model space from Blender's armature space: x forward (Blender +y), units
 TURN = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], np.float32)
 MAX_TEXTURE = 2048
+LIVE_BOUNDS_MIN = 100.0  # game units (2.5 m)
 
 _templates = {}
 
@@ -108,19 +109,40 @@ def _has_ngons(mesh):
     return bool(np.any(totals > 4))
 
 
-def _ngons_triangulated(mesh):
-    """A copy of the mesh with its ngons cut into triangles (tangents are only computed for tris and quads)."""
+def _ngon_tangents(mesh, uvmap):
+    """Per loop of the mesh: tangents and bitangents from a copy with its ngons cut into triangles (Blender only
+    computes them for tris and quads). The cut depends on the shape, so the copy's loops are mapped back to the
+    mesh's own, which stay the same as it moves (live_vertices)."""
     import bmesh
     import bpy
+    nl = len(mesh.loops)
+    starts = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get('loop_start', starts)
     bm = bmesh.new()
+    out = None
     try:
         bm.from_mesh(mesh)
+        layer = bm.loops.layers.int.new('dlr_loop')
+        for face, start in zip(bm.faces, starts):
+            for k, loop in enumerate(face.loops):
+                loop[layer] = start + k
         bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4])
         out = bpy.data.meshes.new('dlr_triangulated')
         bm.to_mesh(out)
+        n = len(out.loops)
+        source = np.empty(n, np.int32)
+        out.attributes['dlr_loop'].data.foreach_get('value', source)
+        out.calc_tangents(uvmap=uvmap)
+        t, b = np.empty(n * 3, np.float32), np.empty(n * 3, np.float32)
+        out.loops.foreach_get('tangent', t)
+        out.loops.foreach_get('bitangent', b)
     finally:
         bm.free()
-    return out
+        if out is not None:
+            bpy.data.meshes.remove(out)
+    tangents, bitangents = np.zeros((nl, 3), np.float32), np.zeros((nl, 3), np.float32)
+    tangents[source], bitangents[source] = t.reshape(-1, 3), b.reshape(-1, 3)
+    return tangents, bitangents
 
 
 @dataclass
@@ -192,7 +214,7 @@ def _skin_weights(mesh, obj, skin):
     return order, bones, weights, blend
 
 
-def _corner_arrays(mesh):
+def _corner_arrays(mesh, with_tangents=True):
     mesh.calc_loop_triangles()
     tris = mesh.loop_triangles
     nt = len(tris)
@@ -218,10 +240,11 @@ def _corner_arrays(mesh):
         flat = np.empty(nl * 2, np.float32)
         layer.uv.foreach_get('vector', flat)
         uv = flat.reshape(-1, 2)
-        mesh.calc_tangents(uvmap=layer.name)
-        mesh.loops.foreach_get('tangent', tangents.reshape(-1))
-        mesh.loops.foreach_get('bitangent', bitangents.reshape(-1))
-        mesh.free_tangents()
+        if with_tangents:
+            mesh.calc_tangents(uvmap=layer.name)
+            mesh.loops.foreach_get('tangent', tangents.reshape(-1))
+            mesh.loops.foreach_get('bitangent', bitangents.reshape(-1))
+            mesh.free_tangents()
     return (loops, mat, is_open, vert_of_loop, co.reshape(-1, 3), normals.reshape(-1, 3), uv, tangents,
             bitangents)
 
@@ -264,18 +287,14 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None):
     a Skin: in the rig's rest shape (the pose Blender deformed it with undone), in armature space, scale unused."""
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh()
-    triangulated = None
     try:
         if skin is not None:
             bone_order, vbones, vweights, blend = _skin_weights(mesh, obj, skin)
-        if mesh.uv_layers.active is not None and _has_ngons(mesh):
-            triangulated = _ngons_triangulated(mesh)
-        tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(
-            triangulated or mesh)
+        ngons = mesh.uv_layers.active is not None and _has_ngons(mesh)
+        tris, mat, is_open, vert_of_loop, co, normals, uv, tangents, bitangents = _corner_arrays(mesh, not ngons)
+        if ngons and len(mat):
+            tangents, bitangents = _ngon_tangents(mesh, mesh.uv_layers.active.name)
     finally:
-        if triangulated is not None:
-            import bpy
-            bpy.data.meshes.remove(triangulated)
         evaluated.to_mesh_clear()
     if not len(mat):
         raise NoFaces(f'{obj.name} has no faces')
@@ -383,6 +402,8 @@ def _linked_image(socket):
         node = node.inputs[0].links[0].from_node
     if node.type != 'TEX_IMAGE' or node.image is None or node.image.size[0] <= 0:
         return None
+    if node.inputs['Vector'].is_linked or node.projection != 'FLAT':
+        return None  # read through other coordinates: nodecolor samples it
     if channel is None and output == 'Alpha':
         channel = 3
     return node.image, channel
@@ -396,12 +417,16 @@ def _resample(px, shape):
     return px[rows][:, cols]
 
 
-def _scalar_map(bsdf, name):
-    """A Principled input as one value, or as an (h, w) float image when an image drives it."""
+def _scalar_map(bsdf, name, mat=None):
+    """A Principled input as one value, or as an (h, w) float image when an image (or a node setup mat can
+    follow) drives it."""
     socket = bsdf.inputs[name]
     linked = _linked_image(socket)
     if linked is None:
-        return float(socket.default_value)
+        got = mat.evaluate(socket, 'f') if mat is not None and socket.is_linked else None
+        if got is None:
+            return float(socket.default_value)
+        return got if got.ndim else float(got)
     image, channel = linked
     px = _shrink(_image_floats(image))
     if channel is None:
@@ -409,19 +434,21 @@ def _scalar_map(bsdf, name):
     return px[..., channel]
 
 
-def _normal_map(bsdf):
-    """The tangent-space normals (h, w, 3) of a Normal Map node (Tangent Space, strength applied) with an image
-    feeding the Principled Normal, or None."""
-    socket = bsdf.inputs['Normal']
-    if not socket.is_linked:
-        return None
-    node = socket.links[0].from_node
-    if node.type != 'NORMAL_MAP' or node.space != 'TANGENT':
+def _normal_map(bsdf, mat=None):
+    """The tangent-space normals (h, w, 3) of a Normal Map node (Tangent Space, strength applied; a Bump node in
+    between is skipped) feeding the Principled Normal from an image or a node setup, or None."""
+    node = nodecolor.normal_map_node(bsdf.inputs['Normal'])
+    if node is None:
         return None
     linked = _linked_image(node.inputs['Color'])
-    if linked is None or linked[1] is not None:
-        return None
-    n = _shrink(_image_floats(linked[0]))[..., :3] * 2 - 1
+    if linked is not None and linked[1] is None:
+        n = _shrink(_image_floats(linked[0]))[..., :3] * 2 - 1
+    else:
+        got = mat.evaluate(node.inputs['Color'], 'c') if mat is not None and node.inputs['Color'].is_linked \
+            else None
+        if got is None or got.ndim != 3:
+            return None
+        n = got * 2 - 1
     strength = max(float(node.inputs['Strength'].default_value), 0.0)
     n = n * strength + np.array([0, 0, 1 - strength], np.float32)
     return n / np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-12)
@@ -440,32 +467,78 @@ class Surface:
     emission_mask: object = None  # (h, w) image: glows in the base colour where set
 
 
-def surface(material):
+def _principled(tree):
+    """The Principled BSDF the material output shows (through Mix/Add Shader nodes), else the first one."""
+    out = tree.get_output_node('EEVEE') or tree.get_output_node('ALL')
+    todo = [out.inputs['Surface']] if out is not None else []
+    seen = set()
+    while todo:
+        sock = todo.pop(0)
+        if not sock.is_linked:
+            continue
+        node = sock.links[0].from_node
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.type == 'BSDF_PRINCIPLED':
+            return node
+        todo += [s for s in node.inputs if s.type == 'SHADER' or node.type == 'REROUTE']
+    return next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+
+
+def material_reader(obj=None, depsgraph=None):
+    """A nodecolor.Material factory for an object's materials: with the object, texels of its evaluated mesh
+    (decals, vertex colours, other uv maps); without, uv-only."""
+    uv_names = (None, None)
+    if obj is not None and getattr(obj.data, 'uv_layers', None) is not None:
+        layers = obj.data.uv_layers
+        active = layers.active
+        render = next((layer for layer in layers if layer.active_render), active)
+        uv_names = (active.name if active else None, render.name if render else None)
+    texels_cache = {}
+
+    def reader(material):
+        slots = tuple(i for i, slot in enumerate(getattr(obj, 'material_slots', ())) if slot.material == material)
+
+        def texels(shape):
+            if obj is None or depsgraph is None:
+                return None
+            key = (shape, slots)
+            if key not in texels_cache:
+                texels_cache[key] = nodecolor.Texels(obj, depsgraph, shape, slots or None)
+            return texels_cache[key]
+
+        return nodecolor.Material(lambda img: _shrink(_image_floats(img)), MAX_TEXTURE, texels, uv_names)
+
+    return reader
+
+
+def surface(material, reader=None):
     if material is None:
         return Surface()
     tree = material.node_tree if material.use_nodes else None
-    bsdf = next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if tree else None
+    bsdf = _principled(tree) if tree else None
     if bsdf is None:
         color = material.diffuse_color
         return Surface(tuple(_linear_to_srgb(np.array(color[:3]))), float(material.roughness),
                        float(material.metallic), float(color[3]))
-    out = Surface(roughness=_scalar_map(bsdf, 'Roughness'), metalness=_scalar_map(bsdf, 'Metallic'),
-                  alpha=_scalar_map(bsdf, 'Alpha'), normal=_normal_map(bsdf),
+    mat = (reader or material_reader())(material)
+    out = Surface(roughness=_scalar_map(bsdf, 'Roughness', mat), metalness=_scalar_map(bsdf, 'Metallic', mat),
+                  alpha=_scalar_map(bsdf, 'Alpha', mat), normal=_normal_map(bsdf, mat),
                   blended=getattr(material, 'surface_render_method', '') == 'BLENDED')
-    linked = _linked_image(bsdf.inputs['Base Color'])
+    base = bsdf.inputs['Base Color']
+    linked = _linked_image(base)
     if linked is not None and linked[1] is None:
         image = linked[0]
         px = _shrink(_image_floats(image))
         if image.is_float:
             px[..., :3] = _linear_to_srgb(px[..., :3])
         out.color = px
-    elif bsdf.inputs['Base Color'].is_linked:
-        linear = nodecolor.evaluate(bsdf.inputs['Base Color'], lambda img: _shrink(_image_floats(img)))
-        if linear is None:
-            linear = np.array(bsdf.inputs['Base Color'].default_value[:3], np.float32)
-        out.color = _linear_to_srgb(linear) if linear.ndim == 3 else tuple(_linear_to_srgb(linear))
     else:
-        out.color = tuple(_linear_to_srgb(np.array(bsdf.inputs['Base Color'].default_value[:3])))
+        linear = mat.evaluate(base, 'c') if base.is_linked else None
+        if linear is None:
+            linear = np.array(base.default_value[:3], np.float32)
+        out.color = _linear_to_srgb(linear) if linear.ndim == 3 else tuple(_linear_to_srgb(linear))
     strength = bsdf.inputs['Emission Strength']
     strength = 1.0 if strength.is_linked else float(strength.default_value)
     emission = bsdf.inputs['Emission Color']
@@ -474,6 +547,12 @@ def surface(material):
         px = _shrink(_image_floats(linked[0]))
         mask = px[..., :3].max(axis=2) if linked[1] is None else px[..., linked[1]]
         out.emission, out.emission_mask = (strength,) * 3, mask
+    elif emission.is_linked and strength > 0:
+        got = mat.evaluate(emission, 'c')
+        if got is not None and got.ndim == 3:
+            out.emission, out.emission_mask = (strength,) * 3, _linear_to_srgb(got).max(axis=2)
+        elif got is not None:
+            out.emission = tuple(float(c) * strength for c in got)
     elif not emission.is_linked:
         out.emission = tuple(float(c) * strength for c in emission.default_value[:3])
     return out
@@ -596,9 +675,9 @@ def _set_param(root, kind, name, value):
 EMISSION_SCALE = 1.0
 
 
-def write_material(game, root, material):
+def write_material(game, root, material, reader=None):
     """A material's vmat_c (and textures), named for its contents: 'models/dlrigs/custom/mat_<hash>.vmat'."""
-    surf = surface(material)
+    surf = surface(material, reader)
     mode = alpha_mode(surf)
     res = _template(game, MATERIAL_TEMPLATE)
     res.drop('RED2')
@@ -711,7 +790,7 @@ def _skeleton(res, data, mdat, skin, pos):
     mdat.root['m_skeleton']['m_bones'] = s2res.Node(s2res.ARRAY_BYTE_LEN, bones, et=s2res.OBJECT)
 
 
-def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None):
+def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None, bounds=None):
     """The vmdl_c bytes of a collision-free model, static or skinned (skin: SkinData). groups: [(material path,
     first index, index count)]."""
     res = _template(game, MODEL_TEMPLATE)
@@ -768,7 +847,8 @@ def model_file(game, model_path, pos, frames, uv, indices, groups, skin=None):
         call['m_material'].v = material
         calls.append(call)
     scene_object['m_drawCalls'].v = calls
-    for key, value in (('m_vMinBounds', pos.min(0)), ('m_vMaxBounds', pos.max(0))):
+    lo, hi = bounds if bounds is not None else (pos.min(0), pos.max(0))
+    for key, value in (('m_vMinBounds', lo), ('m_vMaxBounds', hi)):
         for node, x in zip(scene_object[key].v, value):
             node.v = float(x)
     res.block('RERL').data = s2res.reference_list([m for m, _, _ in groups])
@@ -807,20 +887,39 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt=''):
     tri_indices, mat = tri_indices[order], mat[order]
     slots = obj.material_slots
     groups = []
+    reader = material_reader(obj, depsgraph)
     for slot_index in np.unique(mat):
         first = int(np.searchsorted(mat, slot_index)) * 3
         count = int(np.count_nonzero(mat == slot_index)) * 3
         material = slots[slot_index].material if slot_index < len(slots) else None
-        groups.append((write_material(game, root, material), first, count))
+        groups.append((write_material(game, root, material, reader), first, count))
     indices = tri_indices.reshape(-1)
     digest = [pos.tobytes(), frames.tobytes(), uv.tobytes(), indices.tobytes(), groups, salt]
     if skin_data:
         digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
-    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data)
+    bounds = live_bounds(pos) if skin is None and may_deform(obj) else None
+    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds)
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
-                              _vertex_rows(pos, frames, uv, skin_data), _topology(lp))
+                              _vertex_rows(pos, frames, uv, skin_data), _topology(lp), bounds)
+
+
+def may_deform(obj):
+    """The mesh can change shape from frame to frame without an edit: modifiers (an armature, physics, a deform
+    following other objects), shape keys, or animation on the mesh."""
+    if any(m.show_viewport or m.show_render for m in getattr(obj, 'modifiers', ())):
+        return True
+    data = obj.data
+    return getattr(data, 'shape_keys', None) is not None or getattr(data, 'animation_data', None) is not None
+
+
+def live_bounds(pos):
+    """The culling box of a model whose vertices move live: its box grown by twice its largest side (at least
+    LIVE_BOUNDS_MIN units) each way, so a pose or root motion stays inside; leaving it re-exports."""
+    lo, hi = pos.min(0), pos.max(0)
+    pad = max(2 * float((hi - lo).max()), LIVE_BOUNDS_MIN)
+    return lo - pad, hi + pad
 
 
 @dataclass
@@ -831,6 +930,7 @@ class Layout:
     sign: np.ndarray
     rows: np.ndarray
     topology: str
+    bounds: tuple = None  # (min, max) culling box written into a model whose vertices move live
 
     @property
     def size(self):
@@ -860,12 +960,16 @@ def _topology(lp):
 
 def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0)):
     """The vertex buffer bytes of an exported model for the mesh as it is now (shape keys, modifiers, a skinned
-    mesh's rest shape under its current shape keys), or None when its topology changed (export it again)."""
+    mesh's rest shape under its current shape keys), or None when its topology changed or it left its culling box
+    (export it again)."""
     lp = loop_arrays(obj, depsgraph, scale, skin_of(obj, depsgraph))
     if _topology(lp) != layout.topology:
         return None
+    pos = lp.pos[layout.loops]
+    if layout.bounds is not None and (np.any(pos < layout.bounds[0]) or np.any(pos > layout.bounds[1])):
+        return None  # the game would cull it by the old box
     rows = layout.rows.copy()
-    rows['pos'], rows['normal'] = lp.pos[layout.loops], _pack(lp, layout.loops, layout.sign)
+    rows['pos'], rows['normal'] = pos, _pack(lp, layout.loops, layout.sign)
     return rows.tobytes()
 
 
