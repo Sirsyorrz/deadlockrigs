@@ -99,6 +99,8 @@ CHARACTER_DEPTH_MAX = 32768.0
 # walls); the slack covers a character that moved a little between the two captures.
 HOLDOUT_SLACK = 0.03
 HOLDOUT_SLACK_UNITS = 4.0
+# How far past a character's depth edge its alpha may reach: the game's outline round heroes is 1-2 px at 1080p.
+CHARACTER_EDGE_PX = 2
 # Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
 LAYER_SETTLE = 0.15
 LAYER_CLASSES_REFRESH = 2.0
@@ -1748,7 +1750,7 @@ class Link:
         self.wanted_layer = None
         self.sent_layer = None
         self.layer_classes_at = 0.0
-        self.scene_clear_missing = False  # the bridge can't force the scene clear (Effects alpha 0)
+        self.scene_clear_missing = False  # the bridge can't force the scene clear (no layer alpha pair)
         self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
         self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
@@ -4063,7 +4065,7 @@ def capture_with_depth(lk, view):
 def capture_layers(lk, view, names, full_z):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
-    and nothing in the full frame (depth full_z) stands in front of them;
+    and nothing in the full frame (depth full_z) stands in front of them (character_alpha);
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
     without the forced clear, and are cut where the world hides them (effects_visibility)."""
     classes = lk.scene_classes()
@@ -4076,11 +4078,9 @@ def capture_layers(lk, view, names, full_z):
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_with_depth(lk, view)
             if name == 'Characters':
-                in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
-                alpha = ((z < CHARACTER_DEPTH_MAX) & (z <= in_front)).astype(np.float32)
-                rgba[..., :3] *= alpha[..., None]
+                alpha, inside, z = character_alpha(lk, view, rgba, z, full_z, classes)
+                rgba[..., :3] *= inside[..., None]
                 rgba[..., 3] = alpha
-                z = np.where(alpha > 0, z, np.float32(np.inf))
             elif name == 'Effects':
                 # Right after the effects-only frame: particles animate, so the pair has to be close in time.
                 lk.show_classes(None)
@@ -4122,13 +4122,52 @@ def untonemap(display):
     return np.where(display < TONEMAP_DISPLAY[0], low, hdr)
 
 
+def _min_filter(a, radius):
+    """Minimum over a (2 radius + 1) square around each pixel of a 2D array (inf beyond the edges)."""
+    h, w = a.shape
+    padded = np.pad(a, radius, constant_values=np.inf)
+    out = a.copy()
+    for dy in range(2 * radius + 1):
+        for dx in range(2 * radius + 1):
+            np.minimum(out, padded[dy:dy + h, dx:dx + w], out=out)
+    return out
+
+
+def character_alpha(lk, view, black, z, full_z, classes):
+    """(alpha, covered, depth) of the Characters layer from its frame over the black clear (black, depth z).
+    Kept: drew depth short of the sky (CHARACTER_DEPTH_MAX) with nothing in the full frame in front. The depth
+    mask alone is hard 0/1; the black/white pair (pair_alpha) adds the game's dark outline round heroes and
+    see-through parts, read only on kept pixels and on clear ones within CHARACTER_EDGE_PX of a kept character
+    (the pair can't see through the skinned sky, and held-out props behind walls stay out). covered marks the
+    pixels whose colour belongs to the layer."""
+    in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
+    kept = (z < CHARACTER_DEPTH_MAX) & (z <= in_front)
+    nearest = _min_filter(np.where(kept, z, np.float32(np.inf)).astype(np.float32), CHARACTER_EDGE_PX)
+    covered = (kept | np.isinf(z)) & (in_front >= nearest)
+    pair = pair_alpha(lk, view, black, classes)
+    if pair is None:
+        covered = kept
+        alpha = kept.astype(np.float32)
+    else:
+        alpha = np.where(covered, pair, np.float32(0.0)).astype(np.float32)
+    depth = np.where(alpha > 0, np.where(kept, z, nearest), np.float32(np.inf)).astype(np.float32)
+    return alpha, covered.astype(np.float32), depth
+
+
 def effects_alpha(lk, view, black, classes):
-    """Alpha of the Effects layer (Deadlock Dolly's black/white pair): the same classes again over a forced scene
-    clear, then that clear with nothing drawn (the background with the game's vignette). With the tonemap undone,
-    alpha = 1 - (white - black) / background in luminance: smoke and cards get their cover, additive particles stay
-    near 0. Zeros if the bridge can't force the clear."""
+    """Alpha of the Effects layer: smoke and cards get their cover, additive particles stay near 0 (pair_alpha).
+    Zeros if the bridge can't force the clear."""
+    alpha = pair_alpha(lk, view, black, classes)
+    return np.zeros(black.shape[:-1], np.float32) if alpha is None else alpha
+
+
+def pair_alpha(lk, view, black, classes):
+    """Alpha of what is shown now, drawn over the black clear as black (Deadlock Dolly's black/white pair): the
+    same classes again over a forced scene clear, then that clear with nothing drawn (the background with the
+    game's vignette). With the tonemap undone, alpha = 1 - (white - black) / background in luminance. None if
+    the bridge can't force the clear."""
     if lk.scene_clear_missing or not lk.poses or not _force_clear(lk, WHITE_CLEAR):
-        return np.zeros(black.shape[:-1], np.float32)
+        return None
     try:
         time.sleep(LAYER_SETTLE)
         white, _z = capture_with_depth(lk, view)
@@ -4174,7 +4213,8 @@ def _force_clear(lk, color, timeout=1.0):
             time.sleep(0.005)
     except TimeoutError:
         state = None
-    gamelaunch.log(f'render layers: no forced scene clear (bridge state {state}): Effects alpha 0')
+    gamelaunch.log(f'render layers: no forced scene clear (bridge state {state}): Effects alpha 0, '
+                   'Characters edges hard')
     lk.scene_clear_missing = True
     return False
 
