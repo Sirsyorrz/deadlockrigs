@@ -149,6 +149,7 @@ SETPOS_NUDGE = 2.0  # a paused game ticks for a puppet's ent_setpos for this lon
 PROP_SETTLE = 0.15
 # A freshly spawned model (a re-exported Mesh in Game) is drawn ~1 s after its entity exists (model load).
 PROP_DRAW_IN = 1.0
+TOGGLE_SETTLE = 0.25  # an ent_fire TurnOff/TurnOn before a capture: seconds the running game gets to apply it
 MOTION_BLUR_STEPS = 8  # captures per blurred frame while EEVEE's Steps field is at its default 1
 CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or removal (a puppet's took ~7)
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
@@ -690,15 +691,22 @@ class Puppet:
                 out.append(f'ent_fire {self.entity} SetBodygroup "{group},{choice}"')
         return out
 
-    def hidden_bones(self, depsgraph):
+    def hidden_bones(self, depsgraph, render_hides):
         """Game bones that only carry meshes hidden in Blender's render (the Weapon/Pillow part toggles, bodygroup
-        choices). The game model has no per-mesh switch, so those bones go to scale 0 and fold their meshes away."""
+        choices; during a render also a collection's Disable in Renders). The game model has no per-mesh switch, so
+        those bones go to scale 0 and fold their meshes away."""
         hidden, shown = set(), set()
         for name, bones in self.mesh_bones.items():
             obj = bpy.data.objects.get(name)
             if obj is not None:
-                (hidden if obj.evaluated_get(depsgraph).hide_render else shown).update(bones)
+                off = obj.evaluated_get(depsgraph).hide_render or render_hides(name)
+                (hidden if off else shown).update(bones)
         return hidden - shown
+
+    def render_hidden(self, render_hides):
+        """The render leaves out every mesh of the rig (or the armature, when it has none left)."""
+        names = [name for name in self.mesh_bones if name in bpy.data.objects] or [self.arm_name]
+        return all(render_hides(name) for name in names)
 
     def pose(self, arm, hidden=()):
         """The packed pose of an evaluated armature, and a point to keep the entity at (game units). Bones in
@@ -954,6 +962,7 @@ class GameProp:
     def __init__(self, obj_name, entity, model, puppet=None):
         self.obj_name, self.entity, self.model, self.puppet = obj_name, entity, model, puppet
         self.transform_slot = None
+        self.turned_off = False
         self.sent = None  # (pos, angles, scale) last sent by console
         self.origin = None
         self.unscaled = False  # an exported mesh: its scale is in the model, the entity isn't scaled
@@ -964,10 +973,11 @@ class GameProp:
     def slot(self):
         return self.puppet.slot if self.puppet else self.transform_slot
 
-    def transform(self, obj):
-        """The object's game world transform as one pose entry: pos xyz, uniform scale, quat xyzw."""
+    def transform(self, obj, folded=False):
+        """The object's game world transform as one pose entry: pos xyz, uniform scale, quat xyzw. folded: scale 0."""
         loc, rot, scale = (GAME_FROM_BLENDER @ self.world(obj) @ BLENDER_FROM_GAME).decompose()
-        return struct.pack('<8f', *loc, (scale.x + scale.y + scale.z) / 3, rot.x, rot.y, rot.z, rot.w)
+        scale = 0.0 if folded else (scale.x + scale.y + scale.z) / 3
+        return struct.pack('<8f', *loc, scale, rot.x, rot.y, rot.z, rot.w)
 
     def world(self, obj):
         if not self.unscaled:
@@ -1736,6 +1746,10 @@ class Link:
         self.light_count = 0
         self.prop_count = 0
         self.declined = set()  # rigs the user took out of the game, or that failed to spawn
+        # During an F12 / animation render: names of the objects it shows. The rest stay in the game for the
+        # viewport but are hidden from the captures (Disable in Renders).
+        self.render_shown = None
+        self.toggled_at = 0.0  # last TurnOff/TurnOn sent
         self.late = {}  # object name -> LateSpawn: timed out, but the game may still create it
         self.render_frame = None  # last frame rendered while the game clock is frozen
         self.paused = False  # the user's Pause Game: the clock stays frozen outside renders too
@@ -2587,6 +2601,9 @@ class Link:
         self._upload_verts()
         # Hidden, taken out or gone: exported afresh if it comes back (the files of an unchanged mesh are kept).
         for name in set(self.meshes) - wanted:
+            obj = bpy.data.objects.get(name)
+            if obj is not None and obj.visible_get() and self.render_hides(name) and wants_game_mesh(obj, map_parts):
+                continue  # kept for the viewport, hidden from the render (_send_poses)
             del self.meshes[name]
 
     def _live(self, obj, depsgraph, mesh, now, wait=False):
@@ -2744,7 +2761,7 @@ class Link:
         for inst in depsgraph.objects:
             obj = inst.original
             if (obj.name in self.props or obj.name in self.declined or not prop_model(obj)
-                    or not obj.visible_get()):
+                    or not obj.visible_get() or self.render_hides(obj.name)):
                 continue
             try:
                 self.add_prop(obj)
@@ -2780,9 +2797,9 @@ class Link:
             if arm is None or arm.type != 'ARMATURE':
                 self.remove_puppet(puppet)
                 continue
-            drawn = self._rig_drawn(arm)
-            self._turn_off(puppet, drawn)
-            hidden = range(len(puppet.bones)) if drawn else puppet.hidden_bones(depsgraph)
+            off = self._rig_drawn(arm) or puppet.render_hidden(self.render_hides)
+            self._turn_off(puppet, off)
+            hidden = range(len(puppet.bones)) if off else puppet.hidden_bones(depsgraph, self.render_hides)
             arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden)
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
@@ -2790,12 +2807,20 @@ class Link:
                 self.remove_prop(prop)
                 continue
             obj = obj.evaluated_get(depsgraph)
+            off = self.render_hides(prop.obj_name)
+            # folding (bones, transform slot) is instant, but leaves the model's own particles (turret glow) drawn
+            self._turn_off(prop, off)
             if prop.puppet:
                 arm = bpy.data.objects.get(prop.skin) if prop.skin else None
                 if prop.skin and arm is None:
                     self.remove_prop(prop)
                     continue
-                arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj)
+                hidden = range(len(prop.puppet.bones)) if off else ()
+                arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj, hidden)
+                continue
+            if off and prop.transform_slot is None and prop.entity >= CLIENT_ONLY:
+                # no TurnOff without a server: the viewport spawns it again after the render
+                self.remove_prop(prop)
                 continue
             if prop.entity >= CLIENT_ONLY:
                 if abs(prop.placement(obj)[2] - prop.spawn_scale) > 1e-3:
@@ -2816,8 +2841,8 @@ class Link:
                     self.settle_console()
             if prop.transform_slot is not None:
                 try:
-                    self.poses.pose(prop.transform_slot, prop.model, prop.transform(obj), 1, entity=prop.entity,
-                                    transform=True)
+                    self.poses.pose(prop.transform_slot, prop.model, prop.transform(obj, folded=off), 1,
+                                    entity=prop.entity, transform=True)
                 except OSError as error:
                     self.error = f'pose: {error}'
             elif time.time() - self.setpos_at < PROP_SETTLE and prop.entity < CLIENT_ONLY:
@@ -2826,14 +2851,37 @@ class Link:
             self.nudge()
         return arrived
 
-    def _turn_off(self, puppet, off):
-        """Hide the hero model while the rig's own meshes stand in for it. Scale-0 bones alone leave its face and
-        collar drawn at rest (the game poses those itself), filling the rig's open mouth."""
-        if off == puppet.turned_off or puppet.entity >= CLIENT_ONLY or not (self.con and self.con.alive):
+    def render_hides(self, name):
+        return self.render_shown is not None and name not in self.render_shown
+
+    def _turn_off(self, spawned, off):
+        """Hide a puppet's hero model while the rig's own meshes stand in for it (scale-0 bones alone leave its face
+        and collar drawn at rest: the game poses those itself), or a prop or rig the render leaves out."""
+        if off == spawned.turned_off or spawned.entity >= CLIENT_ONLY or not (self.con and self.con.alive):
             return
-        self.con.send(f'ent_fire {puppet.entity} {"TurnOff" if off else "TurnOn"}')
+        self.con.send(f'ent_fire {spawned.entity} {"TurnOff" if off else "TurnOn"}')
         self.settle_console()
-        puppet.turned_off = off
+        spawned.turned_off = off
+        self.toggled_at = time.time()
+
+    def settle_toggles(self):
+        """A TurnOff/TurnOn lands on a server tick: before a capture the game gets one. A frozen clock (paused, or
+        between animation frames) is stepped CONSOLE_NUDGES ticks, so effects move on by those once."""
+        if not self.poses or self.replay is not None or time.time() - self.toggled_at > TOGGLE_SETTLE:
+            return
+        if not (self.paused or self.render_frame is not None):
+            time.sleep(max(0.0, self.toggled_at + TOGGLE_SETTLE - time.time()))
+            return
+        for _ in range(CONSOLE_NUDGES):
+            self.time_step += 1
+            try:
+                state = self.poses.time(True, self.time_step, SERVER_TICK)
+                end = time.time() + 0.5
+                while state['step_done'] != self.time_step and time.time() < end:
+                    time.sleep(0.005)
+                    state = self.poses.time(True, self.time_step)
+            except OSError:
+                return
 
     def _rig_drawn(self, arm):
         """The rig's own meshes are our models in the game, so its hero model is folded away."""
@@ -3786,6 +3834,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if frame_number is None:
             frame_number = scene.frame_current + scene.frame_subframe
         first = lk.render_frame is None
+        # until render_complete/cancel: a viewport sync meanwhile must not bring the hidden ones back
+        lk.render_shown = {inst.original.name for inst in depsgraph.objects}
         moved = lk.follow_render(view.pos)
         lk.sync_puppets(depsgraph, mesh_settle=0.0)
         if matbake.busy():
@@ -3795,6 +3845,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if lk.puppets or lk.props:
             # Entities move through server ticks: wait before the clock stops; later frames move during the step.
             lk.send_poses(depsgraph, settle=2.0 if first or moved else 0.0)
+        lk.settle_toggles()
         time.sleep(max(lk.streaming(), lk.spawned_at + PROP_DRAW_IN - time.time()))
         lk.advance(frame_number, render.fps / render.fps_base)
         # a replay's seek can make its entities anew: their slots bind again with this send
@@ -5490,8 +5541,23 @@ def _mark_frame_meshes(_scene, _depsgraph):
 @bpy.app.handlers.persistent
 def _render_finished(*_args):
     if _link:
+        hid = _link.render_shown is not None and (_link.puppets or _link.props)
+        _link.render_shown = None
         _link.release_time()
         _link.hold_viewport(False)
+        if hid and not bpy.app.timers.is_registered(_show_render_hidden):
+            # F12 runs this handler on the render thread: the depsgraph only from the main thread
+            bpy.app.timers.register(_show_render_hidden, first_interval=0.0)
+
+
+def _show_render_hidden():
+    """What the render hid shows again in the viewport."""
+    lk = _link
+    if lk and lk.running and lk.render_shown is None:
+        try:
+            lk.sync_puppets(bpy.context.evaluated_depsgraph_get())
+        except (OSError, ValueError, TimeoutError) as error:
+            lk.error = f'pose: {error}'
 
 
 def unregister():
@@ -5506,7 +5572,7 @@ def unregister():
     if _link:
         _link.stop()
         _link = None
-    for timer in (_poll_frames, _game_state_poll, _refresh_game_state):
+    for timer in (_poll_frames, _game_state_poll, _refresh_game_state, _show_render_hidden):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     bpy.types.VIEW3D_MT_view.remove(_view_menu)
