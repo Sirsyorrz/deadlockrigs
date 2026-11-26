@@ -184,6 +184,19 @@ def game_insecure():
     return all('-insecure' in args for args in lines)
 
 
+def game_state(game):
+    """'none' (no Deadlock), 'bridge' (an -insecure session with the camera bridge in place), 'secure' (launched
+    without -insecure), 'nobridge' (-insecure but no bridge), or None when the command lines can't be read."""
+    lines = _game_commandlines()
+    if lines is None:
+        return None
+    if not lines:
+        return 'none'
+    if not all('-insecure' in args for args in lines):
+        return 'secure'
+    return 'bridge' if game and os.path.isfile(bridge_path(game)) else 'nobridge'
+
+
 class Session:
     """One launch. start() returns at once; a thread runs the launch and reports through .status / .error / .ready.
     Everything it changed is undone by stop() or, after a crash, by recover() (run before every start)."""

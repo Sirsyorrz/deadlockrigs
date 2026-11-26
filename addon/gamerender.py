@@ -3907,6 +3907,41 @@ def _reload_poll():
     return 0.5
 
 
+# Which Deadlock is running, for the panel's Start/Connect choice. Read off the main thread: on Windows it takes a
+# PowerShell call (about a second). The poll stops once the panel hasn't been drawn for a while.
+_game_state = {'value': None, 'busy': False, 'drawn': 0.0, 'seen': None}
+GAME_STATE_INTERVAL = 2.0
+
+
+def _read_game_state(game):
+    try:
+        _game_state['value'] = gamelaunch.game_state(game)
+    except OSError:
+        _game_state['value'] = None
+    finally:
+        _game_state['busy'] = False
+
+
+def _game_state_poll():
+    if _game_state['value'] != _game_state['seen']:
+        _game_state['seen'] = _game_state['value']
+        _redraw_properties()
+    if time.time() - _game_state['drawn'] > 3 * GAME_STATE_INTERVAL:
+        return None
+    if not _game_state['busy']:
+        _game_state['busy'] = True
+        threading.Thread(target=_read_game_state, args=(game_dir(),), daemon=True).start()
+    return GAME_STATE_INTERVAL
+
+
+def running_game_state():
+    """The last read gamelaunch.game_state; keeps it fresh while a panel asks."""
+    _game_state['drawn'] = time.time()
+    if not bpy.app.timers.is_registered(_game_state_poll):
+        bpy.app.timers.register(_game_state_poll, first_interval=0.0)
+    return _game_state['seen']
+
+
 def _redraw_properties():
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
@@ -4263,9 +4298,22 @@ class DLR_PT_game(bpy.types.Panel):
         elif _session and not _session.error and not _session.ready.is_set():
             uitext.label(context, col, _session.status, icon='TIME')
         else:
-            row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
-            row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
-            row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
+            state = running_game_state()
+            if state == 'bridge':
+                col.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
+            elif state in ('secure', 'nobridge'):
+                why = 'without -insecure' if state == 'secure' else 'without the camera bridge'
+                uitext.label(context, col, f'Deadlock is running {why}. Close it so Start can relaunch it with '
+                             '-insecure and the bridge', icon='ERROR')
+                row = col.row()
+                row.enabled = False
+                row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
+            elif state == 'none':
+                col.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
+            else:
+                row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
+                row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
+                row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
             col.operator('dlr.game_model_browser', icon='ADD')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
@@ -4539,8 +4587,9 @@ def unregister():
     if _link:
         _link.stop()
         _link = None
-    if bpy.app.timers.is_registered(_poll_frames):
-        bpy.app.timers.unregister(_poll_frames)
+    for timer in (_poll_frames, _game_state_poll):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
     bpy.types.VIEW3D_MT_view.remove(_view_menu)
     for panel in _shared_panels():
         panel.COMPAT_ENGINES.discard(ENGINE_ID)
