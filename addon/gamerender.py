@@ -112,6 +112,7 @@ SETPOS_NUDGE = 2.0  # a paused game ticks for a puppet's ent_setpos for this lon
 PROP_SETTLE = 0.15
 # A freshly spawned model (a re-exported Mesh in Game) is drawn ~1 s after its entity exists (model load).
 PROP_DRAW_IN = 1.0
+MOTION_BLUR_STEPS = 8  # captures per blurred frame while EEVEE's Steps field is at its default 1
 CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or removal (a puppet's took ~7)
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
 LIGHT_KEY = 'dlr_game_light'  # Object.dlr_game_light: the game draws a light at this Blender light
@@ -3544,11 +3545,18 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         return pixels, z, proj
 
 
+def motion_blur_steps(scene):
+    """Captures per blurred frame: EEVEE's Steps field (user 2026-11-27). Its default of 1 would be a sharp frame,
+    so 1 means 8."""
+    steps = scene.eevee.motion_blur_steps
+    return MOTION_BLUR_STEPS if steps <= 1 else steps
+
+
 def shutter_samples(scene):
     """(frame offset, weight) per motion blur capture: the middles of equal slices of the shutter, weighted by the
     shutter curve like Cycles. Empty when motion blur is off."""
     render = scene.render
-    count = scene.dlr_game_motion_samples
+    count = motion_blur_steps(scene)
     if not render.use_motion_blur or render.motion_blur_shutter <= 0 or count < 2:
         return []
     shutter = render.motion_blur_shutter
@@ -4455,8 +4463,9 @@ class DLR_PT_game_motion_blur(bpy.types.Panel):
         col = layout.column()
         col.prop(render, 'motion_blur_position', text='Position')
         col.prop(render, 'motion_blur_shutter')
-        col.prop(context.scene, 'dlr_game_motion_samples')
-        uitext.label(context, col, 'Each sample is a game capture (F12 only)', icon='INFO')
+        col.prop(context.scene.eevee, 'motion_blur_steps', text='Steps')
+        steps = motion_blur_steps(context.scene)
+        uitext.label(context, col, f'{steps} game captures per frame (F12 only)', icon='INFO')
 
 
 class DLR_PT_game_motion_blur_curve(bpy.types.Panel):
@@ -4735,10 +4744,6 @@ def register():
         default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF,
         description='What of the map\'s life is in the game. Sent again on every connect. Patrons, Walkers, Guardians '
                     'the Mid-boss and the labels only come back with Reload Map once removed')
-    bpy.types.Scene.dlr_game_motion_samples = bpy.props.IntProperty(
-        name='Samples', default=8, min=2, soft_max=32, max=256,
-        description='Game captures per frame for motion blur (Deadlock Game render engine), spread across the '
-                    'shutter and averaged. Each one is a full capture, so F12 takes about this many times longer')
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
@@ -4874,7 +4879,6 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
-    del bpy.types.Scene.dlr_game_motion_samples
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light
