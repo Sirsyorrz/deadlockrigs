@@ -162,7 +162,8 @@ def find_blender(given=None):
     raise BuildError('Blender not found; give it with --blender')
 
 
-def find_s2v(given=None, cache=None):
+def find_s2v(given=None, cache=None, download=True):
+    """Source2Viewer-CLI's path; download=False gives None instead of fetching it."""
     given = given or os.environ.get('S2V')
     if given:
         if not os.path.isfile(given):
@@ -176,6 +177,8 @@ def find_s2v(given=None, cache=None):
     cli = os.path.join(target, exe('Source2Viewer-CLI'))
     if os.path.isfile(cli):
         return cli
+    if not download:
+        return None
     url = S2V_URL.format(rid=runtime_id(), asset=S2V_ASSETS.get(runtime_id(), runtime_id()))
     log(f'downloading Source2Viewer-CLI ({runtime_id()}) from {url}')
     os.makedirs(target, exist_ok=True)

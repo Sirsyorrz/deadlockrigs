@@ -1,7 +1,7 @@
 """Cryptomatte passes for the Deadlock (game) engine.
 
 The game has no object IDs, so the IDs come from Blender: the scene's own objects (posed rigs, Mesh in Game objects,
-an imported map) drawn at the render camera into an ID buffer, supersampled for coverage. A sample keeps its ID only
+an imported map, and game-model props as their model's own triangles, modelgeo.py) drawn at the render camera into an ID buffer, supersampled for coverage. A sample keeps its ID only
 where Blender's depth agrees with the game depth of that pixel; anything else the game drew is GAME_CHARACTERS where
 the game's own skinned objects (heroes, NPCs, animals) are in front, else GAME_WORLD. The passes
 and the metadata follow Blender's own Cryptomatte (CryptoObject00.., MurmurHash3_32, uint32_to_float32).
@@ -16,6 +16,7 @@ import bpy
 import gpu
 import numpy as np
 from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
 
 KINDS = ('Object', 'Material', 'Asset')
 GAME_WORLD = 'Deadlock world'
@@ -158,13 +159,43 @@ def _mesh_triangles(obj):
             owner.to_mesh_clear()
 
 
-def gather(depsgraph):
+def _game_model_matrix(matrix_world):
+    """An object's matrix as the game places its model: one uniform scale, the mean of the axes'."""
+    loc, rot, scale = matrix_world.decompose()
+    mean = (scale.x + scale.y + scale.z) / 3
+    return Matrix.LocRotScale(loc, rot, Vector((mean, mean, mean)))
+
+
+def gather(depsgraph, props=None, model_geometry=None):
     """The scene's geometry to draw: {mesh key: positions}, [(mesh key, matrix, [(triangles, object, material,
-    asset)])] and {kind: names}. Reads the depsgraph only, so it runs on the render thread."""
+    asset)])] and {kind: names}. props: {object name: game model} of the game-model props the game draws (their
+    model's triangles from model_geometry(model) stand in for the object). Reads the depsgraph only, so it runs on
+    the render thread."""
     meshes, draws = {}, []
     names = {kind: set() for kind in KINDS}
+    props = props or {}
+    for obj_name, model in props.items():
+        obj = depsgraph.objects.get(obj_name)
+        key = ('dlr_game_model', model)
+        if obj is None or model_geometry is None:
+            continue
+        if key not in meshes:
+            meshes[key] = model_geometry(model)
+        if meshes[key] is None:
+            continue
+        asset = _top_parent(obj.original).name
+        parts = []
+        for tris, material in meshes[key][1]:
+            material = material or NO_MATERIAL
+            parts.append((tris, obj_name, material, asset))
+            names['Material'].add(material)
+        names['Object'].add(obj_name)
+        names['Asset'].add(asset)
+        draws.append((key, _game_model_matrix(obj.matrix_world), parts))
     for inst in depsgraph.object_instances:
         obj = inst.object
+        if not inst.is_instance and obj.original.name in props:
+            continue
         if obj.type not in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES'}:
             continue
         key = (obj.original.name, obj.data.original.name if obj.data else '')
@@ -324,13 +355,13 @@ def samples_side(width, height):
     return side
 
 
-def passes(depsgraph, view_matrix, proj, game_z, kinds, levels, characters=None):
+def passes(depsgraph, view_matrix, proj, game_z, kinds, levels, characters=None, props=None, model_geometry=None):
     """{f'Crypto{kind}{i:02d}': (H, W, 4) float32} and {kind: names} for the wanted kinds; game_z is the game's
     view-axis depth in metres at the render size, rows bottom-up, inf for the sky; characters (bool, same shape or
-    None) marks where the game drew its own skinned objects in front."""
+    None) marks where the game drew its own skinned objects in front; props and model_geometry as gather's."""
     height, width = game_z.shape
     side = samples_side(width, height)
-    meshes, draws, names = gather(depsgraph)
+    meshes, draws, names = gather(depsgraph, props, model_geometry)
     data = on_main_thread(lambda: draw_ids(meshes, draws, view_matrix, proj, width * side, height * side))
     ids = np.ascontiguousarray(data[..., :3]).view(np.uint32)
     blender_z = data[..., 3]

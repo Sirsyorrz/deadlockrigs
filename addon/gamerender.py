@@ -39,7 +39,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import crypto, dof, gamelaunch, gamemodel, matbake, uitext
+from . import crypto, dof, gamelaunch, gamemodel, matbake, modelgeo, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -3714,9 +3714,15 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
     def _cryptomatte(self, depsgraph, scene, proj, depth, kinds):
         """(passes, names) of the scene as the depsgraph has it now, against the game depth of the same camera."""
         camera = scene.camera.evaluated_get(depsgraph)
+        link = _link
+        # exported meshes (unscaled) are Blender's own geometry, drawn as any mesh
+        props = {name: prop.model for name, prop in list(link.props.items())
+                 if not prop.unscaled} if link is not None else {}
+        game = game_dir()
         try:
             return crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
-                                 depsgraph.view_layer.pass_cryptomatte_depth, self.characters)
+                                 depsgraph.view_layer.pass_cryptomatte_depth, self.characters, props,
+                                 lambda model: modelgeo.triangles(model, game))
         except Exception as error:
             self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
             return {}, None
