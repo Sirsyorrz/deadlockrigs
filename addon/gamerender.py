@@ -581,6 +581,14 @@ class PoseChannel:
                 out[name] = (result, v[0])
         return out
 
+    def scene_clear(self, color=None):
+        """Force the clear colour of the game's scene colour (linear HDR RGBA), None to stop: the white half of the
+        render layers' black/white alpha pair. Returns (hook state: 0 not yet, 1 hooked, 2 no slot found, scene
+        passes drawn with it so far). Bridges without it don't answer (TimeoutError)."""
+        data = self._exchange(struct.pack('<4sI4f', b'DLRW', color is not None, *(color or (0.0,) * 4)))
+        _magic, _enabled, state, _pad, forced = struct.unpack_from('<4sIIIQ', data)
+        return state, forced
+
     def client_light(self, entity, want, was=None):
         """Change a client-only light_omni2's settings in place (light_struct packing). With was (what it has now)
         the bridge checks the game's fields hold that first and the call waits: ValueError if they don't."""
@@ -1728,6 +1736,7 @@ class Link:
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
         self.classes_hidden = set()  # scene classes a render layer capture has hidden (shown again after)
+        self.scene_clear_missing = False  # the bridge can't force the scene clear (Effects alpha 0)
         self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
         self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
@@ -4002,7 +4011,8 @@ def capture_with_depth(lk, view):
 def capture_layers(lk, view, names):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth;
-    Effects draw no depth and are mostly additive, so they come with alpha 0 (Alpha Over adds them)."""
+    Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
+    without the forced clear."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
@@ -4018,12 +4028,77 @@ def capture_layers(lk, view, names):
                 rgba[..., 3] = alpha
                 z = np.where(alpha > 0, z, np.float32(np.inf))
             elif name == 'Effects':
-                rgba[..., 3] = 0.0
+                rgba[..., 3] = effects_alpha(lk, view, rgba, classes)
             layers[name] = (rgba, z)
     finally:
         lk.show_classes(None)
         time.sleep(LAYER_SETTLE)
     return layers
+
+
+# The white half of the alpha pair: a linear HDR clear of 0.25 shows as ~0.47 at the centre, leaving headroom
+# below the tonemap's clip (~2.3) for effects drawn over it.
+WHITE_CLEAR = (0.25, 0.25, 0.25, 1.0)
+# The game's tonemap as captured frames read it (linear decode of the presented sRGB) per HDR scene value: Hideout,
+# build 6865, an empty frame over forced clears of 2^(i/4), centre pixels. The vignette scales the HDR value before
+# the tonemap (corners ~0.67 at every level), so a ratio of inverted values cancels it and the exposure.
+TONEMAP_HDR = 2.0 ** (np.arange(-36, 5) / 4.0)
+TONEMAP_DISPLAY = np.array((
+    0.00152, 0.00212, 0.00243, 0.00273, 0.00335, 0.00402, 0.00518, 0.00605, 0.00750, 0.00913, 0.01096, 0.01370,
+    0.01681, 0.02029, 0.02519, 0.03190, 0.03955, 0.04971, 0.06125, 0.07819, 0.09759, 0.12213, 0.15293, 0.19121,
+    0.23456, 0.28744, 0.34669, 0.40723, 0.47352, 0.53946, 0.60384, 0.66537, 0.72308, 0.77586, 0.81487, 0.85498,
+    0.88794, 0.92162, 0.94728, 0.97340, 0.99115))
+WHITE_MIN = 0.02  # background darker than this: no alpha there
+
+
+def untonemap(display):
+    """HDR scene values (up to the exposure and vignette) of captured display values; clipped ones read as 2."""
+    low = display * np.float32(TONEMAP_HDR[0] / TONEMAP_DISPLAY[0])
+    hdr = np.interp(display, TONEMAP_DISPLAY, TONEMAP_HDR).astype(np.float32)
+    return np.where(display < TONEMAP_DISPLAY[0], low, hdr)
+
+
+def effects_alpha(lk, view, black, classes):
+    """Alpha of the Effects layer (Deadlock Dolly's black/white pair): the same classes again over a forced scene
+    clear, then that clear with nothing drawn (the background with the game's vignette). With the tonemap undone,
+    alpha = 1 - (white - black) / background in luminance: smoke and cards get their cover, additive particles stay
+    near 0. Zeros if the bridge can't force the clear."""
+    if lk.scene_clear_missing or not lk.poses or not _force_clear(lk, WHITE_CLEAR):
+        return np.zeros(black.shape[:-1], np.float32)
+    try:
+        time.sleep(LAYER_SETTLE)
+        white, _z = capture_with_depth(lk, view)
+        lk.show_classes(set(), classes)
+        time.sleep(LAYER_SETTLE)
+        empty, _z = capture_with_depth(lk, view)
+    finally:
+        try:
+            lk.poses.scene_clear(None)
+        except OSError:
+            pass
+    luma = np.array((0.2126, 0.7152, 0.0722), np.float32)
+    background = untonemap(empty[..., :3]) @ luma
+    covered = np.maximum(untonemap(white[..., :3]) - untonemap(black[..., :3]), 0.0) @ luma
+    alpha = 1.0 - covered / np.maximum(background, WHITE_MIN)
+    return np.clip(np.where(background > WHITE_MIN, alpha, 0.0), 0.0, 1.0).astype(np.float32)
+
+
+def _force_clear(lk, color, timeout=1.0):
+    """Turn the forced scene clear on and wait until the game has drawn a few scene passes with it. False (and
+    remembered for the session) when the bridge can't."""
+    try:
+        state, first = lk.poses.scene_clear(color)
+        end = time.time() + timeout
+        while state != 2 and time.time() < end:
+            state, forced = lk.poses.scene_clear(color)
+            if forced >= first + 3:
+                return True
+            time.sleep(0.005)
+    except TimeoutError:
+        state = None
+    gamelaunch.log(f'render layers: no forced scene clear (bridge state {state}): Effects alpha 0')
+    lk.scene_clear_missing = True
+    return False
 
 
 def camera_plate(scene, depsgraph, width, height, settle=0.5):
