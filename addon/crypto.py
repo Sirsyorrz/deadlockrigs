@@ -131,12 +131,24 @@ def _mesh_triangles(obj):
         count = len(mesh.loop_triangles)
         if not count:
             return None
+        # Attribute arrays: loop_triangles.foreach_get goes item by item (~5 s of a Midtown F12, 2.5x this way)
         pos = np.empty(len(mesh.vertices) * 3, np.float32)
-        mesh.vertices.foreach_get('co', pos)
-        tris = np.empty(count * 3, np.int32)
-        mesh.loop_triangles.foreach_get('vertices', tris)
-        mats = np.empty(count, np.int32)
-        mesh.loop_triangles.foreach_get('material_index', mats)
+        mesh.attributes['position'].data.foreach_get('vector', pos)
+        face_mats = np.zeros(len(mesh.polygons), np.int32)
+        attr = mesh.attributes.get('material_index')
+        if attr is not None and attr.domain == 'FACE' and attr.data_type == 'INT':
+            attr.data.foreach_get('value', face_mats)
+        if count == len(mesh.polygons):
+            # only triangles (game models): a face's one triangle is its corners in order
+            tris = np.empty(len(mesh.loops), np.int32)
+            mesh.attributes['.corner_vert'].data.foreach_get('value', tris)
+            mats = face_mats
+        else:
+            tris = np.empty(count * 3, np.int32)
+            mesh.loop_triangles.foreach_get('vertices', tris)
+            faces = np.empty(count, np.int32)
+            mesh.loop_triangle_polygons.foreach_get('value', faces)
+            mats = face_mats[faces]
         tris = tris.reshape(-1, 3)
         return pos.reshape(-1, 3), [(tris[mats == index], int(index)) for index in np.unique(mats)]
     finally:
@@ -237,17 +249,41 @@ def resolve(ids, blender_z, game_z, side):
     """Per sample IDs after the depth test: a Blender ID where its depth agrees with the game depth of the pixel or
     one of its 8 neighbours (anti-aliased edges), GAME_WORLD where the game drew something else, 0 for the sky."""
     h, w = game_z.shape
-    pad = np.pad(game_z, 1, mode='edge')
-    up = lambda a: np.repeat(np.repeat(a, side, 0), side, 1)
-    agree = np.zeros(blender_z.shape, bool)
+    samples = blender_z.reshape(h, side, w, side)
     with np.errstate(invalid='ignore'):
-        for dy in range(3):
-            for dx in range(3):
-                near = up(pad[dy:dy + h, dx:dx + w])
-                agree |= np.abs(blender_z - near) <= near * DEPTH_RELATIVE + DEPTH_ABSOLUTE
+        # sky (inf) gives nan bounds: nothing agrees with it
+        tolerance = game_z * DEPTH_RELATIVE + DEPTH_ABSOLUTE
+        agree = samples >= (game_z - tolerance)[:, None, :, None]
+        agree &= samples <= (game_z + tolerance)[:, None, :, None]
+        # Most samples agree with their own pixel; only the finite rest try the neighbours.
+        rest = np.flatnonzero(~agree & np.isfinite(samples))
+        pad = np.pad(game_z, 1, mode='edge')
+        if rest.size * 4 > samples.size:
+            # Gathering per sample costs ~3x a full broadcast pass (an imported map that isn't the game's)
+            within = np.empty(samples.shape, bool)
+            below = np.empty(samples.shape, bool)
+            for dy in range(3):
+                for dx in range(3):
+                    near = pad[dy:dy + h, dx:dx + w]
+                    reach = near * DEPTH_RELATIVE + DEPTH_ABSOLUTE
+                    np.greater_equal(samples, (near - reach)[:, None, :, None], out=within)
+                    np.less_equal(samples, (near + reach)[:, None, :, None], out=below)
+                    within &= below
+                    agree |= within
+        elif rest.size:
+            y, _, x, _ = np.unravel_index(rest, samples.shape)
+            z = samples.reshape(-1)[rest]
+            hit = np.zeros(rest.size, bool)
+            for dy in range(3):
+                for dx in range(3):
+                    near = pad[y + dy, x + dx]
+                    reach = near * DEPTH_RELATIVE + DEPTH_ABSOLUTE
+                    hit |= (z >= near - reach) & (z <= near + reach)
+            agree.reshape(-1)[rest] = hit
     world = np.uint32(name_hash(GAME_WORLD))
-    fallback = np.where(np.isfinite(up(game_z)), world, np.uint32(0))
-    return np.where(agree[..., None], ids, fallback[..., None]).astype(np.uint32)
+    fallback = np.where(np.isfinite(game_z), world, np.uint32(0))[:, None, :, None, None]
+    out = np.where(agree[..., None], ids.reshape(h, side, w, side, -1), fallback)
+    return out.astype(np.uint32, copy=False).reshape(ids.shape)
 
 
 def ranked(sample_ids, height, width, side, levels, rows=64):
@@ -255,12 +291,16 @@ def ranked(sample_ids, height, width, side, levels, rows=64):
     n = side * side
     out = np.zeros((height, width, levels, 2), np.float32)
     grid = sample_ids.reshape(height, side, width, side).transpose(0, 2, 1, 3).reshape(height, width, n)
+    index = np.arange(n, dtype=np.int32)
     for y0 in range(0, height, rows):
         block = np.sort(grid[y0:y0 + rows], axis=-1)
-        counts = (block[..., :, None] == block[..., None, :]).sum(-1)
         first = np.ones(block.shape, bool)
         first[..., 1:] = block[..., 1:] != block[..., :-1]
-        counts = np.where(first & (block != 0), counts, 0)
+        # run length of each sorted run, at its first sample: the next run's start minus this one's
+        starts = np.where(first, index, n)
+        following = np.full(block.shape, n, np.int32)
+        following[..., :-1] = np.minimum.accumulate(starts[..., :0:-1], axis=-1)[..., ::-1]
+        counts = np.where(first & (block != 0), following - index, 0)
         order = np.argsort(-counts, axis=-1, kind='stable')[..., :levels]
         top_ids = np.take_along_axis(block, order, -1)
         top_counts = np.take_along_axis(counts, order, -1)
