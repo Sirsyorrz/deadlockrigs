@@ -3431,7 +3431,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         result = self.begin_result(0, 0, width, height)
         depth, proj = None, None
         try:
-            pixels, depth, proj = self._render_pixels(depsgraph, scene, width, height)
+            pixels, depth, proj = self._render_blurred(depsgraph, scene, width, height)
         except Exception as error:
             self.report({'ERROR'}, f'Deadlock (game): {error}')
             pixels = np.zeros((width * height, 4), np.float32)
@@ -3457,7 +3457,37 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if renderlayer.use_pass_mist:
             self.register_pass(scene, renderlayer, 'Mist', 1, 'Z', 'VALUE')
 
-    def _render_pixels(self, depsgraph, scene, width, height):
+    def _render_blurred(self, depsgraph, scene, width, height):
+        """_render_pixels, or with motion blur the weighted mean of captures at subframes across the shutter. Depth,
+        the passes and depth of field come from the capture nearest the frame itself."""
+        frame = scene.frame_current
+        samples = shutter_samples(scene)
+        if len(samples) < 2:
+            return self._render_pixels(depsgraph, scene, width, height)
+        nearest = min(range(len(samples)), key=lambda i: abs(samples[i][0]))
+        total, weights, z, proj = None, 0.0, None, None
+        try:
+            for i, (offset, weight) in enumerate(samples):
+                if total is not None and self.test_break():
+                    break
+                at = frame + offset
+                self.frame_set(math.floor(at), at - math.floor(at))
+                pixels, depth, matrix = self._render_pixels(depsgraph, scene, width, height, at, defocus=False)
+                total = pixels * np.float32(weight) if total is None else total + pixels * np.float32(weight)
+                weights += weight
+                if i == nearest:
+                    z, proj = depth, matrix
+                self.update_progress((i + 1) / len(samples))
+        finally:
+            self.frame_set(frame, 0.0)
+        pixels = total / np.float32(max(weights, 1e-6))
+        pixels[:, 3] = 1.0
+        camera = scene.camera.evaluated_get(depsgraph)
+        if z is not None and camera.data.dof.use_dof and camera.data.type == 'PERSP':
+            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
+        return pixels, z, proj
+
+    def _render_pixels(self, depsgraph, scene, width, height, frame_number=None, defocus=True):
         lk = _link
         if lk is None or not lk.running:
             raise ConnectionError('not connected to the game (Render Properties > Deadlock Game > Connect)')
@@ -3471,7 +3501,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         w, h = lk.bridge.size if lk.bridge else (16, 9)
         view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov, bool(lk.bridge))
         # Before the puppets: their entities only reach the client near the hero.
-        frame_number = scene.frame_current + scene.frame_subframe
+        if frame_number is None:
+            frame_number = scene.frame_current + scene.frame_subframe
         first = lk.render_frame is None
         moved = lk.follow_render(view.pos)
         lk.sync_puppets(depsgraph, mesh_settle=0.0)
@@ -3508,9 +3539,30 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if z is None:
             return pixels, None, None
         z = _resample_nearest(z, view, proj, width, height) * np.float32(UNIT)
-        if use_dof:
+        if use_dof and defocus:
             pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
         return pixels, z, proj
+
+
+def shutter_samples(scene):
+    """(frame offset, weight) per motion blur capture: the middles of equal slices of the shutter, weighted by the
+    shutter curve like Cycles. Empty when motion blur is off."""
+    render = scene.render
+    count = scene.dlr_game_motion_samples
+    if not render.use_motion_blur or render.motion_blur_shutter <= 0 or count < 2:
+        return []
+    shutter = render.motion_blur_shutter
+    start = {'START': 0.0, 'CENTER': -shutter / 2, 'END': -shutter}[render.motion_blur_position]
+    curve = render.motion_blur_shutter_curve
+    curve.initialize()
+    samples = []
+    for i in range(count):
+        x = (i + 0.5) / count
+        samples.append((start + shutter * x, max(curve.evaluate(curve.curves[0], x), 0.0)))
+    if sum(w for _o, w in samples) <= 0:
+        return [(o, 1.0) for o, _w in samples]
+    # a zero weight would cost a whole capture for nothing
+    return [(o, w) for o, w in samples if w > 0]
 
 
 def _mist(z, proj, world):
@@ -4379,6 +4431,54 @@ def _draw_in_game(context, layout, lk):
             row.operator(DLR_OT_game_unpose_rig.bl_idname, text='', icon='X').armature = name
 
 
+class DLR_PT_game_motion_blur(bpy.types.Panel):
+    bl_label = 'Motion Blur'
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'render'
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {ENGINE_ID}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.render, 'use_motion_blur', text='')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        render = context.scene.render
+        layout.active = render.use_motion_blur
+        col = layout.column()
+        col.prop(render, 'motion_blur_position', text='Position')
+        col.prop(render, 'motion_blur_shutter')
+        col.prop(context.scene, 'dlr_game_motion_samples')
+        uitext.label(context, col, 'Each sample is a game capture (F12 only)', icon='INFO')
+
+
+class DLR_PT_game_motion_blur_curve(bpy.types.Panel):
+    bl_label = 'Shutter Curve'
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'render'
+    bl_parent_id = 'DLR_PT_game_motion_blur'
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {ENGINE_ID}
+
+    def draw(self, context):
+        layout = self.layout
+        render = context.scene.render
+        layout.active = render.use_motion_blur
+        layout.template_curve_mapping(render, 'motion_blur_shutter_curve')
+        row = layout.row(align=True)
+        for shape, icon in (('SMOOTH', 'SMOOTHCURVE'), ('ROUND', 'SPHERECURVE'), ('ROOT', 'ROOTCURVE'),
+                            ('SHARP', 'SHARPCURVE'), ('LINE', 'LINCURVE'), ('MAX', 'NOCURVE')):
+            row.operator('render.shutter_curve_preset', icon=icon, text='').shape = shape
+
+
 class DLR_PT_game_passes(bpy.types.Panel):
     bl_label = 'Passes'
     bl_space_type = 'PROPERTIES'
@@ -4577,7 +4677,8 @@ def _view_menu(self, context):
 
 CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start, DLR_OT_game_quit,
            DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
-           DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_passes, DLR_PT_game,
+           DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_motion_blur,
+           DLR_PT_game_motion_blur_curve, DLR_PT_game_passes, DLR_PT_game,
            DLR_OT_game_use_engine, DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
 
 
@@ -4634,6 +4735,10 @@ def register():
         default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF,
         description='What of the map\'s life is in the game. Sent again on every connect. Patrons, Walkers, Guardians '
                     'the Mid-boss and the labels only come back with Reload Map once removed')
+    bpy.types.Scene.dlr_game_motion_samples = bpy.props.IntProperty(
+        name='Samples', default=8, min=2, soft_max=32, max=256,
+        description='Game captures per frame for motion blur (Deadlock Game render engine), spread across the '
+                    'shutter and averaged. Each one is a full capture, so F12 takes about this many times longer')
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
@@ -4769,6 +4874,7 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    del bpy.types.Scene.dlr_game_motion_samples
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light
