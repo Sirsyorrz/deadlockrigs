@@ -120,6 +120,11 @@ def update(context):
     for ob in rigs():
         ob.update_tag()
     context.view_layer.update()
+    # Python operators send no notifier, so without this the viewport keeps the old frame until something else
+    # redraws it (orbiting, playback)
+    for win in context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
 
 
 class FastEval:
@@ -203,7 +208,7 @@ class DLRIG_OT_expression(bpy.types.Operator):
             pb[k] = min(1.0, pb[k] + v) if self.add else v
             if autokey(context):
                 pb.keyframe_insert(f'["{k}"]', group='Face')
-        ob.update_tag()
+        update(context)
         return {'FINISHED'}
 
 
@@ -229,7 +234,7 @@ class DLRIG_OT_reset_face(bpy.types.Operator):
                 if autokey(context):
                     b.keyframe_insert('location', group=b.name)
                     b.keyframe_insert('scale', group=b.name)
-        ob.update_tag()
+        update(context)
         return {'FINISHED'}
 
 
@@ -1964,7 +1969,7 @@ class DLRIG_OT_part_set(bpy.types.Operator):
             ob[f'bodygroup_{g}'] = options[self.option].get(g, 0)
             if autokey(context):
                 ob.keyframe_insert(f'["bodygroup_{g}"]', group='Parts')
-        ob.update_tag()
+        update(context)
         return {'FINISHED'}
 
 
@@ -1978,7 +1983,7 @@ class DLRIG_OT_stage(bpy.types.Operator):
     def execute(self, context):
         ob = rig(context)
         ob['stage'] = self.index
-        ob.update_tag()
+        update(context)
         if autokey(context):
             ob.keyframe_insert('["stage"]', group='Parts')
         return {'FINISHED'}
@@ -1995,7 +2000,7 @@ class DLRIG_OT_show_extra(bpy.types.Operator):
     def execute(self, context):
         ob = rig(context)
         ob[f'show_{self.key}'] = int(self.show)
-        ob.update_tag()
+        update(context)
         if autokey(context):
             ob.keyframe_insert(f'["show_{self.key}"]', group='Parts')
         return {'FINISHED'}
@@ -2032,7 +2037,7 @@ class DLRIG_OT_show_part(bpy.types.Operator):
                 pb.scale = (float(self.show),) * 3
                 if autokey(context):
                     pb.keyframe_insert('scale', group=b)
-        ob.update_tag()
+        update(context)
         return {'FINISHED'}
 
 
@@ -2047,7 +2052,7 @@ class DLRIG_OT_body_group(bpy.types.Operator):
     def execute(self, context):
         ob = rig(context)
         ob[f'bodygroup_{self.group}'] = self.index
-        ob.update_tag()
+        update(context)
         if autokey(context):
             ob.keyframe_insert(f'["bodygroup_{self.group}"]', group='Parts')
         return {'FINISHED'}
