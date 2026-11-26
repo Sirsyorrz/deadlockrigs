@@ -508,8 +508,11 @@ static struct {
     char message[64];
 } gDepthStatus = {{'D', 'L', 'R', 'D'}};
 
+static void *gImageDevice;  // the game's device, known before any swapchain is made after the bridge loaded
+
 static i32 create_image_hook(void *device, const void *info, const void *alloc, u64 *out) {
     i32 result = vk.create_image(device, info, alloc, out);
+    gImageDevice = device;
     const u8 *b = info;
     u32 format = *(const u32 *)(b + 24), usage = *(const u32 *)(b + 56);
     // D24_UNORM_S8 / D32_SFLOAT_S8: scene depth carries stencil (shadow maps are D16 / D32 without), copyable
@@ -687,6 +690,88 @@ static void hook_barrier2(void) {
         vk.barrier2 = 0;
 }
 
+// Forced scene clear (render layer alpha, Deadlock Dolly's black/white pair): the scene colour's clear value swapped
+// while enabled. The scene pass is the one dynamic rendering pass that clears depth and 2+ colour targets, the
+// HDR scene colour first (build 6865: 5 targets at render size, R16G16B16A16_SFLOAT first, once per frame);
+// shadow/cubemap passes clear depth with no colour target.
+#define VK_LOAD_CLEAR 1u
+#define RENDERING_INFO 72
+#define RENDERING_ATTACHMENT 72
+#define MAX_TARGETS 8
+typedef void (*VkCmdBeginRendering)(void *, const void *);
+
+static struct {
+    volatile u32 enabled, state;  // state: 0 not hooked yet, 1 hooked, 2 no slot found
+    volatile float color[4];
+    VkCmdBeginRendering begin, begin_khr;
+    volatile u64 forced;  // scene passes recorded with the forced colour
+} gClear;
+
+static struct {
+    char magic[4];  // "DLRW"
+    u32 enabled, state, pad;
+    u64 forced;
+} gClearReply = {{'D', 'L', 'R', 'W'}, 0, 0, 0, 0};
+
+static int forced_pass(const u8 *info) {
+    u32 count = *(const u32 *)(info + 44);
+    const u8 *colors = *(const u8 *const *)(info + 48), *depth = *(const u8 *const *)(info + 56);
+    return count >= 2 && count <= MAX_TARGETS && colors && depth && *(const u32 *)(depth + 44) == VK_LOAD_CLEAR &&
+           *(const u32 *)(colors + 44) == VK_LOAD_CLEAR;
+}
+
+static void begin_rendering(void *cmd, const u8 *info, VkCmdBeginRendering original) {
+    if (!gClear.enabled || !forced_pass(info)) {
+        original(cmd, info);
+        return;
+    }
+    u8 copy[RENDERING_INFO], targets[MAX_TARGETS * RENDERING_ATTACHMENT];
+    u32 count = *(const u32 *)(info + 44);
+    memcpy(copy, info, RENDERING_INFO);
+    memcpy(targets, *(const u8 *const *)(info + 48), count * RENDERING_ATTACHMENT);
+    float color[4] = {gClear.color[0], gClear.color[1], gClear.color[2], gClear.color[3]};
+    memcpy(targets + 52, color, 16);  // VkClearValue of the first target
+    *(const u8 **)(copy + 48) = targets;
+    original(cmd, copy);
+    __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
+}
+
+static void begin_rendering_hook(void *cmd, const void *info) {
+    begin_rendering(cmd, info, gClear.begin);
+}
+
+static void begin_rendering_khr_hook(void *cmd, const void *info) {
+    begin_rendering(cmd, info, gClear.begin_khr);
+}
+
+static int swap_device_slot(const char *name, void *hook, void **original) {
+    HANDLE loader = GetModuleHandleW(L"vulkan-1.dll");
+    uptr entry = loader ? (uptr)GetProcAddress(loader, name) : 0;
+    if (entry && swap_slot(gRendererData, gRendererDataSize, entry, hook, original))
+        return 1;
+    entry = gImageDevice ? (uptr)vk.get_device_proc(gImageDevice, name) : 0;
+    return entry && swap_slot(gRendererData, gRendererDataSize, entry, hook, original);
+}
+
+// Render thread, in the present, once a forced clear is first asked for.
+static void hook_clear(void) {
+    int khr = swap_device_slot("vkCmdBeginRenderingKHR", (void *)begin_rendering_khr_hook, (void **)&gClear.begin_khr);
+    int core = swap_device_slot("vkCmdBeginRendering", (void *)begin_rendering_hook, (void **)&gClear.begin);
+    gClear.state = khr || core ? 1 : 2;
+    log_line(gClear.state == 1 ? "capture: scene clear hook installed" : "capture: no BeginRendering slot found");
+}
+
+static void clear_request(const u8 *packet) {
+    memcpy((void *)gClear.color, packet + 8, 16);
+    __atomic_store_n(&gClear.enabled, *(const u32 *)(packet + 4) != 0, __ATOMIC_RELEASE);
+}
+
+static void clear_status(void) {
+    gClearReply.enabled = gClear.enabled;
+    gClearReply.state = gClear.state;
+    gClearReply.forced = gClear.forced;
+}
+
 // Render thread, in the present: arm a requested snapshot, publish a recorded one once its frame has surely run.
 static void depth_present(void *queue) {
     if (gDepth.state == 0 && gDepth.request != gDepth.done) {
@@ -741,8 +826,10 @@ static void count_present(void) {
     gTagHistory[gCap.presents % 3].views = gStatus.views;
     i64 now;
     QueryPerformanceCounter(&now);
-    if (now - gLastPacket > RELEASE_AFTER * gFrequency)
+    if (now - gLastPacket > RELEASE_AFTER * gFrequency) {
         gCap.wanted = 0;
+        gClear.enabled = 0;
+    }
 }
 
 static void tag_slot(int slot) {
@@ -763,6 +850,8 @@ static void tag_slot(int slot) {
 
 static i32 present_hook(void *queue, const struct VkPresentInfo *info) {
     count_present();
+    if (gClear.enabled && !gClear.state && gRendererData && vk.get_device_proc)
+        hook_clear();
     if (gCap.device && (gVerts.busy || gVerts.pending != gVerts.done))
         verts_present(queue);
     if (gCap.device && (gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done))

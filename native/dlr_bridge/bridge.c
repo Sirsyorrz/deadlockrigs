@@ -2205,6 +2205,13 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gSetReply, sizeof(gSetReply), 0, &from, from_len);
             continue;
         }
+        if (n == 24 && bytes_equal(packet, (const u8 *)"DLRW", 4)) {
+            // enable u32, clear colour f32[4] (linear HDR) -> forced scene clear state
+            clear_request(packet);
+            clear_status();
+            sendto(s, (const char *)&gClearReply, sizeof(gClearReply), 0, &from, from_len);
+            continue;
+        }
         if (n >= 16 && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
             static u8 reply[12 + 4096];
             int size = verts_request(packet, (u32)n, reply);
