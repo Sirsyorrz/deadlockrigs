@@ -817,8 +817,11 @@ def scene_prop_models():
 class GameMesh:
     """An object's own mesh, exported as a game model (gamemodel.export) and drawn by a GameProp."""
 
-    def __init__(self, model, scale, skin=None, layout=None):
+    def __init__(self, model, scale, skin=None, layout=None, slots=()):
         self.model, self.scale = model, scale
+        # material per slot when exported: assigning another one is only a geometry update, which live vertices
+        # would carry without the new material
+        self.slots = slots
         # skinned (gamemodel.Skin's armature name): posed by the rig, scale is where it sits on the rig
         self.skin = skin
         self.changed_at = None  # when the mesh, its materials or its scale last changed, until exported again
@@ -2406,6 +2409,8 @@ class Link:
             if mesh is not None:
                 if len(scale) != len(mesh.scale) or max(abs(a - b) for a, b in zip(scale, mesh.scale)) > 1e-4:
                     mesh.scale, mesh.changed_at, mesh.rebuild = scale, now, True
+                if _slot_materials(orig) != mesh.slots and not mesh.rebuild:
+                    mesh.changed_at, mesh.rebuild = mesh.changed_at or now, True
                 if self._live(orig, depsgraph, mesh, now, wait=not settle):
                     continue
                 if mesh.changed_at is None or now - mesh.changed_at < settle:
@@ -2421,7 +2426,7 @@ class Link:
                 self.error = f'{orig.name}: {error}'
                 continue
             old = self.meshes.get(orig.name)
-            mesh = GameMesh(model, scale, mod.object.name if mod else None, layout)
+            mesh = GameMesh(model, scale, mod.object.name if mod else None, layout, _slot_materials(orig))
             mesh.keys = _shape_key_values(orig, depsgraph)
             live = self.live_models.get(model)
             if live is not None:
@@ -3246,6 +3251,10 @@ def _is_map_object(obj):
     data = obj.data
     return (obj.get('dl_model') is not None or (data is not None and data.get('dl_model') is not None)
             or obj.name.startswith('cell_'))
+
+
+def _slot_materials(obj):
+    return tuple(slot.material.name if slot.material else '' for slot in obj.material_slots)
 
 
 def _object_color(obj):
@@ -4360,6 +4369,8 @@ SHARED_PANEL_CONTEXTS = {'output', 'data'}
 # everything a game light is made from.
 LIGHT_PANELS_SKIPPED = {'DATA_PT_light', 'NODE_DATA_PT_light'}
 LIGHT_PANELS_EEVEE = ('DATA_PT_EEVEE_light', 'DATA_PT_EEVEE_light_distance', 'DATA_PT_EEVEE_light_shadow')
+# A mesh in the game takes its materials' base colour or image; these list EEVEE but not BLENDER_RENDER.
+MATERIAL_PANELS_EEVEE = ('EEVEE_MATERIAL_PT_context_material', 'EEVEE_MATERIAL_PT_surface')
 
 
 def _shared_panels():
@@ -4369,7 +4380,7 @@ def _shared_panels():
         if (isinstance(engines, set) and 'BLENDER_RENDER' in engines and name not in LIGHT_PANELS_SKIPPED
                 and getattr(panel, 'bl_context', None) in SHARED_PANEL_CONTEXTS):
             yield panel
-    for name in LIGHT_PANELS_EEVEE:
+    for name in LIGHT_PANELS_EEVEE + MATERIAL_PANELS_EEVEE:
         panel = getattr(bpy.types, name, None)
         if panel is not None and isinstance(getattr(panel, 'COMPAT_ENGINES', None), set):
             yield panel
