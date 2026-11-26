@@ -4261,18 +4261,39 @@ class DLR_PT_game(bpy.types.Panel):
             uitext.label(context, col, f'Log: {gamelaunch.log_path()}')
 
 
+def _npr_meshable(obj):
+    return obj.type in MESH_TYPES and getattr(obj, MESH_KEY) and rig_mesh_owner(obj) is None
+
+
+def npr_targets(context):
+    """Meshes Hero Shading applies to when the active object isn't one: the selected ones and those under selected
+    empties and armatures (an imported glTF/FBX makes its root empty or armature active)."""
+    found = {}
+    for obj in context.selected_objects or ([context.active_object] if context.active_object else []):
+        for o in (obj, *obj.children_recursive):
+            if _npr_meshable(o):
+                found[o.name] = o
+    return list(found.values())
+
+
 def _object_toggles(context, col):
     obj = context.active_object
-    if obj is None:
-        return
-    if obj.type == 'LIGHT':
+    if obj is not None and obj.type == 'LIGHT':
         col.prop(obj, LIGHT_KEY)
-    elif obj.type in MESH_TYPES:
+        return
+    if obj is not None and obj.type in MESH_TYPES:
         col.prop(obj, MESH_KEY)
-        if getattr(obj, MESH_KEY) and rig_mesh_owner(obj) is None:
+        if _npr_meshable(obj):
             col.prop(obj, NPR_KEY)
-    elif obj.type == 'ARMATURE' and obj.get('dlrig'):
+        return
+    if obj is not None and obj.type == 'ARMATURE' and obj.get('dlrig'):
         col.prop(obj, RIG_MESH_KEY)
+        return
+    targets = npr_targets(context)
+    if targets:
+        on = all(getattr(o, NPR_KEY) for o in targets)
+        col.operator(DLR_OT_game_hero_shading.bl_idname, icon='CHECKBOX_HLT' if on else 'CHECKBOX_DEHLT',
+                     depress=on)
 
 
 def _mesh_toggled(obj, _context):
@@ -4288,6 +4309,26 @@ def _npr_toggled(obj, _context):
         # new materials, so a new model: live vertices can't carry it
         mesh.changed_at, mesh.rebuild = time.time(), True
     obj.update_tag()
+
+
+class DLR_OT_game_hero_shading(bpy.types.Operator):
+    bl_idname = 'dlr.game_hero_shading'
+    bl_label = 'Hero Shading'
+    bl_description = ('The game lights the selected meshes (and the meshes under selected empties and armatures) '
+                      'like a hero: toon light, rim light, dark outline. Click again to light them like map props')
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(npr_targets(context))
+
+    def execute(self, context):
+        targets = npr_targets(context)
+        on = not all(getattr(o, NPR_KEY) for o in targets)
+        for obj in targets:
+            if getattr(obj, NPR_KEY) != on:
+                setattr(obj, NPR_KEY, on)
+        return {'FINISHED'}
 
 
 def _rig_meshes_toggled(arm, _context):
@@ -4307,7 +4348,7 @@ def _view_menu(self, context):
 CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start, DLR_OT_game_quit,
            DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
            DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game, DLR_OT_game_use_engine,
-           DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world)
+           DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
 
 
 # Blender panels list the engines they show for; a custom engine has to add itself. Output settings (format,
