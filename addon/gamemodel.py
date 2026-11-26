@@ -859,7 +859,8 @@ EMISSION_SCALE = 1.0
 NPR_INTS = {'F_USE_NPR_LIGHTING': 1, 'F_NO_SPECULAR_AT_FULL_ROUGHNESS': 1, 'F_SOLID_COLOR_OUTLINE': 1}
 NPR_TEXTURES = {'g_tNprOutlineMask': 'materials/default/default_mask_tga_344101f8.vtex',
                 'g_tNprTransmissiveColor': 'materials/default/default_black_mask_tga_e7be3cc.vtex',
-                'g_tTintMaskRimLightMask': 'materials/default/default_mask_tga_8d0774e6.vtex'}
+                'g_tTintMaskRimLightMask': 'materials/default/default_mask_tga_8d0774e6.vtex',
+                'g_tAmbientOcclusion': 'materials/default/default_ao_tga_559f1ac6.vtex'}
 NPR_OUTLINE_TINT = [0.101961, 0.101961, 0.101961, 0.0]
 
 
