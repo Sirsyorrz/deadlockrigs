@@ -1705,7 +1705,9 @@ class Link:
         self.running = False
         self.outside = False
         self.lock = threading.Lock()
-        self.shot_lock = threading.Lock()
+        # Reentrant: a render holds it across a capture and its depth/layer grabs (capture_stream takes it too),
+        # so the viewport's view thread can't move the camera in between.
+        self.shot_lock = threading.RLock()
         self.cache = os.path.join(bpy.app.tempdir or '/tmp', 'dlr_game_frames')
         self.stream = None
         self.bridge = None
@@ -3741,12 +3743,13 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         z = None
         game_layers = {}
         if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
-            frame, z = capture_with_depth(lk, view)
-            if layer_names:
-                try:
-                    game_layers = capture_layers(lk, view, layer_names, z)
-                except (OSError, TimeoutError) as error:
-                    self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
+            with lk.shot_lock:
+                frame, z = capture_with_depth(lk, view)
+                if layer_names:
+                    try:
+                        game_layers = capture_layers(lk, view, layer_names, z)
+                    except (OSError, TimeoutError) as error:
+                        self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
         elif lk.stream and lk.bridge:
             frame = lk.capture_stream(view)
         else:
@@ -4004,11 +4007,14 @@ def camera_frame(context, width, height):
 
 def capture_with_depth(lk, view):
     """A bridge frame of this view and the game depth of the same camera (game units, view axis, inf for sky)."""
-    for _ in range(3):
-        rgb = lk.capture_stream(view)
-        z, tags = lk.stream.depth()
-        if tags['camera'] == lk.bridge.seq:
-            return rgb, z
+    # Held across both: a Rendered viewport's view thread placing its camera between the frame and the depth grab
+    # gave the depth of the viewport's view (its seq then also passed the tag check).
+    with lk.shot_lock:
+        for _ in range(3):
+            rgb = lk.capture_stream(view)
+            z, tags = lk.stream.depth()
+            if tags['camera'] == lk.bridge.seq:
+                return rgb, z
     raise TimeoutError('the game depth never showed this camera')
 
 
