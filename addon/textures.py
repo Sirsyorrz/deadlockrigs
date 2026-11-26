@@ -10,6 +10,8 @@ import re
 import bpy
 from bpy.app.handlers import persistent
 
+from .gamerender import ENGINE_ID
+
 FOLDER = re.compile(r'([/\\])textures(?:_\d+)?([/\\])([^/\\]+)$')
 
 SIZES = [('FULL', 'Full Size', 'The textures as the game has them'),
@@ -77,6 +79,10 @@ def on_undo(scene, *_args):
 def on_render_init(scene, *_args):
     global _rendering
     if scene.dlr_render_textures == scene.dlr_map_textures:
+        return
+    if scene.render.engine == ENGINE_ID:
+        # the game draws its own textures; a swap costs ~11 s per F12 on Midtown and changes the image paths
+        # matbake hashes, so Mesh in Game materials on map images would bake again every render
         return
     if not (bpy.app.background or scene.render.use_lock_interface):
         return
