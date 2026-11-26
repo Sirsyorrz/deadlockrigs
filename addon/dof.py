@@ -118,8 +118,9 @@ def _blur_scaled(layer, radius, blades, rotation, ratio):
     return _grow(small, f, h, w).astype(np.float32)
 
 
-def defocus(rgba, signed_radius, blades=0, rotation=0.0, ratio=1.0):
-    """rgba (h, w, 4) linear, signed_radius (h, w) from coc_radius; returns the blurred (h, w, 4)."""
+def defocus(rgba, signed_radius, blades=0, rotation=0.0, ratio=1.0, premultiplied=False):
+    """rgba (h, w, 4) linear, signed_radius (h, w) from coc_radius; returns the blurred (h, w, 4). Premultiplied
+    blurs alpha with the colour (a layer with holes), else alpha is kept."""
     h, w = signed_radius.shape
     limit = MAX_RADIUS_FRACTION * max(w, h)
     signed_radius = np.clip(signed_radius, -limit, limit)
@@ -129,11 +130,12 @@ def defocus(rgba, signed_radius, blades=0, rotation=0.0, ratio=1.0):
     radii = _radii(float(radius.max()))
     i, t = _slice_weights(radius, radii)
     front = signed_radius < 0
-    rgb = rgba[..., :3]
+    n = 4 if premultiplied else 3
+    colour = rgba[..., :n]
     # slices: (front, radius index); in focus (index 0) is one slice for both sides
     order = [(False, j) for j in range(len(radii) - 1, 0, -1)] + [(None, 0)] + \
             [(True, j) for j in range(1, len(radii))]
-    acc = np.zeros((h, w, 4), np.float32)
+    acc = np.zeros((h, w, n + 1), np.float32)
     for side, j in order:
         weight = np.where(i == j, 1 - t, 0) + np.where(i + 1 == j, t, 0)
         if side is not None:
@@ -141,16 +143,17 @@ def defocus(rgba, signed_radius, blades=0, rotation=0.0, ratio=1.0):
         weight = weight.astype(np.float32)
         if not weight.any():
             continue
-        layer = np.empty((h, w, 4), np.float32)
-        layer[..., :3] = rgb * weight[..., None]
-        layer[..., 3] = weight
+        layer = np.empty((h, w, n + 1), np.float32)
+        layer[..., :n] = colour * weight[..., None]
+        layer[..., n] = weight
         if radii[j] >= 0.5:
             # behind the focus plane the lens shows the aperture upside down (Cycles' bokeh agrees)
             turn = rotation + (math.pi if side is False else 0.0)
             layer = _blur_scaled(layer, float(radii[j]), blades, turn, ratio)
-            np.clip(layer[..., 3], 0.0, 1.0, out=layer[..., 3])
-        acc = layer + acc * (1 - layer[..., 3:4])
+            np.clip(layer[..., n], 0.0, 1.0, out=layer[..., n])
+        acc = layer + acc * (1 - layer[..., n:])
     out = np.empty_like(rgba)
-    out[..., :3] = acc[..., :3] / np.maximum(acc[..., 3:4], 1e-6)
-    out[..., 3] = rgba[..., 3]
+    out[..., :n] = acc[..., :n] / np.maximum(acc[..., n:], 1e-6)
+    if not premultiplied:
+        out[..., 3] = rgba[..., 3]
     return out

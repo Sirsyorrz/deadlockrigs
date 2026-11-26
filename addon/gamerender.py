@@ -83,6 +83,20 @@ GAME_DOF = 'r_citadel_depthoffield_'
 GAME_DOF_FOCUS_MAX = 10000.0
 GAME_DOF_APERTURE_MAX = 3.0
 GAME_DOF_SENSOR = (0.5, 3.0)
+# Render layers (Deadlock Dolly's layer modes): scene system classes (sc_showclasses) each layer draws. Classes not
+# listed are hidden from every layer, so something new can't leak into one. Lights and probes draw nothing
+# themselves but light the layer: kept in all of them (without, characters lose ~2% and effects most of their light).
+LAYER_CLASSES = {
+    'World': {'AggregateDesc', 'Default', 'MeshBuilderObject', 'ZipLineRopeSegment', 'InstancedMesh', 'Skybox',
+              'projectedDecal', 'panorama_world_panel'},
+    'Characters': {'SkinnedObject'},
+    'Effects': {'ParticleSystem'},
+}
+LIGHTING_CLASSES = {'BarnLight', 'OmniLight', 'DirectionalLight', 'LightProbeVolume', 'EnvMap'}
+# The map's sky is skinned too (Hideout: objects 40000+ units out): characters stop here.
+CHARACTER_DEPTH_MAX = 32768.0
+# Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
+LAYER_SETTLE = 0.15
 
 
 def _time_state(data):
@@ -282,6 +296,21 @@ class Netcon:
                         return line.strip()
             time.sleep(0.02)
         return None
+
+    def printed(self, *commands, timeout=3.0):
+        """Run commands and return the console lines up to an echo sent after them (the game has run them all)."""
+        marker = f'dlr_done_{random.getrandbits(32):08x}'
+        with self.lines_lock:
+            self.lines.clear()
+        self.send(*commands, f'echo {marker}')
+        end = time.time() + timeout
+        while time.time() < end:
+            with self.lines_lock:
+                lines = [line.strip() for line in self.lines]
+            if marker in lines:
+                return lines[:lines.index(marker)]
+            time.sleep(0.01)
+        raise TimeoutError(f'the game did not answer {commands[0]!r}')
 
     def read_cvars(self, names, timeout=2.0):
         """{name: value} of the cvars the game answers for ('name = value'); unknown or hidden ones are left out."""
@@ -1698,6 +1727,7 @@ class Link:
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
+        self.classes_hidden = set()  # scene classes a render layer capture has hidden (shown again after)
         self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
         self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
@@ -1974,6 +2004,10 @@ class Link:
         self.thawed_until = 0.0
         self.release_time()
         self.restore_settings()
+        try:
+            self.show_classes(None)
+        except (OSError, TimeoutError):
+            pass
         restoring = bool(self.saved_cvars)
         self.restore_cvars()
         if (had_puppets or restoring) and self.con:
@@ -2858,6 +2892,36 @@ class Link:
                 gamelaunch.log(f'game depth of field: not set: {missing}')
             self.sent_dof = target
 
+    def scene_classes(self):
+        """The scene system's object class names (a class shows up once the game has made an object of it)."""
+        # Each class prints its name and then clickable links (one console packet each); the Hide link's command
+        # names it: "...sc_setclassflags <class> 8".
+        if not self.con or not self.con.alive:
+            return []
+        names = []
+        for line in self.con.printed('sc_showclasses'):
+            words = line.split('sc_setclassflags ', 1)[-1].split() if 'sc_setclassflags ' in line else []
+            if len(words) >= 2 and words[1] == '8' and words[0] not in names:
+                names.append(words[0])
+        return names
+
+    def show_classes(self, keep, classes=()):
+        """Draw only the scene classes in keep (None: all again, classes = the ones hidden before) and wait until
+        the game has run the commands."""
+        if not self.con or not self.con.alive:
+            return
+        if keep is None:
+            hide, show = set(), set(self.classes_hidden)
+        else:
+            hide = {c for c in classes if c not in keep}
+            show = {c for c in classes if c in keep and c in self.classes_hidden}
+        commands = [f'sc_setclassflags {c} 8' for c in sorted(hide - self.classes_hidden)]
+        commands += [f'sc_setclassflags {c} 0' for c in sorted(show)]
+        if not commands:
+            return
+        self.classes_hidden = (self.classes_hidden | hide) - show
+        self.con.printed(*commands)
+
     def restore_settings(self):
         """Hand back every game setting the link changed (depth of field) at the user's values."""
         if self.sent_dof is UNTOUCHED or not self.poses:
@@ -3525,9 +3589,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         scale = render.resolution_percentage / 100
         width, height = int(render.resolution_x * scale), int(render.resolution_y * scale)
         result = self.begin_result(0, 0, width, height)
-        depth, proj = None, None
+        depth, proj, layers = None, None, {}
         try:
-            pixels, depth, proj = self._render_blurred(depsgraph, scene, width, height)
+            pixels, depth, proj, layers = self._render_blurred(depsgraph, scene, width, height)
         except Exception as error:
             self.report({'ERROR'}, f'Deadlock (game): {error}')
             pixels = np.zeros((width * height, 4), np.float32)
@@ -3544,6 +3608,11 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if mist_pass is not None:
             mist = np.ones((height, width), np.float32) if proj is None else _mist(depth, proj, scene.world)
             mist_pass.rect.foreach_set(np.ascontiguousarray(mist, np.float32).ravel())
+        for name in wanted_layers(depsgraph.view_layer):
+            layer_pass = passes.get(name)
+            if layer_pass is not None:
+                rgba = layers[name][0] if name in layers else np.zeros((width * height, 4), np.float32)
+                layer_pass.rect.foreach_set(np.ascontiguousarray(rgba, np.float32).ravel())
         self.end_result(result)
 
     def update_render_passes(self, scene=None, renderlayer=None):
@@ -3552,6 +3621,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             self.register_pass(scene, renderlayer, 'Depth', 1, 'Z', 'VALUE')
         if renderlayer.use_pass_mist:
             self.register_pass(scene, renderlayer, 'Mist', 1, 'Z', 'VALUE')
+        for name in wanted_layers(renderlayer):
+            self.register_pass(scene, renderlayer, name, 4, 'RGBA', 'COLOR')
 
     def _render_blurred(self, depsgraph, scene, width, height):
         """_render_pixels, or with motion blur the weighted mean of captures at subframes across the shutter. Depth,
@@ -3561,16 +3632,21 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if len(samples) < 2:
             return self._render_pixels(depsgraph, scene, width, height)
         nearest = min(range(len(samples)), key=lambda i: abs(samples[i][0]))
-        total, weights, z, proj = None, 0.0, None, None
+        total, weights, z, proj, layers = None, 0.0, None, None, {}
         try:
             for i, (offset, weight) in enumerate(samples):
                 if total is not None and self.test_break():
                     break
                 at = frame + offset
                 self.frame_set(math.floor(at), at - math.floor(at))
-                pixels, depth, matrix = self._render_pixels(depsgraph, scene, width, height, at, defocus=False)
+                pixels, depth, matrix, sample_layers = self._render_pixels(depsgraph, scene, width, height, at,
+                                                                           defocus=False)
                 total = pixels * np.float32(weight) if total is None else total + pixels * np.float32(weight)
                 weights += weight
+                for name, (rgba, layer_z) in sample_layers.items():
+                    rgba = rgba * np.float32(weight)
+                    layers[name] = (rgba if name not in layers else layers[name][0] + rgba,
+                                    layer_z if i == nearest or name not in layers else layers[name][1])
                 if i == nearest:
                     z, proj = depth, matrix
                 self.update_progress((i + 1) / len(samples))
@@ -3578,10 +3654,12 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             self.frame_set(frame, 0.0)
         pixels = total / np.float32(max(weights, 1e-6))
         pixels[:, 3] = 1.0
+        layers = {name: (rgba / np.float32(max(weights, 1e-6)), layer_z) for name, (rgba, layer_z) in layers.items()}
         camera = scene.camera.evaluated_get(depsgraph)
         if z is not None and camera.data.dof.use_dof and camera.data.type == 'PERSP':
             pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
-        return pixels, z, proj
+            layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
+        return pixels, z, proj, layers
 
     def _render_pixels(self, depsgraph, scene, width, height, frame_number=None, defocus=True):
         lk = _link
@@ -3617,10 +3695,17 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         lk.hold_dof(True)
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
-        want_depth = use_dof or layer.use_pass_z or layer.use_pass_mist
+        layer_names = wanted_layers(layer)
+        want_depth = use_dof or layer.use_pass_z or layer.use_pass_mist or bool(layer_names)
         z = None
+        game_layers = {}
         if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
             frame, z = capture_with_depth(lk, view)
+            if layer_names:
+                try:
+                    game_layers = capture_layers(lk, view, layer_names)
+                except (OSError, TimeoutError) as error:
+                    self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
         elif lk.stream and lk.bridge:
             frame = lk.capture_stream(view)
         else:
@@ -3630,15 +3715,19 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             finally:
                 os.remove(path)
         if want_depth and z is None:
-            self.report({'WARNING'}, 'Deadlock (game): depth of field and the Z and Mist passes need the '
-                                     'bridge\'s frame capture (no game depth in this session)')
+            self.report({'WARNING'}, 'Deadlock (game): depth of field, the Z and Mist passes and the layers need '
+                                     'the bridge\'s frame capture (no game depth in this session)')
         pixels = _resample(frame, view, proj, width, height)
         if z is None:
-            return pixels, None, None
+            return pixels, None, None, {}
         z = _resample_nearest(z, view, proj, width, height) * np.float32(UNIT)
+        layers = {name: (_resample(rgba, view, proj, width, height),
+                         _resample_nearest(layer_z, view, proj, width, height) * np.float32(UNIT))
+                  for name, (rgba, layer_z) in game_layers.items()}
         if use_dof and defocus:
             pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
-        return pixels, z, proj
+            layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
+        return pixels, z, proj, layers
 
 
 def motion_blur_steps(scene):
@@ -3732,13 +3821,29 @@ def _viewport_dof(context, depsgraph, view, game_aspect):
     return game_dof(camera.evaluated_get(depsgraph), depsgraph, view, game_aspect)
 
 
-def _defocus(rgba, z, camera, depsgraph, proj, width):
+def _defocus(rgba, z, camera, depsgraph, proj, width, premultiplied=False):
     settings = camera.data.dof
     # Lens in scene units, the way Cycles scales the aperture (mm, then the unit scale).
     lens = camera.data.lens * 1e-3 / depsgraph.scene.unit_settings.scale_length
     radius = dof.coc_radius(z, _focus_distance(camera, depsgraph), lens, settings.aperture_fstop,
                             proj[0][0] * width / 2)
-    return dof.defocus(rgba, radius, settings.aperture_blades, settings.aperture_rotation, settings.aperture_ratio)
+    return dof.defocus(rgba, radius, settings.aperture_blades, settings.aperture_rotation, settings.aperture_ratio,
+                       premultiplied)
+
+
+def _defocus_layers(layers, z, camera, depsgraph, proj, width, height):
+    """Each layer blurred by its own depth; Effects draw none and take the full frame's."""
+    out = {}
+    for name, (rgba, layer_z) in layers.items():
+        depth = z if name == 'Effects' else np.where(np.isfinite(layer_z), layer_z, z)
+        blurred = _defocus(rgba.reshape(height, width, 4), depth, camera, depsgraph, proj, width, premultiplied=True)
+        out[name] = (blurred.reshape(-1, 4), layer_z)
+    return out
+
+
+def wanted_layers(view_layer):
+    """The render layers (LAYER_CLASSES) ticked in View Layer > Passes, in that order."""
+    return [name for name in LAYER_CLASSES if getattr(view_layer, f'dlr_game_layer_{name.lower()}', False)]
 
 
 def _load_linear(path):
@@ -3864,6 +3969,33 @@ def capture_with_depth(lk, view):
         if tags['camera'] == lk.bridge.seq:
             return rgb, z
     raise TimeoutError('the game depth never showed this camera')
+
+
+def capture_layers(lk, view, names):
+    """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
+    (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth;
+    Effects draw no depth and are mostly additive, so they come with alpha 0 (Alpha Over adds them)."""
+    classes = lk.scene_classes()
+    if not classes:
+        raise ConnectionError('the game console listed no scene classes')
+    layers = {}
+    try:
+        for name in names:
+            lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
+            time.sleep(LAYER_SETTLE)
+            rgba, z = capture_with_depth(lk, view)
+            if name == 'Characters':
+                alpha = (z < CHARACTER_DEPTH_MAX).astype(np.float32)
+                rgba[..., :3] *= alpha[..., None]
+                rgba[..., 3] = alpha
+                z = np.where(alpha > 0, z, np.float32(np.inf))
+            elif name == 'Effects':
+                rgba[..., 3] = 0.0
+            layers[name] = (rgba, z)
+    finally:
+        lk.show_classes(None)
+        time.sleep(LAYER_SETTLE)
+    return layers
 
 
 def camera_plate(scene, depsgraph, width, height, settle=0.5):
@@ -4633,6 +4765,9 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col.prop(context.view_layer, 'use_pass_z')
         col.prop(context.view_layer, 'use_pass_mist')
         uitext.label(context, col, 'From the game\'s depth (F12 only). Mist settings: World tab', icon='INFO')
+        col = layout.column(heading='Layers')
+        for name in LAYER_CLASSES:
+            col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
 
 
 class DLR_PT_game(bpy.types.Panel):
@@ -4856,6 +4991,18 @@ def _world_changed(scene, _context):
         _link.set_world(world_off(scene))
 
 
+LAYER_DESCRIPTIONS = {
+    'World': 'A pass with only the map in the frame: no characters or effects (F12 only)',
+    'Characters': 'A pass with only heroes, NPCs and animated props, transparent around them (F12 only)',
+    'Effects': 'A pass with only particle effects over black, alpha 0: Alpha Over or Add puts them on top '
+               '(F12 only)',
+}
+
+
+def _layers_changed(view_layer, _context):
+    view_layer.update_render_passes()
+
+
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
@@ -4870,6 +5017,9 @@ def register():
         default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF,
         description='What of the map\'s life is in the game. Sent again on every connect. Patrons, Walkers, Guardians '
                     'the Mid-boss and the labels only come back with Reload Map once removed')
+    for name, description in LAYER_DESCRIPTIONS.items():
+        setattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}', bpy.props.BoolProperty(
+            name=name, description=description, update=_layers_changed))
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
@@ -5006,6 +5156,8 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    for name in LAYER_DESCRIPTIONS:
+        delattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}')
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light
