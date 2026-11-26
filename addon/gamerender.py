@@ -2212,6 +2212,10 @@ class Link:
                 new = [e for e, _, n in self.find_entities(late.what, 0.3) if n == late.what]
             if not new:
                 if now > late.until or not keep:
+                    # it may still show up after this: by name, so it doesn't stay in the game for good
+                    name = late.what if late.kind == 'light' else late.name
+                    if name:
+                        self.con.send(f'ent_remove {name}')
                     del self.late[obj_name]
                 continue
             del self.late[obj_name]
