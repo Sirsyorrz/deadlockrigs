@@ -3653,6 +3653,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         width, height = int(render.resolution_x * scale), int(render.resolution_y * scale)
         result = self.begin_result(0, 0, width, height)
         depth, proj, layers = None, None, {}
+        self.matte = None
         try:
             pixels, depth, proj, layers = self._render_blurred(depsgraph, scene, width, height)
         except Exception as error:
@@ -3679,13 +3680,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         kinds = crypto.wanted_kinds(depsgraph.view_layer)
         names = None
         if kinds and proj is not None:
-            camera = scene.camera.evaluated_get(depsgraph)
-            try:
-                matte, names = crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
-                                             depsgraph.view_layer.pass_cryptomatte_depth)
-            except Exception as error:
-                self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
-                matte = {}
+            matte, names = self.matte or self._cryptomatte(depsgraph, scene, proj, depth, kinds)
             for name, rgba in matte.items():
                 matte_pass = passes.get(name)
                 if matte_pass is not None:
@@ -3709,6 +3704,16 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         for kind in crypto.wanted_kinds(renderlayer):
             for i in range(crypto.pass_count(renderlayer)):
                 self.register_pass(scene, renderlayer, f'Crypto{kind}{i:02d}', 4, 'RGBA', 'COLOR')
+
+    def _cryptomatte(self, depsgraph, scene, proj, depth, kinds):
+        """(passes, names) of the scene as the depsgraph has it now, against the game depth of the same camera."""
+        camera = scene.camera.evaluated_get(depsgraph)
+        try:
+            return crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
+                                 depsgraph.view_layer.pass_cryptomatte_depth)
+        except Exception as error:
+            self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
+            return {}, None
 
     def _render_blurred(self, depsgraph, scene, width, height):
         """_render_pixels, or with motion blur the weighted mean of captures at subframes across the shutter. Depth,
@@ -3735,6 +3740,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                                     layer_z if i == nearest or name not in layers else layers[name][1])
                 if i == nearest:
                     z, proj = depth, matrix
+                    kinds = crypto.wanted_kinds(depsgraph.view_layer)
+                    if kinds and depth is not None:
+                        # here, not after the shutter: the IDs need this subframe's camera and poses, as the depth
+                        self.matte = self._cryptomatte(depsgraph, scene, matrix, depth, kinds)
                 self.update_progress((i + 1) / len(samples))
         finally:
             self.frame_set(frame, 0.0)
