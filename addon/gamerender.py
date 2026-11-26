@@ -214,8 +214,8 @@ SETUP = (
     'cl_hud_telemetry_ping_show 0', 'engine_no_focus_sleep 0', 'jpeg_quality 95',
 )
 # The cvars SETUP_COMMON, SETUP and View.commands() change; Link.stop() puts back the values they had before.
-RESTORED_CVARS = tuple(dict.fromkeys(c.split()[0] for c in SETUP_COMMON + SETUP + ('citadel_camera_override_fov',)
-                                     if c.split()[0] != 'noclip'))
+RESTORED_CVARS = tuple(dict.fromkeys(c.split()[0] for c in SETUP_COMMON + SETUP
+                                     + ('citadel_camera_override_fov', 'r_nearz') if c.split()[0] != 'noclip'))
 SAVED_CVARS = os.path.expanduser('~/.cache/dlr-game/cvars.json')
 
 _HEADER = struct.Struct('!4sHIH')
@@ -1318,8 +1318,10 @@ _DEPTH_HEADER = struct.Struct('<4sIIIIIIIIIQ')  # magic, version, seq, w, h, for
 #                                                 present; texels from DEPTH_DATA
 DEPTH_DATA = 4096
 # The game's near plane (r_nearz default) with an infinite reversed-Z projection: stored depth = NEAR_Z / view z.
-# Measured through the depth copy against the hideout floor (r_nearz 10 scaled the fit exactly).
+# Measured through the depth copy against the hideout floor (r_nearz 10 scaled the fit exactly). The cvar reads -1
+# (auto) until set; the link sets it to the Clip Start of the camera or view (Link.set_near).
 NEAR_Z = 7.0
+NEAR_Z_MIN = 0.1
 _FRAME_HEADER = struct.Struct('<IIIIIIIIQQQQ')  # seq, w, h, format, stride, camera seq, clock step, views, present,
                                                 # data offset, capacity, time
 _BGRA_FORMATS = (44, 50)  # VK_FORMAT_B8G8R8A8_UNORM / _SRGB
@@ -1478,6 +1480,7 @@ class BridgeFrames:
         self.pinged = 0.0
         self.last_status = None
         self.lock = threading.Lock()
+        self.near_z = NEAR_Z  # r_nearz the frames are drawn with (Link.set_near)
         # The render job, the viewport timer and the stream thread all read the map: _open and stop close it.
         self.map_lock = threading.RLock()
 
@@ -1627,7 +1630,7 @@ class BridgeFrames:
         else:
             stored = raw.view(np.float32)
         with np.errstate(divide='ignore'):
-            z = np.where(stored > 0, np.float32(NEAR_Z) / stored, np.float32(np.inf))
+            z = np.where(stored > 0, np.float32(self.near_z) / stored, np.float32(np.inf))
         return z, {'camera': camera, 'step': step, 'views': views}
 
     def stop(self):
@@ -1719,6 +1722,9 @@ class Link:
         self.dof_hold = False
         self.dof_unsupported = False  # a bridge older than SETTINGS_VERSION
         self.dof_lock = threading.Lock()
+        # r_nearz in game units: the viewport's Clip Start (camera's through the camera), a render's camera's
+        self.wanted_near = None
+        self.near_z = None
         self.frame = None  # (path, View it was taken with, sequence)
         self.seq = 0
         self.timing = 0.0
@@ -2004,8 +2010,16 @@ class Link:
         try:
             with open(SAVED_CVARS, encoding='utf-8') as f:
                 saved = json.load(f)
-            if saved:
+            missing = [name for name in RESTORED_CVARS if name not in saved]
+            if saved and not missing:
                 self.saved_cvars = saved
+                return
+            if saved:
+                # noted by an older add-on that didn't change these yet: the game's values are still the user's
+                saved.update(self.con.read_cvars(missing))
+                self.saved_cvars = saved
+                with open(SAVED_CVARS, 'w', encoding='utf-8') as f:
+                    json.dump(saved, f)
                 return
         except (OSError, ValueError):
             pass
@@ -2964,6 +2978,37 @@ class Link:
             self.wanted_layer = name
         self.event.set()
 
+    def want_near(self, units):
+        with self.lock:
+            if units == self.wanted_near:
+                return
+            self.wanted_near = units
+        self.event.set()
+
+    def set_near(self, units):
+        """The game's near plane (r_nearz) in game units; depth frames decode with it from now on."""
+        units = round(max(float(units), NEAR_Z_MIN), 3)
+        with self.shot_lock:
+            if units == self.near_z or not (self.con and self.con.alive):
+                return
+            # printed: the next frame placed is drawn with it (measured: the first capture after already is)
+            self.con.printed(f'r_nearz {units:g}')
+            self.near_z = units
+            if isinstance(self.stream, BridgeFrames):
+                self.stream.near_z = units
+
+    def _sync_near(self):
+        # under shot_lock: a render that holds the viewport sets its own near after this one, never before
+        with self.shot_lock:
+            with self.lock:
+                target = None if self.dof_hold else self.wanted_near
+            if target is None:
+                return
+            try:
+                self.set_near(target)
+            except (OSError, TimeoutError) as error:
+                self.error = f'clip start: {error}'
+
     def hold_viewport(self, hold):
         """Renders: while held the game draws no depth of field of its own (dof.py blurs the capture) and no
         viewport render layer (every class shows)."""
@@ -3404,6 +3449,7 @@ class Link:
                 self._restart_stream()
             self._sync_dof()
             self._sync_layer()
+            self._sync_near()
             with self.lock:
                 view = self.wanted
             if view is None or view.close_to(self.sent):
@@ -3656,6 +3702,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             lk.want(view)
             lk.want_dof(_viewport_dof(context, depsgraph, view, w / h))
             lk.want_layer(context.view_layer.dlr_game_viewport_layer)
+            lk.want_near(_viewport_near(context, depsgraph))
             frame = _stream_tex if _stream_tex is not None else _stream_texture(lk, region.width)
             if lk.outside:
                 _draw_message(region, 'Outside the game\'s play area: the game camera stays put until the view '
@@ -3822,11 +3869,13 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         finally:
             self.frame_set(frame, 0.0)
         pixels = total / np.float32(max(weights, 1e-6))
-        pixels[:, 3] = 1.0
+        if not scene.render.film_transparent:
+            pixels[:, 3] = 1.0
         layers = {name: (rgba / np.float32(max(weights, 1e-6)), layer_z) for name, (rgba, layer_z) in layers.items()}
         camera = scene.camera.evaluated_get(depsgraph)
         if z is not None and camera.data.dof.use_dof and camera.data.type == 'PERSP':
-            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
+            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width,
+                              premultiplied=scene.render.film_transparent).reshape(-1, 4)
             layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
         return pixels, z, proj, layers
 
@@ -3865,6 +3914,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)
         lk.hold_viewport(True)
+        lk.set_near(camera.data.clip_start / UNIT)
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         layer_names = wanted_layers(layer)
@@ -3902,13 +3952,20 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if z is None:
             return pixels, None, None, {}
         z = _resample_nearest(z, view, proj, width, height) * np.float32(UNIT)
+        far, transparent = camera.data.clip_end, render.film_transparent
+        pixels, z = _clip_far(pixels, z, far, transparent)
         if 'Characters' in masks:
             self.characters = _resample_nearest(masks['Characters'], view, proj, width, height)
-        layers = {name: (_resample(rgba, view, proj, width, height),
-                         _resample_nearest(layer_z, view, proj, width, height) * np.float32(UNIT))
-                  for name, (rgba, layer_z) in game_layers.items()}
+        layers = {}
+        for name, (rgba, layer_z) in game_layers.items():
+            rgba = _resample(rgba, view, proj, width, height)
+            layer_z = _resample_nearest(layer_z, view, proj, width, height) * np.float32(UNIT)
+            if name != 'Effects':  # no depth of their own: drawn over whatever is behind
+                rgba, layer_z = _clip_far(rgba, layer_z, far, transparent)
+            layers[name] = (rgba, layer_z)
         if use_dof and defocus:
-            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
+            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width,
+                              premultiplied=transparent).reshape(-1, 4)
             layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
         return pixels, z, proj, layers
 
@@ -4002,6 +4059,24 @@ def _viewport_dof(context, depsgraph, view, game_aspect):
     if camera is None or context.region_data.view_perspective != 'CAMERA':
         return None
     return game_dof(camera.evaluated_get(depsgraph), depsgraph, view, game_aspect)
+
+
+def _viewport_near(context, depsgraph):
+    """The viewport's Clip Start in game units: the scene camera's through it, else the view's."""
+    camera = context.scene.camera
+    if camera is not None and context.region_data.view_perspective == 'CAMERA':
+        return camera.evaluated_get(depsgraph).data.clip_start / UNIT
+    return context.space_data.clip_start / UNIT
+
+
+def _clip_far(pixels, z, far, transparent):
+    """Past Clip End (the game's far plane is infinite) there is no depth, as for the sky; with Film > Transparent
+    no pixels either (sky included, as Blender leaves the world out). pixels: (n, 4), z: (h, w)."""
+    beyond = ~(z <= np.float32(far))
+    z = np.where(beyond, np.float32(np.inf), z)
+    if transparent:
+        pixels = np.where(beyond.reshape(-1, 1), np.float32(0), pixels)
+    return pixels, z
 
 
 def _defocus(rgba, z, camera, depsgraph, proj, width, premultiplied=False):
@@ -4411,9 +4486,11 @@ def camera_plate(scene, depsgraph, width, height, settle=0.5):
                                      scale_y=scene.render.pixel_aspect_y)
     w, h = lk.bridge.size
     view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov)
-    lk.capture_stream(view)
-    time.sleep(settle)  # streamed textures, temporal AA and fog settle
-    rgb, z = capture_with_depth(lk, view)
+    with lk.shot_lock:  # the viewport's Clip Start must not come back before the depth grab
+        lk.set_near(camera.data.clip_start / UNIT)
+        lk.capture_stream(view)
+        time.sleep(settle)  # streamed textures, temporal AA and fog settle
+        rgb, z = capture_with_depth(lk, view)
     return (_resample(rgb, view, proj, width, height),
             _resample_nearest(z, view, proj, width, height) * np.float32(UNIT))
 
