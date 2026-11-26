@@ -499,6 +499,11 @@ class PoseChannel:
         body = (was if was is not None else bytes(_LIGHT_KEYS.size)) + want
         self._client(4, entity, body=body, wait=was is not None)
 
+    def track_light(self, entity):
+        """A light made with ent_create: while it casts shadows the bridge turns match maps' decal shadows off, as
+        for its own client lights (their deferred lighting variant never samples the shadow atlas)."""
+        self._client(5, entity, wait=False)
+
     def skeleton(self, slot, wait=2.0):
         """Bone names, parents and inverse binds (game model space) of the slot's model. A freshly bound slot has
         none until the game has set up the entity's skeleton once (next frame): waits up to `wait` seconds."""
@@ -2158,6 +2163,8 @@ class Link:
             self.demo_pulse()
             return light
         self.con.send(*light.commands(origin, angles))
+        if self.poses:
+            self.poses.track_light(entity)
         self.setpos_at = time.time()
         self.settle_console()
         self.lights[obj.name] = light

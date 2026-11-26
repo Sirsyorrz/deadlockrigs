@@ -1113,6 +1113,7 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 #define SPAWN_OP_MOVE 3  // origin and angles (pitch yaw roll) as 6 floats where the keyvalues go
 #define SPAWN_OP_LIGHT 4  // a light's settings in place: two struct LightKeys (as it is, all zero to skip the check;
                           // as it becomes)
+#define SPAWN_OP_TRACK_LIGHT 5  // a light the add-on made with ent_create: its shadows switch decal shadows off too
 // C_OmniLight2 fields (client 6865), found by spawning lights that differ in one keyvalue. The add-on's idea of the
 // current values must match them before anything is written: a moved field fails the check instead of corrupting.
 #define LIGHT_COLOR_MODE 0xbb4
@@ -1236,15 +1237,18 @@ static int resolve_spawn(void) {
            bytes_equal((const u8 *)gSpawnFns.kv_ctor + KV_CTOR_ALLOCATOR_CHECK, allocator_lea, 7);
 }
 
-// The client-only entity at `index` (its instance), checked against its identity, or 0.
-static uptr client_entity(u32 index) {
+// The client's entity at `index` (its instance), checked against its identity, or 0.
+static uptr entity_instance(u32 index) {
     uptr instance, identity;
     u32 handle;
-    if (index < CLIENT_ONLY_INDEX || !entity_node(index, &instance) ||
-        !safe_read(instance + ENTITY_IDENTITY, &identity, 8) || !safe_read(identity + IDENTITY_HANDLE, &handle, 4) ||
-        (handle & 0x7fff) != index)
+    if (!entity_node(index, &instance) || !safe_read(instance + ENTITY_IDENTITY, &identity, 8) ||
+        !safe_read(identity + IDENTITY_HANDLE, &handle, 4) || (handle & 0x7fff) != index)
         return 0;
     return instance;
+}
+
+static uptr client_entity(u32 index) {
+    return index < CLIENT_ONLY_INDEX ? 0 : entity_instance(index);
 }
 
 static const char *keyvalue(const char *text, u32 size, const char *wanted) {
@@ -1395,6 +1399,9 @@ static void find_decal_branch(void) {
 
 static void track_light(u32 index) {
     for (u32 i = 0; i < SHADOW_LIGHTS; i++)
+        if (gLights[i].index == index)
+            return;
+    for (u32 i = 0; i < SHADOW_LIGHTS; i++)
         if (!gLights[i].index) {
             gLights[i].index = index;
             gLights[i].instance = 0;
@@ -1415,7 +1422,7 @@ static void update_decal_shadows(void) {
     for (u32 i = 0; i < SHADOW_LIGHTS; i++) {
         if (!gLights[i].index)
             continue;
-        uptr instance = client_entity(gLights[i].index);
+        uptr instance = entity_instance(gLights[i].index);
         if (gLights[i].instance && instance != gLights[i].instance) {  // gone (map change) or the index reused
             gLights[i].index = 0;
             continue;
@@ -1434,6 +1441,7 @@ static void update_decal_shadows(void) {
     VirtualProtect(gDecalBranch, 1, old, &old);
     FlushInstructionCache(GetCurrentProcess(), gDecalBranch, 1);
     gDecalSkipped = skip;
+    log_line(skip ? "decal shadows off: a spawned light casts shadows" : "decal shadows on");
 }
 
 static int light_keys(uptr instance, struct LightKeys *k) {
@@ -1483,6 +1491,11 @@ static void run_job(struct SpawnJob *job, uptr system) {
         create_entity(job, system);
         if (job->result >= 0 && bytes_equal((const u8 *)job->classname, (const u8 *)"light_", 6))
             track_light((u32)job->result);
+        return;
+    }
+    if (job->op == SPAWN_OP_TRACK_LIGHT) {
+        track_light(job->index);
+        job->result = (i32)job->index;
         return;
     }
     uptr instance = client_entity(job->index), node;
