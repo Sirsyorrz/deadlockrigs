@@ -4012,7 +4012,7 @@ def capture_layers(lk, view, names):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth;
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
-    without the forced clear."""
+    without the forced clear, and are cut where the world hides them (effects_visibility)."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
@@ -4028,7 +4028,17 @@ def capture_layers(lk, view, names):
                 rgba[..., 3] = alpha
                 z = np.where(alpha > 0, z, np.float32(np.inf))
             elif name == 'Effects':
+                # Right after the effects-only frame: particles animate, so the pair has to be close in time.
+                lk.show_classes(None)
+                time.sleep(LAYER_SETTLE)
+                full, _z = capture_with_depth(lk, view)
+                lk.show_classes(set(classes) - LAYER_CLASSES[name], classes)
+                time.sleep(LAYER_SETTLE)
+                without, _z = capture_with_depth(lk, view)
+                lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
+                time.sleep(LAYER_SETTLE)
                 rgba[..., 3] = effects_alpha(lk, view, rgba, classes)
+                rgba *= effects_visibility(rgba, full, without)[..., None]
             layers[name] = (rgba, z)
     finally:
         lk.show_classes(None)
@@ -4081,6 +4091,20 @@ def effects_alpha(lk, view, black, classes):
     covered = np.maximum(untonemap(white[..., :3]) - untonemap(black[..., :3]), 0.0) @ luma
     alpha = 1.0 - covered / np.maximum(background, WHITE_MIN)
     return np.clip(np.where(background > WHITE_MIN, alpha, 0.0), 0.0, 1.0).astype(np.float32)
+
+
+VISIBILITY_EPS = 1e-6  # where the effect barely changes the frame, lean to fully visible
+
+
+def effects_visibility(effects, full, without):
+    """Per pixel, how much of the effects layer the world lets through: particles write no depth and draw
+    unoccluded with the world hidden, and soft particles lose their fade. Least squares fit of what the effects
+    really add to the full frame (full - without) against what the layer would add over it unoccluded."""
+    rgb, alpha = effects[..., :3], effects[..., 3:]
+    would_add = rgb - alpha * without[..., :3]
+    adds = full[..., :3] - without[..., :3]
+    v = ((adds * would_add).sum(-1) + VISIBILITY_EPS) / ((would_add * would_add).sum(-1) + VISIBILITY_EPS)
+    return np.clip(v, 0.0, 1.0).astype(np.float32)
 
 
 def _force_clear(lk, color, timeout=1.0):
