@@ -4016,6 +4016,19 @@ class DLR_OT_game_unpose_rig(bpy.types.Operator):
 
     armature: bpy.props.StringProperty()
 
+    @classmethod
+    def description(cls, context, properties):
+        what = ''
+        if _link:
+            name = properties.armature
+            if name in _link.puppets:
+                what = f'{os.path.basename(_link.puppets[name].model)}, entity {_link.puppets[name].entity}'
+            elif name in _link.props:
+                what = f'{os.path.basename(_link.props[name].model)}, entity {_link.props[name].entity}'
+            elif name in _link.lights:
+                what = f'{_link.lights[name].spec[0]}, entity {_link.lights[name].entity}'
+        return f'{cls.bl_description}.\n{what}' if what else cls.bl_description
+
     def execute(self, context):
         puppet = _link.puppets.get(self.armature) if _link else None
         prop = _link.props.get(self.armature) if _link else None
@@ -4135,6 +4148,36 @@ class DLR_PT_game_render(bpy.types.Panel):
         uitext.label(context, col, 'The game controls are in the 3D view sidebar: Deadlock Rigs > Game', icon='INFO')
 
 
+def _draw_in_game(context, layout, lk):
+    """What Blender put in the game, in folding groups. A rig's own meshes count under the rig: a hero can bring
+    a dozen, an imported car a hundred."""
+    rig_meshes = {}
+    models = []
+    for name, prop in lk.props.items():
+        if prop.skin in lk.puppets:
+            rig_meshes[prop.skin] = rig_meshes.get(prop.skin, 0) + 1
+        else:
+            models.append(name)
+    rigs = [(name, f'{name} ({rig_meshes[name]} meshes)' if name in rig_meshes else name) for name in lk.puppets]
+    groups = (('dlr_game_list_rigs', 'Rigs', 'OUTLINER_OB_ARMATURE', rigs),
+              ('dlr_game_list_models', 'Models', 'MESH_CUBE', [(n, n) for n in sorted(models)]),
+              ('dlr_game_list_lights', 'Lights', 'LIGHT', [(n, n) for n in lk.lights]))
+    wm = context.window_manager
+    for key, title, icon, rows in groups:
+        if not rows:
+            continue
+        open_ = getattr(wm, key)
+        header = layout.row()
+        header.alignment = 'LEFT'
+        header.prop(wm, key, text=f'{title} in the game ({len(rows)})', emboss=False,
+                    icon='DISCLOSURE_TRI_DOWN' if open_ else 'DISCLOSURE_TRI_RIGHT')
+        if not open_:
+            continue
+        for name, text in rows:
+            row = uitext.label(context, layout, text, icon=icon, buttons=1)
+            row.operator(DLR_OT_game_unpose_rig.bl_idname, text='', icon='X').armature = name
+
+
 class DLR_PT_game(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -4178,15 +4221,7 @@ class DLR_PT_game(bpy.types.Panel):
                     col.operator(DLR_OT_game_pose_rig.bl_idname, text='Show in Game', icon='MESH_CUBE')
                 if wants_game_light(obj) and obj.name in lk.declined:
                     col.operator(DLR_OT_game_pose_rig.bl_idname, text='Show in Game', icon='LIGHT')
-                shown = [(name, f'{name}: entity {puppet.entity}', 'OUTLINER_OB_ARMATURE')
-                         for name, puppet in lk.puppets.items()]
-                shown += [(name, f'{name}: {os.path.basename(prop.model)}, entity {prop.entity}', 'MESH_CUBE')
-                          for name, prop in lk.props.items()]
-                shown += [(name, f'{name}: {light.spec[0]}, entity {light.entity}', 'LIGHT')
-                          for name, light in lk.lights.items()]
-                for name, text, icon in shown:
-                    row = uitext.label(context, col, text, icon=icon, buttons=1)
-                    row.operator(DLR_OT_game_unpose_rig.bl_idname, text='', icon='X').armature = name
+                _draw_in_game(context, col, lk)
                 for name, late in lk.late.items():
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
@@ -4304,6 +4339,9 @@ def _world_changed(scene, _context):
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
+    for key, default in (('rigs', True), ('models', False), ('lights', True)):
+        setattr(bpy.types.WindowManager, f'dlr_game_list_{key}', bpy.props.BoolProperty(
+            default=default, description='Show or fold the list'))
     bpy.types.Scene.dlr_game_world = bpy.props.EnumProperty(
         name='In the Game', options={'ENUM_FLAG'}, update=_world_changed,
         items=[(gid, label, desc) for gid, label, desc, *_ in WORLD_GROUPS],
@@ -4442,6 +4480,8 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    for key in ('rigs', 'models', 'lights'):
+        delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light
     del bpy.types.Object.dlr_game_mesh
     del bpy.types.Object.dlr_game_rig_meshes
