@@ -101,6 +101,7 @@ HOLDOUT_SLACK = 0.03
 HOLDOUT_SLACK_UNITS = 4.0
 # Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
 LAYER_SETTLE = 0.15
+LAYER_CLASSES_REFRESH = 2.0
 
 
 def _time_state(data):
@@ -1741,7 +1742,12 @@ class Link:
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
-        self.classes_hidden = set()  # scene classes a render layer capture has hidden (shown again after)
+        self.classes_hidden = set()  # scene classes a render layer (capture or viewport) has hidden
+        # The viewport's render layer (LAYER_CLASSES name, None = everything): the view thread hides the other
+        # classes; renders hold it off (they show everything, then capture their own layers).
+        self.wanted_layer = None
+        self.sent_layer = None
+        self.layer_classes_at = 0.0
         self.scene_clear_missing = False  # the bridge can't force the scene clear (Effects alpha 0)
         self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
@@ -2881,13 +2887,46 @@ class Link:
             self.wanted_dof = settings
         self.event.set()
 
-    def hold_dof(self, hold):
-        """Renders: the game draws no depth of field of its own while held (dof.py blurs the capture)."""
+    def want_layer(self, name):
+        """The render layer the viewport shows (LAYER_CLASSES name or None for all); set by the view thread."""
+        name = name if name in LAYER_CLASSES else None
+        with self.lock:
+            if name == self.wanted_layer:
+                return
+            self.wanted_layer = name
+        self.event.set()
+
+    def hold_viewport(self, hold):
+        """Renders: while held the game draws no depth of field of its own (dof.py blurs the capture) and no
+        viewport render layer (every class shows)."""
         self.dof_hold = hold
         if hold:
             self._sync_dof()
+            self._sync_layer()
         else:
             self.event.set()
+
+    def _sync_layer(self):
+        with self.shot_lock:
+            with self.lock:
+                target = None if self.dof_hold else self.wanted_layer
+            # A class shows up once the game makes an object of it: list them again now and then, or a new one
+            # (the first particle) would draw in a layer that should hide it.
+            stale = target is not None and time.time() - self.layer_classes_at > LAYER_CLASSES_REFRESH
+            if target == self.sent_layer and not stale:
+                return
+            if not (self.con and self.con.alive):
+                return
+            try:
+                if target is None:
+                    self.show_classes(None)
+                else:
+                    self.show_classes(LAYER_CLASSES[target] | LIGHTING_CLASSES, self.scene_classes())
+                    self.layer_classes_at = time.time()
+            except (OSError, TimeoutError) as error:
+                self.error = f'render layer: {error}'
+                return
+            self.sent_layer = target
 
     def _sync_dof(self):
         with self.dof_lock:
@@ -2921,15 +2960,16 @@ class Link:
         return names
 
     def show_classes(self, keep, classes=()):
-        """Draw only the scene classes in keep (None: all again, classes = the ones hidden before) and wait until
-        the game has run the commands."""
+        """Draw only the scene classes in keep (None: all again; classes = scene_classes(), which lists only the
+        classes shown now, so hidden ones are taken from classes_hidden) and wait until the game has run the
+        commands."""
         if not self.con or not self.con.alive:
             return
         if keep is None:
             hide, show = set(), set(self.classes_hidden)
         else:
             hide = {c for c in classes if c not in keep}
-            show = {c for c in classes if c in keep and c in self.classes_hidden}
+            show = {c for c in self.classes_hidden if c in keep}
         commands = [f'sc_setclassflags {c} 8' for c in sorted(hide - self.classes_hidden)]
         commands += [f'sc_setclassflags {c} 0' for c in sorted(show)]
         if not commands:
@@ -3295,6 +3335,7 @@ class Link:
             if self.stream and not self.stream.alive:
                 self._restart_stream()
             self._sync_dof()
+            self._sync_layer()
             with self.lock:
                 view = self.wanted
             if view is None or view.close_to(self.sent):
@@ -3546,6 +3587,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             view = game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov, bool(lk.bridge))
             lk.want(view)
             lk.want_dof(_viewport_dof(context, depsgraph, view, w / h))
+            lk.want_layer(context.view_layer.dlr_game_viewport_layer)
             frame = _stream_tex if _stream_tex is not None else _stream_texture(lk, region.width)
             if lk.outside:
                 _draw_message(region, 'Outside the game\'s play area: the game camera stays put until the view '
@@ -3734,7 +3776,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         # a replay's seek can make its entities anew: their slots bind again with this send
         if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)
-        lk.hold_dof(True)
+        lk.hold_viewport(True)
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         layer_names = wanted_layers(layer)
@@ -4280,6 +4322,8 @@ def _poll_frames_once():
     areas = [area for window in bpy.context.window_manager.windows if window.screen
              for area in window.screen.areas
              if area.type == 'VIEW_3D' and area.spaces.active.shading.type == 'RENDERED']
+    if lk and not areas:
+        lk.want_layer(None)  # no Rendered viewport asks for one any more
     if stream and areas and stream.seq != _stream_drawn:
         # Uploaded here, not in view_draw: a texture made while drawing costs ~5x (a 4K frame 15 ms, here 3).
         width = max((r.width for area in areas for r in area.regions if r.type == 'WINDOW'), default=0)
@@ -4907,6 +4951,7 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col = layout.column(heading='Layers')
         for name in LAYER_CLASSES:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
+        layout.prop(context.view_layer, 'dlr_game_viewport_layer', text='Viewport')
         col = layout.column(heading='Cryptomatte')
         col.prop(context.view_layer, 'use_pass_cryptomatte_object', text='Object')
         col.prop(context.view_layer, 'use_pass_cryptomatte_material', text='Material')
@@ -5145,6 +5190,14 @@ LAYER_DESCRIPTIONS = {
 }
 
 
+LIVE_LAYER_DESCRIPTIONS = {
+    'World': 'Only the map, live',
+    'Characters': 'Only heroes, NPCs and animated props, live, over black. The map\'s sky is animated too, so it '
+                  'shows here (F12 cuts it out)',
+    'Effects': 'Only particle effects, live, over black (no alpha in the viewport)',
+}
+
+
 def _layers_changed(view_layer, _context):
     view_layer.update_render_passes()
 
@@ -5166,6 +5219,12 @@ def register():
     for name, description in LAYER_DESCRIPTIONS.items():
         setattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}', bpy.props.BoolProperty(
             name=name, description=description, update=_layers_changed))
+    bpy.types.ViewLayer.dlr_game_viewport_layer = bpy.props.EnumProperty(
+        name='Viewport Layer', default='ALL',
+        items=[('ALL', 'All', 'The whole game frame')]
+        + [(name, name, LIVE_LAYER_DESCRIPTIONS[name]) for name in LAYER_CLASSES],
+        description='The game draws only this render layer in a Rendered viewport. F12 renders the whole frame '
+                    'and its ticked layers either way')
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
@@ -5277,7 +5336,7 @@ def _mark_frame_meshes(_scene, _depsgraph):
 def _render_finished(*_args):
     if _link:
         _link.release_time()
-        _link.hold_dof(False)
+        _link.hold_viewport(False)
 
 
 def unregister():
@@ -5304,6 +5363,7 @@ def unregister():
     del bpy.types.Scene.dlr_game_world
     for name in LAYER_DESCRIPTIONS:
         delattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}')
+    del bpy.types.ViewLayer.dlr_game_viewport_layer
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light
