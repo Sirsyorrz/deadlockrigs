@@ -13,6 +13,7 @@ FLOAT, INT16, UINT16, INT8, UINT8, ARRAY_BYTE_LEN, ARRAY_AUX = 19, 20, 21, 22, 2
 UINT32_ZERO, UINT32_ONE = 26, 27
 TYPED_ARRAYS = (ARRAY_TYPED, ARRAY_BYTE_LEN, ARRAY_AUX)
 MAGIC5 = 0x4B563305
+MAGIC4 = 0x4B563304
 TRAILER = 0xFFEEDD00
 
 LANE_FMT = {
@@ -173,16 +174,68 @@ def _split_lanes(buf, off, c1, c2, c4, c8):
     return b1, b2, b4, b8, off
 
 
+def _kv3_v4_buffers(data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes):
+    """KV3 v4 keeps everything in one buffer (lanes, strings, types, blob lengths): (main lanes, strings, types,
+    blob lengths, blobs). Layout after ValveResourceFormat's BinaryKV3.ReadBuffer."""
+    pos = 72
+    if comp == 0:
+        buf = data[pos:pos + unc_total]
+        blobs = data[pos + unc_total:pos + unc_total + blob_bytes]
+    elif comp == 1:
+        if nblobs:
+            raise ValueError('lz4 KV3 with binary blobs is not supported')
+        buf, blobs = lz4_block(data[pos:pos + comp_total], unc_total), b''
+    elif comp == 2:
+        # buffer and blobs are two consecutive zstd frames, decompressed together
+        both = _zstd_decompress(data[pos:pos + comp_total], unc_total + blob_bytes)
+        buf, blobs = both[:unc_total], both[unc_total:]
+    else:
+        raise ValueError(f'unknown KV3 compression {comp}')
+    off = c1
+    b1 = buf[:c1]
+    b2 = b''
+    if c2:
+        off = _align(off, 2)
+        b2 = buf[off:off + c2 * 2]
+        off += c2 * 2
+    off = _align(off, 4)
+    b4 = buf[off:off + c4 * 4]
+    off += c4 * 4
+    # empty lanes are still aligned before v5
+    off = _align(off, 8)
+    b8 = buf[off:off + c8 * 8]
+    off += c8 * 8
+    nstr, = struct.unpack_from('<i', b4, 0)
+    strings_start = off
+    strings = []
+    for _ in range(nstr):
+        e = buf.index(b'\x00', off)
+        strings.append(buf[off:e].decode('utf-8'))
+        off = e + 1
+    types_len = ctypes - (off - strings_start)
+    types = buf[off:off + types_len]
+    off += types_len
+    blob_lens = list(struct.unpack_from(f'<{nblobs}i', buf, off)) if nblobs else []
+    off += nblobs * 4
+    if struct.unpack_from('<I', buf, off)[0] != TRAILER:
+        raise ValueError('KV3 trailer missing')
+    return _Lanes(b1, b2, b4[4:], b8), strings, types, blob_lens, blobs
+
+
 def kv3_decode(data):
     magic, = struct.unpack_from('<I', data, 0)
-    if magic != MAGIC5:
-        raise ValueError(f'not KV3 v5: {magic:#x}')
+    if magic not in (MAGIC4, MAGIC5):
+        raise ValueError(f'not KV3 v4/v5: {magic:#x}')
     fmt = data[4:20]
-    (comp, dict_id, _frame, c1, c4, c8, ctypes, _cobj, _carr, _unc_total, comp_total,
+    (comp, dict_id, _frame, c1, c4, c8, ctypes, _cobj, _carr, unc_total, comp_total,
      nblobs, blob_bytes, c2, _blk_sizes) = struct.unpack_from('<IHHiiiiHHiiiiii', data, 20)
-    (u1, k1, u2, k2, c1b, c2b, c4b, c8b, _nodes, cobjb, _carrb, _elems) = struct.unpack_from('<12i', data, 72)
     if dict_id:
         raise ValueError('dictionary-compressed KV3 is not supported')
+    if magic == MAGIC4:
+        main, strings, types, blob_lens, blobs = _kv3_v4_buffers(
+            data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes)
+        return _kv3_values(fmt, main, main, strings, types, blob_lens, blobs, None)
+    (u1, k1, u2, k2, c1b, c2b, c4b, c8b, _nodes, cobjb, _carrb, _elems) = struct.unpack_from('<12i', data, 72)
     pos = 120
     if comp == 0:
         buf1 = data[pos:pos + u1]
@@ -228,7 +281,11 @@ def kv3_decode(data):
         raise ValueError('lz4 KV3 with binary blobs is not supported')
     elif nblobs:
         blobs = data[pos:] if comp == 0 else _zstd_decompress(data[pos:pos + comp_total - k1 - k2], blob_bytes)
+    return _kv3_values(fmt, main, aux, strings, types, blob_lens, blobs, objlens)
 
+
+def _kv3_values(fmt, main, aux, strings, types, blob_lens, blobs, objlens):
+    """The document from decoded lanes; objlens None = object lengths inline in the main lane (before v5)."""
     st = {'t': 0, 'o': 0, 'b': 0, 'bl': 0}
 
     def rtype():
@@ -271,8 +328,11 @@ def kv3_decode(data):
             el = aux if t == ARRAY_AUX else main
             return Node(t, [value(et, ef, el) for _ in range(n)], flag, et, ef)
         if t == OBJECT:
-            n, = struct.unpack_from('<i', objlens, st['o'] * 4)
-            st['o'] += 1
+            if objlens is None:
+                n = main.i32()
+            else:
+                n, = struct.unpack_from('<i', objlens, st['o'] * 4)
+                st['o'] += 1
             members = []
             for _ in range(n):
                 name = rstr(main.i32())
