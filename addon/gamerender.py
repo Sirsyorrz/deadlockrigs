@@ -1122,9 +1122,12 @@ class GameLight:
     later); any other change (energy, colour, cone, shadows) spawns it again, or for a client-only light is made in
     place by the bridge."""
 
+    toggle_inputs = ('Enable', 'Disable')  # light_omni2 is a CBarnLight: no TurnOn/TurnOff
+
     def __init__(self, obj_name, entity, name, spec):
         self.obj_name, self.entity, self.name, self.spec = obj_name, entity, name, spec
         self.sent = None  # (origin, angles)
+        self.turned_off = False
 
     def moved(self, origin, angles):
         old = self.sent
@@ -1749,7 +1752,7 @@ class Link:
         # During an F12 / animation render: names of the objects it shows. The rest stay in the game for the
         # viewport but are hidden from the captures (Disable in Renders).
         self.render_shown = None
-        self.toggled_at = 0.0  # last TurnOff/TurnOn sent
+        self.toggled_at = None  # last TurnOff/TurnOn sent, until a capture has given the game a tick for it
         self.late = {}  # object name -> LateSpawn: timed out, but the game may still create it
         self.render_frame = None  # last frame rendered while the game clock is frozen
         self.paused = False  # the user's Pause Game: the clock stays frozen outside renders too
@@ -2411,7 +2414,8 @@ class Link:
                 self.con.send(f'ent_remove {entity}')
 
     def _sync_lights(self, depsgraph):
-        """Visible Blender lights with dlr_game_light are in the game; hidden or unmarked ones leave it."""
+        """Visible Blender lights with dlr_game_light are in the game; hidden or unmarked ones leave it. One the
+        render leaves out stays, turned off (_send_lights)."""
         for light in list(self.lights.values()):
             obj = bpy.data.objects.get(light.obj_name)
             if obj is None or not wants_game_light(obj) or not obj.visible_get():
@@ -2419,7 +2423,7 @@ class Link:
         for inst in depsgraph.objects:
             obj = inst.original
             if (obj.name in self.lights or obj.name in self.declined or not wants_game_light(obj)
-                    or not obj.visible_get()):
+                    or not obj.visible_get() or self.render_hides(obj.name)):
                 continue
             if obj.data.type not in GAME_LIGHT_TYPES:
                 self.declined.add(obj.name)
@@ -2439,17 +2443,23 @@ class Link:
             if obj is None or obj.type != 'LIGHT':
                 self.remove_light(light)
                 continue
+            off = self.render_hides(light.obj_name)
+            if off and light.entity >= CLIENT_ONLY:
+                # no TurnOff without a server: the viewport spawns it again after the render
+                self.remove_light(light)
+                continue
             classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
             if (classname, keys) != light.spec and self._light_in_place(light, classname, keys):
                 light.spec = (classname, keys)
             if (classname, keys) != light.spec:
                 self.remove_light(light)
                 try:
-                    self.add_light(obj, depsgraph)
+                    self._turn_off(self.add_light(obj, depsgraph), off)
                 except (OSError, ValueError) as error:
                     self.declined.add(obj.name)
                     self.error = f'{obj.name}: {error}'
                 continue
+            self._turn_off(light, off)
             if light.entity >= CLIENT_ONLY:
                 # a paused demo moves a light without a pulse
                 if light.moved(origin, angles):
@@ -2856,21 +2866,24 @@ class Link:
 
     def _turn_off(self, spawned, off):
         """Hide a puppet's hero model while the rig's own meshes stand in for it (scale-0 bones alone leave its face
-        and collar drawn at rest: the game poses those itself), or a prop or rig the render leaves out."""
+        and collar drawn at rest: the game poses those itself), or a prop, rig or light the render leaves out."""
         if off == spawned.turned_off or spawned.entity >= CLIENT_ONLY or not (self.con and self.con.alive):
             return
-        self.con.send(f'ent_fire {spawned.entity} {"TurnOff" if off else "TurnOn"}')
+        on_input, off_input = getattr(spawned, 'toggle_inputs', ('TurnOn', 'TurnOff'))
+        self.con.send(f'ent_fire {spawned.entity} {off_input if off else on_input}')
         self.settle_console()
         spawned.turned_off = off
         self.toggled_at = time.time()
 
     def settle_toggles(self):
         """A TurnOff/TurnOn lands on a server tick: before a capture the game gets one. A frozen clock (paused, or
-        between animation frames) is stepped CONSOLE_NUDGES ticks, so effects move on by those once."""
-        if not self.poses or self.replay is not None or time.time() - self.toggled_at > TOGGLE_SETTLE:
+        between animation frames) is stepped CONSOLE_NUDGES ticks, so effects move on by those once. Not by the
+        time since the toggle: a frozen clock doesn't tick however long the sync took (send_poses' 2 s settle)."""
+        toggled_at, self.toggled_at = self.toggled_at, None
+        if toggled_at is None or not self.poses or self.replay is not None:
             return
         if not (self.paused or self.render_frame is not None):
-            time.sleep(max(0.0, self.toggled_at + TOGGLE_SETTLE - time.time()))
+            time.sleep(max(0.0, toggled_at + TOGGLE_SETTLE - time.time()))
             return
         for _ in range(CONSOLE_NUDGES):
             self.time_step += 1
@@ -5541,7 +5554,7 @@ def _mark_frame_meshes(_scene, _depsgraph):
 @bpy.app.handlers.persistent
 def _render_finished(*_args):
     if _link:
-        hid = _link.render_shown is not None and (_link.puppets or _link.props)
+        hid = _link.render_shown is not None and (_link.puppets or _link.props or _link.lights)
         _link.render_shown = None
         _link.release_time()
         _link.hold_viewport(False)
