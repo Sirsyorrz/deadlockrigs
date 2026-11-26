@@ -95,6 +95,10 @@ LAYER_CLASSES = {
 LIGHTING_CLASSES = {'BarnLight', 'OmniLight', 'DirectionalLight', 'LightProbeVolume', 'EnvMap'}
 # The map's sky is skinned too (Hideout: objects 40000+ units out): characters stop here.
 CHARACTER_DEPTH_MAX = 32768.0
+# Characters the full frame shows something nearer than are held out (Midtown's map has skinned props behind its
+# walls); the slack covers a character that moved a little between the two captures.
+HOLDOUT_SLACK = 0.03
+HOLDOUT_SLACK_UNITS = 4.0
 # Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
 LAYER_SETTLE = 0.15
 
@@ -3740,7 +3744,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             frame, z = capture_with_depth(lk, view)
             if layer_names:
                 try:
-                    game_layers = capture_layers(lk, view, layer_names)
+                    game_layers = capture_layers(lk, view, layer_names, z)
                 except (OSError, TimeoutError) as error:
                     self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
         elif lk.stream and lk.bridge:
@@ -4008,9 +4012,10 @@ def capture_with_depth(lk, view):
     raise TimeoutError('the game depth never showed this camera')
 
 
-def capture_layers(lk, view, names):
+def capture_layers(lk, view, names, full_z):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
-    (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth;
+    (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
+    and nothing in the full frame (depth full_z) stands in front of them;
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
     without the forced clear, and are cut where the world hides them (effects_visibility)."""
     classes = lk.scene_classes()
@@ -4023,7 +4028,8 @@ def capture_layers(lk, view, names):
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_with_depth(lk, view)
             if name == 'Characters':
-                alpha = (z < CHARACTER_DEPTH_MAX).astype(np.float32)
+                in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
+                alpha = ((z < CHARACTER_DEPTH_MAX) & (z <= in_front)).astype(np.float32)
                 rgba[..., :3] *= alpha[..., None]
                 rgba[..., 3] = alpha
                 z = np.where(alpha > 0, z, np.float32(np.inf))
