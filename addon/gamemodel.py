@@ -843,6 +843,9 @@ def material_textures(surf, mode):
         rgba = np.empty(shape + (4,), np.float32)
         rgba[..., :3] = surf.color
     out = {}
+    if mode == 'blend':
+        # the translucent combo samples it, the opaque template has none: unset it draws as a checkerboard
+        out['g_tAmbientOcclusion'] = np.ones((4, 4, 4), np.float32)
     if mode:
         rgba[..., 3] = _fill(surf.alpha, shape)
         metal = _fill(surf.metalness, _largest(surf.metalness))
