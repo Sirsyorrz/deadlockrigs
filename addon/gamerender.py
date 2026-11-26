@@ -38,7 +38,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import gamelaunch, gamemodel, uitext
+from . import gamelaunch, gamemodel, matbake, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -2420,7 +2420,7 @@ class Link:
             try:
                 materials = gamemodel.model_materials(game, _arm_model(owner) or '') if owner else None
                 model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '',
-                                                 materials, getattr(orig, NPR_KEY, False))
+                                                 materials, getattr(orig, NPR_KEY, False), matbake.lookup)
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
@@ -3423,6 +3423,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         first = lk.render_frame is None
         moved = lk.follow_render(view.pos)
         lk.sync_puppets(depsgraph, mesh_settle=0.0)
+        if matbake.busy():
+            # a material only a bake shows: the frame must not have the stand-in
+            lk.mesh_changed(materials=matbake.wait())
+            lk.sync_puppets(depsgraph, mesh_settle=0.0)
         if lk.puppets or lk.props:
             # Entities move through server ticks: wait before the clock stops; later frames move during the step.
             lk.send_poses(depsgraph, settle=2.0 if first or moved else 0.0)
@@ -3667,6 +3671,9 @@ def _poll_frames():
 def _poll_frames_once():
     global _shown, _outside_shown, _stream_drawn
     lk = _link
+    baked = matbake.pump()
+    if lk and baked:
+        lk.mesh_changed(materials=baked)
     if lk:
         lk.tick_settle()
         if lk.meshes_settled():
@@ -4439,6 +4446,7 @@ def register():
 def _quit():
     if _link:
         _link.stop()
+    matbake.clear()
 
 
 @bpy.app.handlers.persistent
@@ -4536,6 +4544,7 @@ def unregister():
     bpy.types.VIEW3D_MT_view.remove(_view_menu)
     for panel in _shared_panels():
         panel.COMPAT_ENGINES.discard(ENGINE_ID)
+    matbake.clear()
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world

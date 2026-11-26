@@ -417,6 +417,7 @@ class Material:
         self.active_uv, self.render_uv = uv_names  # the exported layout's uv map, the one images read by default
         self._texels = {}
         self._images = {}
+        self.approximate = False  # some node was passed through or a Mix kept A: not what Blender shows
 
     def image(self, image, tile=None):
         key = (image.name, tile)
@@ -458,6 +459,7 @@ class Material:
         try:
             v = Evaluator(self, self.shape_for(sock)).socket(sock)
         except Unsupported:
+            self.approximate = True
             return None
         return np.asarray(_as(v, kind).data, np.float32)
 
@@ -527,6 +529,8 @@ class Evaluator:
     def _pass(self, node, out, groups):
         """A node it can't follow (or a muted one): its first linked input of the output's kind, as if it weren't
         there."""
+        if not node.mute:
+            self.material.approximate = True
         want = SOCKET_KIND.get(out.type, 'c')
         for s in node.inputs:
             if s.enabled and s.is_linked and SOCKET_KIND.get(s.type) == want:
@@ -656,6 +660,7 @@ class Evaluator:
                 f = _w(fac) if kind != 'f' else fac.data
             b = self._input(node, 'B', groups)
         except Unsupported:
+            self.material.approximate = True
             return a
         if node.clamp_factor:
             f = np.clip(f, 0, 1)
@@ -673,6 +678,7 @@ class Evaluator:
             fac = self._input(node, 'Fac', groups)
             b = self._input(node, 'Color2', groups)
         except Unsupported:
+            self.material.approximate = True
             return a
         data = blend(node.blend_type, np.clip(_w(fac), 0, 1), a.data, b.data)
         return Value(np.clip(data, 0, 1) if node.use_clamp else np.asarray(data, np.float32), 'c')

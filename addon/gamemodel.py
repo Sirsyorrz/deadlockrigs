@@ -667,9 +667,9 @@ def _principled(tree):
     return next((n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
 
 
-def material_reader(obj=None, depsgraph=None):
+def material_reader(obj=None, depsgraph=None, bakes=None):
     """A nodecolor.Material factory for an object's materials: with the object, texels of its evaluated mesh
-    (decals, vertex colours, other uv maps); without, uv-only."""
+    (decals, vertex colours, other uv maps); without, uv-only. bakes: matbake.lookup, for setups it can't follow."""
     uv_names = (None, None)
     if obj is not None and getattr(obj.data, 'uv_layers', None) is not None:
         layers = obj.data.uv_layers
@@ -689,9 +689,64 @@ def material_reader(obj=None, depsgraph=None):
                 texels_cache[key] = nodecolor.Texels(obj, depsgraph, shape, slots or None)
             return texels_cache[key]
 
-        return nodecolor.Material(_load_image, MAX_TEXTURE, texels, uv_names)
+        mat = nodecolor.Material(_load_image, MAX_TEXTURE, texels, uv_names)
+        mat.bake = (lambda: bakes(obj, material)) if bakes is not None and obj is not None else None
+        return mat
 
     return reader
+
+
+# The opacity of a fully transmissive surface (glass, water): pbr.vfx has no refraction, so it blends.
+GLASS_ALPHA = 0.25
+
+
+def _direct_principled(tree):
+    """The Principled BSDF the material output takes straight (through reroutes), or None."""
+    out = tree.get_output_node('EEVEE') or tree.get_output_node('ALL')
+    sock = out.inputs['Surface'] if out is not None else None
+    while sock is not None and sock.is_linked:
+        node = sock.links[0].from_node
+        if node.type == 'BSDF_PRINCIPLED':
+            return node
+        sock = node.inputs[0] if node.type == 'REROUTE' else None
+    return None
+
+
+def _uniform(px):
+    return float(px.mean()) if float(np.ptp(px)) < 1e-3 else px
+
+
+def _baked_surface(maps, material):
+    """A Surface from matbake's maps (linear floats, top row first)."""
+    color = _linear_to_srgb(np.clip(maps['color'], 0, None))
+    emission = maps['emission']
+    glow = float(emission.max())
+    out = Surface(color=color, roughness=_uniform(np.clip(maps['roughness'][..., 0], 0, 1)),
+                  metalness=_uniform(np.clip(maps['metallic'][..., 0], 0, 1)),
+                  blended=getattr(material, 'surface_render_method', '') == 'BLENDED')
+    transmission = _uniform(np.clip(maps['transmission'][..., 0], 0, 1))
+    alpha = (1 - np.clip(maps['transparency'][..., 0], 0, 1)) * (1 - (1 - GLASS_ALPHA) * transmission)
+    out.alpha = _uniform(alpha)
+    out.blended |= np.max(transmission) > 0.01
+    normal = maps['normal'] * 2 - 1
+    if np.abs(normal - np.array([0, 0, 1], np.float32)).max() > 0.02:
+        out.normal = normal / np.maximum(np.linalg.norm(normal, axis=2, keepdims=True), 1e-12)
+    if glow > 1e-3:
+        # pbr's self-illum glows in the albedo where its mask is set: the glowing parts take the emission colour
+        tint = _linear_to_srgb(emission / glow)
+        mask = np.clip(tint.max(axis=2), 0, 1)
+        out.color = color * (1 - mask[..., None]) + tint * mask[..., None]
+        out.emission, out.emission_mask = (glow,) * 3, mask
+    return out
+
+
+def _needs_bake(tree, bsdf, mat, out):
+    """After surface() read the material with mat: what the game gets isn't what Blender shows."""
+    if bsdf is None or _direct_principled(tree) != bsdf or mat.approximate:
+        return True
+    if bsdf.inputs['Transmission Weight'].is_linked:
+        return True
+    return bsdf.inputs['Normal'].is_linked and out.normal is None
 
 
 def surface(material, reader=None):
@@ -699,11 +754,15 @@ def surface(material, reader=None):
         return Surface()
     tree = material.node_tree if material.use_nodes else None
     bsdf = _principled(tree) if tree else None
+    mat = (reader or material_reader())(material) if tree else None
+    if mat is not None and mat.bake is not None and bsdf is None:
+        maps = mat.bake()
+        if maps is not None:
+            return _baked_surface(maps, material)
     if bsdf is None:
         color = material.diffuse_color
         return Surface(tuple(_linear_to_srgb(np.array(color[:3]))), float(material.roughness),
                        float(material.metallic), float(color[3]))
-    mat = (reader or material_reader())(material)
     out = Surface(roughness=_scalar_map(bsdf, 'Roughness', mat), metalness=_scalar_map(bsdf, 'Metallic', mat),
                   alpha=_scalar_map(bsdf, 'Alpha', mat), normal=_normal_map(bsdf, mat),
                   blended=getattr(material, 'surface_render_method', '') == 'BLENDED')
@@ -736,6 +795,14 @@ def surface(material, reader=None):
             out.emission = tuple(float(c) * strength for c in got)
     elif not emission.is_linked:
         out.emission = tuple(float(c) * strength for c in emission.default_value[:3])
+    if mat.bake is not None and _needs_bake(tree, bsdf, mat, out):
+        maps = mat.bake()
+        if maps is not None:
+            return _baked_surface(maps, material)
+    transmission = float(bsdf.inputs['Transmission Weight'].default_value)
+    if transmission > 0.01:
+        out.alpha = out.alpha * (1 - (1 - GLASS_ALPHA) * transmission)
+        out.blended = True
     return out
 
 
@@ -1100,14 +1167,14 @@ def model_name(obj):
     return re.sub(r'[^a-z0-9_]+', '_', obj.name.lower()).strip('_') or 'mesh'
 
 
-def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None, npr=False):
+def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None, npr=False, bakes=None):
     """Write an object's mesh as a game model into the session overlay: its path ('models/dlrigs/custom/x.vmdl')
     and Layout, ('', None) when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity
     only scales uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an
     edit needs a new name (or, same topology, live_vertices into the loaded one). salt goes into the name: a model
     whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it.
     game_materials (model_materials): materials drawn with the game's own vmat of the same name, not rebuilt.
-    npr: the materials written are lit like a hero's (write_material)."""
+    npr: the materials written are lit like a hero's (write_material). bakes: material_reader's."""
     root = overlay_root(game)
     skin = skin_of(obj, depsgraph)
     try:
@@ -1127,7 +1194,7 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
     slots = obj.material_slots
     groups = []
     written = set()
-    reader = material_reader(obj, depsgraph)
+    reader = material_reader(obj, depsgraph, bakes)
     for slot_index in np.unique(mat):
         first = int(np.searchsorted(mat, slot_index)) * 3
         count = int(np.count_nonzero(mat == slot_index)) * 3
