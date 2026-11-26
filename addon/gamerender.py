@@ -3911,39 +3911,49 @@ def _reload_poll():
     return 0.5
 
 
-# Which Deadlock is running, for the panel's Start/Connect choice. Read off the main thread: on Windows it takes a
-# PowerShell call (about a second). The poll stops once the panel hasn't been drawn for a while.
-_game_state = {'value': None, 'busy': False, 'drawn': 0.0, 'seen': None}
+# Which Deadlock is running, for the panel's Start/Connect choice. Linux reads /proc in about 2 ms, right in the
+# draw. Windows needs a PowerShell call (about a second), so a thread reads it, first when the add-on loads so the
+# panel has it when opened. The poll stops once the panel hasn't been drawn for a while.
+GAME_STATE_UNREAD = 'unread'
+_game_state = {'value': GAME_STATE_UNREAD, 'checked': 0.0, 'busy': False, 'drawn': 0.0, 'shown': None}
 GAME_STATE_INTERVAL = 2.0
 
 
 def _read_game_state(game):
     try:
-        _game_state['value'] = gamelaunch.game_state(game)
+        value = gamelaunch.game_state(game)
     except OSError:
-        _game_state['value'] = None
-    finally:
-        _game_state['busy'] = False
+        value = None
+    _game_state.update(value=value, checked=time.time(), busy=False)
+
+
+def _refresh_game_state():
+    if _game_state['busy'] or time.time() - _game_state['checked'] < GAME_STATE_INTERVAL:
+        return
+    if os.name == 'nt':
+        _game_state['busy'] = True
+        threading.Thread(target=_read_game_state, args=(game_dir(),), daemon=True).start()
+    else:
+        _read_game_state(game_dir())
 
 
 def _game_state_poll():
-    if _game_state['value'] != _game_state['seen']:
-        _game_state['seen'] = _game_state['value']
-        _redraw_properties()
     if time.time() - _game_state['drawn'] > 3 * GAME_STATE_INTERVAL:
         return None
-    if not _game_state['busy']:
-        _game_state['busy'] = True
-        threading.Thread(target=_read_game_state, args=(game_dir(),), daemon=True).start()
-    return GAME_STATE_INTERVAL
+    _refresh_game_state()
+    if _game_state['value'] != _game_state['shown']:
+        _redraw_properties()
+    return 0.5
 
 
 def running_game_state():
-    """The last read gamelaunch.game_state; keeps it fresh while a panel asks."""
+    """gamelaunch.game_state, or GAME_STATE_UNREAD until the first read on Windows. Kept fresh while a panel asks."""
     _game_state['drawn'] = time.time()
+    _refresh_game_state()
     if not bpy.app.timers.is_registered(_game_state_poll):
-        bpy.app.timers.register(_game_state_poll, first_interval=0.0)
-    return _game_state['seen']
+        bpy.app.timers.register(_game_state_poll, first_interval=0.5)
+    _game_state['shown'] = _game_state['value']
+    return _game_state['shown']
 
 
 def _redraw_properties():
@@ -4314,6 +4324,8 @@ class DLR_PT_game(bpy.types.Panel):
                 row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
             elif state == 'none':
                 col.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
+            elif state == GAME_STATE_UNREAD:
+                col.label(text='Looking for Deadlock', icon='TIME')
             else:
                 row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
                 row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
@@ -4457,6 +4469,8 @@ def _world_changed(scene, _context):
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
+    if os.name == 'nt':
+        bpy.app.timers.register(_refresh_game_state, first_interval=0.0)
     for key, default in (('rigs', True), ('models', False), ('lights', True)):
         setattr(bpy.types.WindowManager, f'dlr_game_list_{key}', bpy.props.BoolProperty(
             default=default, description='Show or fold the list'))
@@ -4591,7 +4605,7 @@ def unregister():
     if _link:
         _link.stop()
         _link = None
-    for timer in (_poll_frames, _game_state_poll):
+    for timer in (_poll_frames, _game_state_poll, _refresh_game_state):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     bpy.types.VIEW3D_MT_view.remove(_view_menu)
