@@ -73,6 +73,16 @@ CLIENT_ONLY = 0x4000  # entity indices from here on are the client's own (no ser
 _TIME_REPLY = struct.Struct('<4sIIId')
 _PAWNS_HEAD = struct.Struct('<ifI')
 _PAWN_STATE = struct.Struct('<I3f3f100s')
+UNTOUCHED = object()
+_SETTING_HEAD = struct.Struct('<4sIIII')  # request, op (1 set, 2 read, 3 restore all), count
+_SETTING = struct.Struct('<48sII4d')  # name, components, pad, values
+_SETTING_REPLY = struct.Struct('<4sIII')  # request done, available, count; then count x _SETTING_RESULT
+_SETTING_RESULT = struct.Struct('<iI4d')  # result (0 ok), cvar type, value now
+GAME_DOF = 'r_citadel_depthoffield_'
+# The game's own lens limits (the cvars clamp to them)
+GAME_DOF_FOCUS_MAX = 10000.0
+GAME_DOF_APERTURE_MAX = 3.0
+GAME_DOF_SENSOR = (0.5, 3.0)
 
 
 def _time_state(data):
@@ -83,6 +93,7 @@ def _time_state(data):
 
 # Pose slots by bridge status version (a game started by an older add-on keeps its old bridge until restarted).
 POSE_SLOTS = {1: 32, 2: 256}
+SETTINGS_VERSION = 3  # bridges from this status version change game settings (PoseChannel.settings)
 # Replays: a timeline jump further ahead than this (game seconds) goes through demo_gototick instead of clock steps,
 # and a seek is done once the game time is this close.
 REPLAY_STEP_MAX = 4.0
@@ -511,6 +522,35 @@ class PoseChannel:
     def client_move(self, entity, origin, angles):
         """Place a client-only entity: game units, angles pitch yaw roll. Lands on the next game frame."""
         self._client(3, entity, body=struct.pack('<6f', *origin, *angles), wait=False)
+
+    def settings(self, op, values=None, timeout=2.0):
+        """Change game settings (cvars, the hidden ones too) through the bridge: op 1 sets `values` ({name: number or
+        tuple}), 2 reads them, 3 puts back every one changed since the first change. The bridge keeps the user's
+        values and puts them back by itself if Blender stops talking. Returns {name: (result, value)}, result 0 ok
+        (-1 no such setting). Bridges before status version 3 don't answer (TimeoutError)."""
+        values = values or {}
+        self.client_request = (self.client_request + 1) & 0xffffffff or 1
+        request = self.client_request
+        body = b''
+        for name, value in values.items():
+            v = tuple(value) if isinstance(value, (tuple, list)) else (value,)
+            body += _SETTING.pack(name.encode()[:47], len(v), 0, *(tuple(float(x) for x in v) + (0.0,) * (4 - len(v))))
+        packet = _SETTING_HEAD.pack(b'DLRG', request, op, len(values), 0) + body
+        end = time.time() + timeout
+        while True:
+            data = self._exchange(packet)
+            _magic, done, _available, count = _SETTING_REPLY.unpack_from(data) if len(data) >= 16 else (b'', 0, 0, 0)
+            if done == request:
+                break
+            if time.time() > end:
+                raise TimeoutError('the game did not take the settings')
+            time.sleep(0.003)
+        out = {}
+        for i, name in enumerate(values):
+            if i < count:
+                result, _type, *v = _SETTING_RESULT.unpack_from(data, _SETTING_REPLY.size + i * _SETTING_RESULT.size)
+                out[name] = (result, v[0])
+        return out
 
     def client_light(self, entity, want, was=None):
         """Change a client-only light_omni2's settings in place (light_struct packing). With was (what it has now)
@@ -1610,6 +1650,13 @@ class Link:
         self.error = ''
         self.wanted = None
         self.sent = None
+        # The game's depth of field for the viewport: game_dof() settings or None (off); UNTOUCHED until the link
+        # first changes the user's values. Renders hold it off (dof.py blurs F12 from the game's depth).
+        self.wanted_dof = None
+        self.sent_dof = UNTOUCHED
+        self.dof_hold = False
+        self.dof_unsupported = False  # a bridge older than SETTINGS_VERSION
+        self.dof_lock = threading.Lock()
         self.frame = None  # (path, View it was taken with, sequence)
         self.seq = 0
         self.timing = 0.0
@@ -1787,6 +1834,7 @@ class Link:
             if status['state'] == 1:
                 self.bridge = bridge
                 self.pose_slots = POSE_SLOTS.get(status['version'], max(POSE_SLOTS.values()))
+                self.dof_unsupported = status['version'] < SETTINGS_VERSION
         except OSError:
             pass
         if self.bridge is None:
@@ -1925,6 +1973,7 @@ class Link:
         self.paused = False
         self.thawed_until = 0.0
         self.release_time()
+        self.restore_settings()
         restoring = bool(self.saved_cvars)
         self.restore_cvars()
         if (had_puppets or restoring) and self.con:
@@ -2775,6 +2824,50 @@ class Link:
             self.wanted = view
         self.event.set()
 
+    def want_dof(self, settings):
+        """The game's depth of field the viewport asks for (game_dof()), None for off; sent by the view thread."""
+        with self.lock:
+            if settings == self.wanted_dof:
+                return
+            self.wanted_dof = settings
+        self.event.set()
+
+    def hold_dof(self, hold):
+        """Renders: the game draws no depth of field of its own while held (dof.py blurs the capture)."""
+        self.dof_hold = hold
+        if hold:
+            self._sync_dof()
+        else:
+            self.event.set()
+
+    def _sync_dof(self):
+        with self.dof_lock:
+            with self.lock:
+                target = None if self.dof_hold else self.wanted_dof
+            if (target == self.sent_dof or (target is None and self.sent_dof is UNTOUCHED) or not self.poses
+                    or self.dof_unsupported):
+                return
+            values = {GAME_DOF + 'enable': 0} if target is None else {GAME_DOF + 'enable': 1, **target}
+            try:
+                results = self.poses.settings(1, values)
+            except OSError as error:
+                self.error = f'depth of field: {error}'
+                return
+            missing = [name for name, (result, _value) in results.items() if result]
+            if missing:
+                gamelaunch.log(f'game depth of field: not set: {missing}')
+            self.sent_dof = target
+
+    def restore_settings(self):
+        """Hand back every game setting the link changed (depth of field) at the user's values."""
+        if self.sent_dof is UNTOUCHED or not self.poses:
+            return
+        try:
+            self.poses.settings(3)
+        except OSError:
+            pass
+        self.sent_dof = UNTOUCHED
+
     def capture_stream(self, view):
         """Place the game camera and take the next stream frame that shows it: linear float RGBA, rows bottom-up."""
         with self.shot_lock:
@@ -3122,6 +3215,7 @@ class Link:
             self.event.clear()
             if self.stream and not self.stream.alive:
                 self._restart_stream()
+            self._sync_dof()
             with self.lock:
                 view = self.wanted
             if view is None or view.close_to(self.sent):
@@ -3366,8 +3460,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             _draw_message(region, 'Not connected: Render Properties > Deadlock Game > Connect')
         elif lk.stream:
             w, h = lk.stream.size
-            lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov,
-                                bool(lk.bridge)))
+            view = game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov, bool(lk.bridge))
+            lk.want(view)
+            lk.want_dof(_viewport_dof(context, depsgraph, view, w / h))
             frame = _stream_tex if _stream_tex is not None else _stream_texture(lk, region.width)
             if lk.outside:
                 _draw_message(region, 'Outside the game\'s play area: the game camera stays put until the view '
@@ -3519,6 +3614,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         # a replay's seek can make its entities anew: their slots bind again with this send
         if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)
+        lk.hold_dof(True)
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         want_depth = use_dof or layer.use_pass_z or layer.use_pass_mist
@@ -3604,6 +3700,36 @@ def _focus_distance(camera, depsgraph):
             point = target.matrix_world @ bone.head
     forward = -(camera.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
     return max(forward.dot(point - camera.matrix_world.translation), 1e-3)
+
+
+def game_dof(camera, depsgraph, view, game_aspect):
+    """The game's own depth of field settings (GAME_DOF cvars) that blur like the camera's DOF in a game frame of
+    this view, or None when the camera has none. The game blurs a pixel by A S |1 - zf/z| / (zf - f) of the image
+    plane's tangent, f = S / (2 tan(hfov / 2)) (decompiled depthoffield_cs and its client setup; notes), Blender
+    by A/2 |1 - zf/z| / (zf - f) with its own A and f (dof.coc_radius); the sensor is picked so both f agree."""
+    settings = camera.data.dof
+    if not settings.use_dof or camera.data.type != 'PERSP':
+        return None
+    to_game = 1.0 / UNIT
+    lens = camera.data.lens * 1e-3 / depsgraph.scene.unit_settings.scale_length * to_game
+    aperture = lens / max(settings.aperture_fstop, 1e-3)
+    focus = max(_focus_distance(camera, depsgraph) * to_game, lens * 1.001)
+    half_tangent = math.tan(math.radians(view.vfov) / 2) * game_aspect
+    sensor = min(max(2 * half_tangent * lens, GAME_DOF_SENSOR[0]), GAME_DOF_SENSOR[1])
+    focal = sensor / (2 * half_tangent)
+    game_focus = min(max(focus, focal * 1.001), GAME_DOF_FOCUS_MAX)
+    diameter = 0.5 * aperture * (game_focus - focal) / ((focus - lens) * sensor)
+    return {GAME_DOF + 'mode': 0, GAME_DOF + 'focus_distance': round(game_focus, 3),
+            GAME_DOF + 'aperture_diameter': round(min(diameter, GAME_DOF_APERTURE_MAX), 5),
+            GAME_DOF + 'sensor_size': round(sensor, 5)}
+
+
+def _viewport_dof(context, depsgraph, view, game_aspect):
+    """Through the scene camera the viewport shows its depth of field, as EEVEE does."""
+    camera = context.scene.camera
+    if camera is None or context.region_data.view_perspective != 'CAMERA':
+        return None
+    return game_dof(camera.evaluated_get(depsgraph), depsgraph, view, game_aspect)
 
 
 def _defocus(rgba, z, camera, depsgraph, proj, width):
@@ -4855,6 +4981,7 @@ def _mark_frame_meshes(_scene, _depsgraph):
 def _render_finished(*_args):
     if _link:
         _link.release_time()
+        _link.hold_dof(False)
 
 
 def unregister():
