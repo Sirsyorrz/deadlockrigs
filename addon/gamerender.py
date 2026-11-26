@@ -38,7 +38,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import gamelaunch, gamemodel, matbake, uitext
+from . import dof, gamelaunch, gamemodel, matbake, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -3400,14 +3400,33 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         scale = render.resolution_percentage / 100
         width, height = int(render.resolution_x * scale), int(render.resolution_y * scale)
         result = self.begin_result(0, 0, width, height)
+        depth, proj = None, None
         try:
-            pixels = self._render_pixels(depsgraph, scene, width, height)
+            pixels, depth, proj = self._render_pixels(depsgraph, scene, width, height)
         except Exception as error:
             self.report({'ERROR'}, f'Deadlock (game): {error}')
             pixels = np.zeros((width * height, 4), np.float32)
+        if depth is None:
+            depth = np.full((height, width), np.inf, np.float32)
+        passes = result.layers[0].passes
         # Assigning the array converts it pixel by pixel (~1 s per HD frame); foreach_set copies the buffer.
-        result.layers[0].passes['Combined'].rect.foreach_set(np.ascontiguousarray(pixels, np.float32).ravel())
+        passes['Combined'].rect.foreach_set(np.ascontiguousarray(pixels, np.float32).ravel())
+        z_pass = passes.get('Depth')
+        if z_pass is not None:
+            # Cycles' value for the sky: compositor nodes choke on inf
+            z_pass.rect.foreach_set(np.ascontiguousarray(np.minimum(depth, 1e10), np.float32).ravel())
+        mist_pass = passes.get('Mist')
+        if mist_pass is not None:
+            mist = np.ones((height, width), np.float32) if proj is None else _mist(depth, proj, scene.world)
+            mist_pass.rect.foreach_set(np.ascontiguousarray(mist, np.float32).ravel())
         self.end_result(result)
+
+    def update_render_passes(self, scene=None, renderlayer=None):
+        self.register_pass(scene, renderlayer, 'Combined', 4, 'RGBA', 'COLOR')
+        if renderlayer.use_pass_z:
+            self.register_pass(scene, renderlayer, 'Depth', 1, 'Z', 'VALUE')
+        if renderlayer.use_pass_mist:
+            self.register_pass(scene, renderlayer, 'Mist', 1, 'Z', 'VALUE')
 
     def _render_pixels(self, depsgraph, scene, width, height):
         lk = _link
@@ -3439,7 +3458,13 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         # a replay's seek can make its entities anew: their slots bind again with this send
         if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)
-        if lk.stream and lk.bridge:
+        use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
+        layer = depsgraph.view_layer
+        want_depth = use_dof or layer.use_pass_z or layer.use_pass_mist
+        z = None
+        if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
+            frame, z = capture_with_depth(lk, view)
+        elif lk.stream and lk.bridge:
             frame = lk.capture_stream(view)
         else:
             path = lk.capture(view, 'png_screenshot', settle=0.25)
@@ -3447,7 +3472,58 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                 frame = _load_linear(path)
             finally:
                 os.remove(path)
-        return _resample(frame, view, proj, width, height)
+        if want_depth and z is None:
+            self.report({'WARNING'}, 'Deadlock (game): depth of field and the Z and Mist passes need the '
+                                     'bridge\'s frame capture (no game depth in this session)')
+        pixels = _resample(frame, view, proj, width, height)
+        if z is None:
+            return pixels, None, None
+        z = _resample_nearest(z, view, proj, width, height) * np.float32(UNIT)
+        if use_dof:
+            pixels = _defocus(pixels.reshape(height, width, 4), z, camera, depsgraph, proj, width).reshape(-1, 4)
+        return pixels, z, proj
+
+
+def _mist(z, proj, world):
+    """Cycles' Mist pass from view-axis depth: distance along each pixel's ray through the world's mist start,
+    depth and falloff, 1 for the sky."""
+    h, w = z.shape
+    (u0, u1), (v0, v1) = tangent_extents(proj)
+    u = u0 + (np.arange(w, dtype=np.float32) + 0.5) / w * (u1 - u0)
+    v = v0 + (np.arange(h, dtype=np.float32) + 0.5) / h * (v1 - v0)
+    dist = z * np.sqrt(1 + u[None, :] ** 2 + v[:, None] ** 2)
+    settings = world.mist_settings if world is not None else None
+    start, depth, falloff = (settings.start, settings.depth, settings.falloff) if settings else (5.0, 25.0,
+                                                                                                'QUADRATIC')
+    with np.errstate(invalid='ignore'):
+        mist = np.clip((dist - start) / max(depth, 1e-6), 0.0, 1.0)
+    mist = np.where(np.isfinite(dist), mist, 1.0)
+    return mist ** {'LINEAR': 1.0, 'QUADRATIC': 2.0, 'INVERSE_QUADRATIC': 0.5}[falloff]
+
+
+def _focus_distance(camera, depsgraph):
+    """Blender's rule: the focus object's (or bone's) distance along the camera's view axis, else the distance."""
+    settings = camera.data.dof
+    target = settings.focus_object
+    if target is None:
+        return settings.focus_distance
+    target = target.evaluated_get(depsgraph)
+    point = target.matrix_world.translation
+    if target.type == 'ARMATURE' and settings.focus_subtarget:
+        bone = target.pose.bones.get(settings.focus_subtarget)
+        if bone is not None:
+            point = target.matrix_world @ bone.head
+    forward = -(camera.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
+    return max(forward.dot(point - camera.matrix_world.translation), 1e-3)
+
+
+def _defocus(rgba, z, camera, depsgraph, proj, width):
+    settings = camera.data.dof
+    # Lens in scene units, the way Cycles scales the aperture (mm, then the unit scale).
+    lens = camera.data.lens * 1e-3 / depsgraph.scene.unit_settings.scale_length
+    radius = dof.coc_radius(z, _focus_distance(camera, depsgraph), lens, settings.aperture_fstop,
+                            proj[0][0] * width / 2)
+    return dof.defocus(rgba, radius, settings.aperture_blades, settings.aperture_rotation, settings.aperture_ratio)
 
 
 def _load_linear(path):
@@ -3545,6 +3621,16 @@ def camera_frame(context, width, height):
     return _resample(lk.capture_stream(view), view, proj, width, height)
 
 
+def capture_with_depth(lk, view):
+    """A bridge frame of this view and the game depth of the same camera (game units, view axis, inf for sky)."""
+    for _ in range(3):
+        rgb = lk.capture_stream(view)
+        z, tags = lk.stream.depth()
+        if tags['camera'] == lk.bridge.seq:
+            return rgb, z
+    raise TimeoutError('the game depth never showed this camera')
+
+
 def camera_plate(scene, depsgraph, width, height, settle=0.5):
     """The game's view of the scene camera as a plate for compositing: linear float RGBA (rows bottom-up) and the
     view-axis depth in Blender units (inf for sky), both width x height."""
@@ -3560,13 +3646,7 @@ def camera_plate(scene, depsgraph, width, height, settle=0.5):
     view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov)
     lk.capture_stream(view)
     time.sleep(settle)  # streamed textures, temporal AA and fog settle
-    for _ in range(3):
-        rgb = lk.capture_stream(view)
-        z, tags = lk.stream.depth()
-        if tags['camera'] == lk.bridge.seq:
-            break
-    else:
-        raise TimeoutError('the game depth never showed this camera')
+    rgb, z = capture_with_depth(lk, view)
     return (_resample(rgb, view, proj, width, height),
             _resample_nearest(z, view, proj, width, height) * np.float32(UNIT))
 
@@ -4250,6 +4330,27 @@ def _draw_in_game(context, layout, lk):
             row.operator(DLR_OT_game_unpose_rig.bl_idname, text='', icon='X').armature = name
 
 
+class DLR_PT_game_passes(bpy.types.Panel):
+    bl_label = 'Passes'
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'view_layer'
+    COMPAT_ENGINES = {ENGINE_ID}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column()
+        col.prop(context.view_layer, 'use_pass_z')
+        col.prop(context.view_layer, 'use_pass_mist')
+        uitext.label(context, col, 'From the game\'s depth (F12 only). Mist settings: World tab', icon='INFO')
+
+
 class DLR_PT_game(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -4427,8 +4528,8 @@ def _view_menu(self, context):
 
 CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start, DLR_OT_game_quit,
            DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
-           DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game, DLR_OT_game_use_engine,
-           DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
+           DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_passes, DLR_PT_game,
+           DLR_OT_game_use_engine, DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
 
 
 # Blender panels list the engines they show for; a custom engine has to add itself. Output settings (format,
@@ -4442,6 +4543,10 @@ LIGHT_PANELS_SKIPPED = {'DATA_PT_light', 'NODE_DATA_PT_light'}
 LIGHT_PANELS_EEVEE = ('DATA_PT_EEVEE_light', 'DATA_PT_EEVEE_light_distance', 'DATA_PT_EEVEE_light_shadow')
 # A mesh in the game takes its materials' base colour or image; these list EEVEE but not BLENDER_RENDER.
 MATERIAL_PANELS_EEVEE = ('EEVEE_MATERIAL_PT_context_material', 'EEVEE_MATERIAL_PT_surface')
+# F12 renders blur the game frame by the game's depth with these (addon/dof.py).
+CAMERA_PANELS_DOF = ('DATA_PT_camera_dof', 'DATA_PT_camera_dof_aperture')
+# The Mist pass (DLR_PT_game_passes) reads the world's mist start, depth and falloff.
+WORLD_PANELS_EEVEE = ('EEVEE_WORLD_PT_mist',)
 
 
 def _shared_panels():
@@ -4451,7 +4556,7 @@ def _shared_panels():
         if (isinstance(engines, set) and 'BLENDER_RENDER' in engines and name not in LIGHT_PANELS_SKIPPED
                 and getattr(panel, 'bl_context', None) in SHARED_PANEL_CONTEXTS):
             yield panel
-    for name in LIGHT_PANELS_EEVEE + MATERIAL_PANELS_EEVEE:
+    for name in LIGHT_PANELS_EEVEE + MATERIAL_PANELS_EEVEE + CAMERA_PANELS_DOF + WORLD_PANELS_EEVEE:
         panel = getattr(bpy.types, name, None)
         if panel is not None and isinstance(getattr(panel, 'COMPAT_ENGINES', None), set):
             yield panel
