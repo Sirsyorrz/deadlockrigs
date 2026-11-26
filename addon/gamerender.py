@@ -306,17 +306,34 @@ class Netcon:
 
 
 class View:
-    """A game camera: position in game units, pitch/yaw in degrees (Source convention: +pitch looks down), vertical
-    FOV in degrees as asked of the game."""
-    __slots__ = ('pos', 'pitch', 'yaw', 'vfov')
+    """A game camera: position in game units, pitch/yaw/roll in degrees (Source convention: +pitch looks down),
+    vertical FOV in degrees as asked of the game. turn: radians the Blender view is rolled against the game frame
+    when the game can't roll (console path); the frame is then rotated back when it is resampled or drawn."""
+    __slots__ = ('pos', 'pitch', 'yaw', 'roll', 'vfov', 'turn')
 
-    def __init__(self, pos, pitch, yaw, vfov):
-        self.pos, self.pitch, self.yaw, self.vfov = pos, pitch, yaw, vfov
+    def __init__(self, pos, pitch, yaw, vfov, roll=0.0, turn=0.0):
+        self.pos, self.pitch, self.yaw, self.vfov, self.roll, self.turn = pos, pitch, yaw, vfov, roll, turn
 
     def close_to(self, other):
+        def angle(a, b):
+            return abs((a - b + 180) % 360 - 180)
         return (other is not None and max(abs(a - b) for a, b in zip(self.pos, other.pos)) < 0.05
-                and abs(self.pitch - other.pitch) < 0.01 and abs((self.yaw - other.yaw + 180) % 360 - 180) < 0.01
+                and abs(self.pitch - other.pitch) < 0.01 and angle(self.yaw, other.yaw) < 0.01
+                and angle(self.roll, other.roll) < 0.01 and abs(self.turn - other.turn) < 1e-4
                 and abs(self.vfov - other.vfov) < 0.01)
+
+    def to_game(self, u, v):
+        """Blender view tangent coordinates to the game frame's."""
+        if not self.turn:
+            return u, v
+        c, s = math.cos(self.turn), math.sin(self.turn)
+        return u * c - v * s, u * s + v * c
+
+    def from_game(self, u, v):
+        if not self.turn:
+            return u, v
+        c, s = math.cos(self.turn), math.sin(self.turn)
+        return u * c + v * s, -u * s + v * c
 
     def inside(self):
         return all(lo <= v <= hi for v, (lo, hi) in zip(self.pos, PLAY_AREA))
@@ -360,7 +377,8 @@ class Bridge:
         w, h = self.size
         hfov = math.degrees(2 * math.atan(math.tan(math.radians(view.vfov) / 2) * w / h))
         self.seq += 1
-        self._exchange(_BRIDGE_COMMAND.pack(b'DLRC', self.seq, 1, *view.pos, view.pitch, view.yaw, 0.0, hfov, 0.0))
+        self._exchange(_BRIDGE_COMMAND.pack(b'DLRC', self.seq, 1, *view.pos, view.pitch, view.yaw, view.roll, hfov,
+                                               0.0))
         return self.seq
 
     def wait_applied(self, seq, frames=3, timeout=2.0):
@@ -1052,18 +1070,28 @@ def tangent_extents(proj):
             ((-1 + proj[1][2]) / proj[1][1], (1 + proj[1][2]) / proj[1][1]))
 
 
-def game_view(cam_matrix, proj, game_aspect, min_vfov=MIN_VFOV):
+def game_view(cam_matrix, proj, game_aspect, min_vfov=MIN_VFOV, can_roll=True):
     """The game camera that covers a Blender view: same eye and direction, a vertical FOV wide enough that the
-    game's centred frame (game_aspect) covers the whole view. Roll is dropped (the bridge could take it; the
-    console can't)."""
+    game's centred frame (game_aspect) covers the whole view. can_roll False (console, no bridge): the game frame
+    stays level, View.turn carries the roll and the FOV covers the rolled view's corners."""
     g = GAME_FROM_BLENDER @ cam_matrix
-    fx, fy, fz = (-g.col[2].xyz).normalized()
+    right, up, back = (g.col[i].xyz.normalized() for i in range(3))
+    fx, fy, fz = -back
     yaw = math.degrees(math.atan2(fy, fx))
     pitch = -math.degrees(math.asin(max(-1.0, min(1.0, fz))))
+    # The camera's right against the unrolled one; Source's Rx(roll) turns right towards -up.
+    level_right = Vector((math.sin(math.radians(yaw)), -math.cos(math.radians(yaw)), 0.0))
+    level_up = level_right.cross(-back)
+    turn = math.atan2(right.dot(level_up), right.dot(level_right))
+    roll = 0.0
+    if can_roll:
+        roll, turn = -math.degrees(turn), 0.0
     (u0, u1), (v0, v1) = tangent_extents(proj)
-    need = max(abs(v0), abs(v1), abs(u0) / game_aspect, abs(u1) / game_aspect)
-    vfov = min(MAX_VFOV, max(min_vfov, math.degrees(2 * math.atan(need))))
-    return View(tuple(g.translation), pitch, yaw, vfov)
+    view = View(tuple(g.translation), pitch, yaw, 0.0, roll, turn)
+    corners = [view.to_game(u, v) for u in (u0, u1) for v in (v0, v1)]
+    need = max(max(abs(v), abs(u) / game_aspect) for u, v in corners)
+    view.vfov = min(MAX_VFOV, max(min_vfov, math.degrees(2 * math.atan(need))))
+    return view
 
 
 def blender_view(pos, pitch, yaw):
@@ -3337,7 +3365,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             _draw_message(region, 'Not connected: Render Properties > Deadlock Game > Connect')
         elif lk.stream:
             w, h = lk.stream.size
-            lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov))
+            lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov,
+                                bool(lk.bridge)))
             frame = _stream_tex if _stream_tex is not None else _stream_texture(lk, region.width)
             if lk.outside:
                 _draw_message(region, 'Outside the game\'s play area: the game camera stays put until the view '
@@ -3347,7 +3376,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         else:
             img = bpy.data.images.get(FRAME)
             game_aspect = img.size[0] / img.size[1] if img and img.size[1] else 16 / 9
-            lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, game_aspect, lk.min_vfov))
+            lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, game_aspect, lk.min_vfov,
+                                bool(lk.bridge)))
             if lk.outside:
                 _draw_message(region, 'Outside the game\'s play area: the game camera stays put until the view '
                                       'is back inside')
@@ -3360,10 +3390,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         # The frame's corners in tangent space, through the region's projection (keeps camera-view shift/zoom).
         tv = math.tan(math.radians(shot.vfov) / 2)
         th = tv * game_aspect
-        x0, x1 = -wm[0][0] * th - wm[0][2], wm[0][0] * th - wm[0][2]
-        y0, y1 = -wm[1][1] * tv - wm[1][2], wm[1][1] * tv - wm[1][2]
+        corners = [shot.from_game(u, v) for u, v in ((-th, -tv), (th, -tv), (th, tv), (-th, tv))]
         batch = batch_for_shader(shader, 'TRI_FAN', {
-            'pos': ((x0, y0), (x1, y0), (x1, y1), (x0, y1)),
+            'pos': [(wm[0][0] * u - wm[0][2], wm[1][1] * v - wm[1][2]) for u, v in corners],
             'texCoord': ((0, 0), (1, 0), (1, 1), (0, 1)),
         })
         with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
@@ -3440,7 +3469,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         proj = camera.calc_matrix_camera(depsgraph, x=width, y=height, scale_x=render.pixel_aspect_x,
                                          scale_y=render.pixel_aspect_y)
         w, h = lk.bridge.size if lk.bridge else (16, 9)
-        view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov)
+        view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov, bool(lk.bridge))
         # Before the puppets: their entities only reach the client near the hero.
         frame_number = scene.frame_current + scene.frame_subframe
         first = lk.render_frame is None
@@ -3561,6 +3590,8 @@ def _resample(frame, view, proj, width, height):
         frame = frame[:fh * k, :fw * k].reshape(fh, k, fw, k, 4).mean(axis=(1, 3), dtype=np.float32)
     u = u0 + (np.arange(width) + 0.5) / width * (u1 - u0)
     v = v0 + (np.arange(height) + 0.5) / height * (v1 - v0)
+    if view.turn:
+        return _resample_turned(frame, view, u, v, th, tv)
     x = (u + th) / (2 * th) * fw - 0.5
     y = (v + tv) / (2 * tv) * fh - 0.5
     if (fw, fh) == (width, height) and np.abs(x - np.arange(width)).max() < 0.01 and \
@@ -3585,9 +3616,27 @@ def _resample_nearest(values, view, proj, width, height):
     (u0, u1), (v0, v1) = tangent_extents(proj)
     u = u0 + (np.arange(width) + 0.5) / width * (u1 - u0)
     v = v0 + (np.arange(height) + 0.5) / height * (v1 - v0)
+    if view.turn:
+        gu, gv = view.to_game(u[None, :], v[:, None])
+        x = np.clip(((gu + th) / (2 * th) * fw).astype(np.int32), 0, fw - 1)
+        y = np.clip(((gv + tv) / (2 * tv) * fh).astype(np.int32), 0, fh - 1)
+        return values[y, x]
     x = np.clip(((u + th) / (2 * th) * fw).astype(np.int32), 0, fw - 1)
     y = np.clip(((v + tv) / (2 * tv) * fh).astype(np.int32), 0, fh - 1)
     return values[y][:, x]
+
+
+def _resample_turned(frame, view, u, v, th, tv):
+    """_resample for a level game frame under a rolled Blender view: bilinear at each pixel's rotated spot."""
+    fh, fw = frame.shape[:2]
+    gu, gv = view.to_game(u[None, :], v[:, None])
+    x = np.clip((gu + th) / (2 * th) * fw - 0.5, 0, fw - 1.001)
+    y = np.clip((gv + tv) / (2 * tv) * fh - 0.5, 0, fh - 1.001)
+    x0, y0 = x.astype(np.int32), y.astype(np.int32)
+    fx, fy = (x - x0).astype(np.float32)[..., None], (y - y0).astype(np.float32)[..., None]
+    top = frame[y0, x0] * (1 - fx) + frame[y0, x0 + 1] * fx
+    bottom = frame[y0 + 1, x0] * (1 - fx) + frame[y0 + 1, x0 + 1] * fx
+    return (top * (1 - fy) + bottom * fy).reshape(-1, 4)
 
 
 def _draw_message(region, text):
