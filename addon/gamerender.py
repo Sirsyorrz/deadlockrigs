@@ -20,6 +20,7 @@ import math
 import mmap
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -99,6 +100,10 @@ CHARACTER_DEPTH_MAX = 32768.0
 # walls); the slack covers a character that moved a little between the two captures.
 HOLDOUT_SLACK = 0.03
 HOLDOUT_SLACK_UNITS = 4.0
+# Skinned objects up to this size (bounds, units) are characters: heroes, NPCs, animals, props; the skies are
+# 50000+. The margin covers a character that moved between the capture and the sc_dumpworld right after it.
+CHARACTER_BOX_MAX = 4096.0
+CHARACTER_BOX_MARGIN = 16.0
 # How far past a character's depth edge its alpha may reach: the game's outline round heroes is 1-2 px at 1080p.
 CHARACTER_EDGE_PX = 2
 # Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
@@ -3654,6 +3659,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         result = self.begin_result(0, 0, width, height)
         depth, proj, layers = None, None, {}
         self.matte = None
+        self.characters = None
         try:
             pixels, depth, proj, layers = self._render_blurred(depsgraph, scene, width, height)
         except Exception as error:
@@ -3710,7 +3716,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         camera = scene.camera.evaluated_get(depsgraph)
         try:
             return crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
-                                 depsgraph.view_layer.pass_cryptomatte_depth)
+                                 depsgraph.view_layer.pass_cryptomatte_depth, self.characters)
         except Exception as error:
             self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
             return {}, None
@@ -3731,7 +3737,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                 at = frame + offset
                 self.frame_set(math.floor(at), at - math.floor(at))
                 pixels, depth, matrix, sample_layers = self._render_pixels(depsgraph, scene, width, height, at,
-                                                                           defocus=False)
+                                                                           defocus=False,
+                                                                           characters=i == nearest)
                 total = pixels * np.float32(weight) if total is None else total + pixels * np.float32(weight)
                 weights += weight
                 for name, (rgba, layer_z) in sample_layers.items():
@@ -3756,7 +3763,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
         return pixels, z, proj, layers
 
-    def _render_pixels(self, depsgraph, scene, width, height, frame_number=None, defocus=True):
+    def _render_pixels(self, depsgraph, scene, width, height, frame_number=None, defocus=True, characters=True):
         lk = _link
         if lk is None or not lk.running:
             raise ConnectionError('not connected to the game (Render Properties > Deadlock Game > Connect)')
@@ -3795,14 +3802,21 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                       or bool(crypto.wanted_kinds(layer)))
         z = None
         game_layers = {}
+        masks = {}
+        self.characters = None
         if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
             with lk.shot_lock:
                 frame, z = capture_with_depth(lk, view)
                 if layer_names:
                     try:
-                        game_layers = capture_layers(lk, view, layer_names, z)
+                        game_layers = capture_layers(lk, view, layer_names, z, masks)
                     except (OSError, TimeoutError) as error:
                         self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
+                if characters and crypto.wanted_kinds(layer) and 'Characters' not in masks:
+                    try:
+                        masks['Characters'] = capture_character_mask(lk, view, z)
+                    except (OSError, TimeoutError, ConnectionError) as error:
+                        self.report({'WARNING'}, f'Deadlock (game): Cryptomatte without characters: {error}')
         elif lk.stream and lk.bridge:
             frame = lk.capture_stream(view)
         else:
@@ -3818,6 +3832,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if z is None:
             return pixels, None, None, {}
         z = _resample_nearest(z, view, proj, width, height) * np.float32(UNIT)
+        if 'Characters' in masks:
+            self.characters = _resample_nearest(masks['Characters'], view, proj, width, height)
         layers = {name: (_resample(rgba, view, proj, width, height),
                          _resample_nearest(layer_z, view, proj, width, height) * np.float32(UNIT))
                   for name, (rgba, layer_z) in game_layers.items()}
@@ -4071,12 +4087,13 @@ def capture_with_depth(lk, view):
     raise TimeoutError('the game depth never showed this camera')
 
 
-def capture_layers(lk, view, names, full_z):
+def capture_layers(lk, view, names, full_z, masks=None):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
     and nothing in the full frame (depth full_z) stands in front of them (character_alpha);
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
-    without the forced clear, and are cut where the world hides them (effects_visibility)."""
+    without the forced clear, and are cut where the world hides them (effects_visibility). masks, if given, gets
+    the Characters layer's character_kept mask."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
@@ -4087,7 +4104,10 @@ def capture_layers(lk, view, names, full_z):
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_with_depth(lk, view)
             if name == 'Characters':
-                alpha, inside, z = character_alpha(lk, view, rgba, z, full_z, classes)
+                kept = character_kept(lk, view, z, full_z)
+                if masks is not None:
+                    masks[name] = kept
+                alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes)
                 rgba[..., :3] *= inside[..., None]
                 rgba[..., 3] = alpha
             elif name == 'Effects':
@@ -4142,15 +4162,95 @@ def _min_filter(a, radius):
     return out
 
 
-def character_alpha(lk, view, black, z, full_z, classes):
-    """(alpha, covered, depth) of the Characters layer from its frame over the black clear (black, depth z).
-    Kept: drew depth short of the sky (CHARACTER_DEPTH_MAX) with nothing in the full frame in front. The depth
-    mask alone is hard 0/1; the black/white pair (pair_alpha) adds the game's dark outline round heroes and
+def skinned_boxes(lk):
+    """(n, 2, 3) bounds (min, max, game units) of the skinned objects the main scene world has now (sc_dumpworld)."""
+    world = None
+    for line in lk.con.printed('sc_listworlds'):
+        match = _WORLD_LINE.search(line)
+        if match and (world is None or int(match.group(2)) > world[1]):
+            world = (int(match.group(1)), int(match.group(2)))
+    if world is None:
+        raise ConnectionError('the game console listed no scene world')
+    boxes = []
+    for line in lk.con.printed(f'sc_dumpworld {world[0]}', timeout=10.0):
+        match = _SKINNED_LINE.search(line)
+        if match:
+            boxes.append([float(v) for v in match.groups()])
+    return np.array(boxes, np.float64).reshape(-1, 2, 3)
+
+
+_WORLD_LINE = re.compile(r"Scene World\s+(\d+):.*'Engine RenderingWorldSession'\s*\[\s*(\d+) objects")
+_NUMBER = r'\s*(-?[\d.]+(?:e[-+]?\d+)?)\s*'
+_SKINNED_LINE = re.compile(r'class=\s*SkinnedObject,.*bounds=\(' + ','.join([_NUMBER] * 3) + r'\):\('
+                           + ','.join([_NUMBER] * 3) + r'\)')
+
+
+def view_points(z, view):
+    """Game-space points (fh, fw, 3) of a depth frame of this view (rows bottom-up, view-axis game units)."""
+    fh, fw = z.shape
+    tv = math.tan(math.radians(view.vfov) / 2)
+    th = tv * fw / fh
+    p, y, r = (math.radians(a) for a in (view.pitch, view.yaw, view.roll))
+    forward = np.array((math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)))
+    right = np.array((math.sin(y), -math.cos(y), 0.0))
+    up = np.cross(right, forward)
+    # Source's Rx(roll) turns right towards -up
+    right, up = right * math.cos(r) - up * math.sin(r), up * math.cos(r) + right * math.sin(r)
+    u = ((np.arange(fw) + 0.5) / fw * 2 - 1) * th
+    v = ((np.arange(fh) + 0.5) / fh * 2 - 1) * tv
+    rays = forward + u[None, :, None] * right + v[:, None, None] * up
+    return np.asarray(view.pos, np.float32) + z[..., None] * rays.astype(np.float32)
+
+
+def in_boxes(points, boxes, margin):
+    """Which points lie inside any of the boxes grown by margin."""
+    inside = np.zeros(points.shape[:-1], bool)
+    for lo, hi in boxes:
+        inside |= np.all((points >= lo - margin) & (points <= hi + margin), axis=-1)
+    return inside
+
+
+def character_kept(lk, view, z, full_z):
+    """Pixels of a characters-only frame (depth z) that show in the full frame (depth full_z): short of the sky
+    (CHARACTER_DEPTH_MAX) with nothing in the full frame in front, and inside the bounds of a skinned object no
+    bigger than CHARACTER_BOX_MAX (the Hideout's sky domes come as near as ~20000 units through its windows). Hard
+    0/1: the game draws no AA on their edges."""
+    in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
+    kept = (z < CHARACTER_DEPTH_MAX) & (z <= in_front)
+    try:
+        boxes = skinned_boxes(lk)
+    except (OSError, TimeoutError):
+        return kept
+    boxes = boxes[(boxes[:, 1] - boxes[:, 0]).max(axis=1) <= CHARACTER_BOX_MAX]
+    rows, cols = np.nonzero(kept)
+    if rows.size:
+        points = view_points(z, view)[rows, cols]
+        kept[rows, cols] = in_boxes(points, boxes, CHARACTER_BOX_MARGIN)
+    return kept
+
+
+def capture_character_mask(lk, view, full_z):
+    """character_kept of a depth-only characters frame, for Cryptomatte when the Characters layer isn't rendered."""
+    classes = lk.scene_classes()
+    if not classes:
+        raise ConnectionError('the game console listed no scene classes')
+    try:
+        lk.show_classes(LAYER_CLASSES['Characters'], classes)
+        time.sleep(LAYER_SETTLE)
+        _rgba, z = capture_with_depth(lk, view)
+        return character_kept(lk, view, z, full_z)
+    finally:
+        lk.show_classes(None)
+        time.sleep(LAYER_SETTLE)
+
+
+def character_alpha(lk, view, black, z, kept, full_z, classes):
+    """(alpha, covered, depth) of the Characters layer from its frame over the black clear (black, depth z), kept
+    = character_kept. The depth mask alone is hard 0/1; the black/white pair (pair_alpha) adds the game's dark outline round heroes and
     see-through parts, read only on kept pixels and on clear ones within CHARACTER_EDGE_PX of a kept character
     (the pair can't see through the skinned sky, and held-out props behind walls stay out). covered marks the
     pixels whose colour belongs to the layer."""
     in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
-    kept = (z < CHARACTER_DEPTH_MAX) & (z <= in_front)
     nearest = _min_filter(np.where(kept, z, np.float32(np.inf)).astype(np.float32), CHARACTER_EDGE_PX)
     covered = (kept | np.isinf(z)) & (in_front >= nearest)
     pair = pair_alpha(lk, view, black, classes)

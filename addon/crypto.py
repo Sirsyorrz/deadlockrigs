@@ -2,7 +2,8 @@
 
 The game has no object IDs, so the IDs come from Blender: the scene's own objects (posed rigs, Mesh in Game objects,
 an imported map) drawn at the render camera into an ID buffer, supersampled for coverage. A sample keeps its ID only
-where Blender's depth agrees with the game depth of that pixel; anything else the game drew is GAME_WORLD. The passes
+where Blender's depth agrees with the game depth of that pixel; anything else the game drew is GAME_CHARACTERS where
+the game's own skinned objects (heroes, NPCs, animals) are in front, else GAME_WORLD. The passes
 and the metadata follow Blender's own Cryptomatte (CryptoObject00.., MurmurHash3_32, uint32_to_float32).
 """
 
@@ -18,6 +19,7 @@ from gpu_extras.batch import batch_for_shader
 
 KINDS = ('Object', 'Material', 'Asset')
 GAME_WORLD = 'Deadlock world'
+GAME_CHARACTERS = 'Deadlock characters'
 NO_MATERIAL = 'default_surface'  # Cycles' name for faces without a material
 # Agreement between Blender's depth and the game's: the game may draw a lower LOD than the rig's mesh.
 DEPTH_RELATIVE = 0.03
@@ -245,9 +247,10 @@ def on_main_thread(fn, timeout=120.0):
     return out['value']
 
 
-def resolve(ids, blender_z, game_z, side):
+def resolve(ids, blender_z, game_z, side, characters=None):
     """Per sample IDs after the depth test: a Blender ID where its depth agrees with the game depth of the pixel or
-    one of its 8 neighbours (anti-aliased edges), GAME_WORLD where the game drew something else, 0 for the sky."""
+    one of its 8 neighbours (anti-aliased edges), GAME_WORLD where the game drew something else (GAME_CHARACTERS on
+    the pixels of the characters mask), 0 for the sky."""
     h, w = game_z.shape
     samples = blender_z.reshape(h, side, w, side)
     with np.errstate(invalid='ignore'):
@@ -281,7 +284,10 @@ def resolve(ids, blender_z, game_z, side):
                     hit |= (z >= near - reach) & (z <= near + reach)
             agree.reshape(-1)[rest] = hit
     world = np.uint32(name_hash(GAME_WORLD))
-    fallback = np.where(np.isfinite(game_z), world, np.uint32(0))[:, None, :, None, None]
+    fallback = np.where(np.isfinite(game_z), world, np.uint32(0))
+    if characters is not None:
+        fallback = np.where(characters, np.uint32(name_hash(GAME_CHARACTERS)), fallback)
+    fallback = fallback[:, None, :, None, None]
     out = np.where(agree[..., None], ids.reshape(h, side, w, side, -1), fallback)
     return out.astype(np.uint32, copy=False).reshape(ids.shape)
 
@@ -318,21 +324,24 @@ def samples_side(width, height):
     return side
 
 
-def passes(depsgraph, view_matrix, proj, game_z, kinds, levels):
+def passes(depsgraph, view_matrix, proj, game_z, kinds, levels, characters=None):
     """{f'Crypto{kind}{i:02d}': (H, W, 4) float32} and {kind: names} for the wanted kinds; game_z is the game's
-    view-axis depth in metres at the render size, rows bottom-up, inf for the sky."""
+    view-axis depth in metres at the render size, rows bottom-up, inf for the sky; characters (bool, same shape or
+    None) marks where the game drew its own skinned objects in front."""
     height, width = game_z.shape
     side = samples_side(width, height)
     meshes, draws, names = gather(depsgraph)
     data = on_main_thread(lambda: draw_ids(meshes, draws, view_matrix, proj, width * side, height * side))
     ids = np.ascontiguousarray(data[..., :3]).view(np.uint32)
     blender_z = data[..., 3]
-    sample_ids = resolve(ids, blender_z, game_z, side)
+    sample_ids = resolve(ids, blender_z, game_z, side, characters)
     out = {}
     for k, kind in enumerate(KINDS):
         if kind not in kinds:
             continue
         names[kind].add(GAME_WORLD)
+        if characters is not None and characters.any():
+            names[kind].add(GAME_CHARACTERS)
         ranks = ranked(sample_ids[..., k], height, width, side, levels)
         for i in range((levels + 1) // 2):
             rgba = np.zeros((height, width, 4), np.float32)
