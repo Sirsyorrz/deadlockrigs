@@ -185,7 +185,8 @@ struct Status {
     float game_aspect;
     char message[96];
 };
-static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 2};
+// version 3: game settings (DLRG)
+static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 3};
 
 static void wcopy(WCHAR *dst, const WCHAR *src) {
     while ((*dst++ = *src++))
@@ -439,7 +440,7 @@ static int resolve_cache(void) {
 #define MODEL_INV_BIND 0x210     // model space inverse bind, 32-byte entries like the pose buffer
 #define BIND_CHUNK 256
 #define MAX_BONES 1024
-#define POSE_SLOTS 256  // status version 2; version 1 bridges had 32
+#define POSE_SLOTS 256  // status version 2 on; version 1 bridges had 32
 
 static int safe_read(uptr address, void *out, u64 size) {
     u64 done = 0;
@@ -793,10 +794,15 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 // tier0 ConVar ABI from Dolly's reviewed profile for this tier0 (sha 29eae7e1..., image 0x3fa000).
 #define CVAR_FIND_SLOT 11
 #define CVAR_DATA_SLOT 41
-#define CVAR_TYPE 0x28   // u16: 5 int32, 9 float32, 10 float64 (this tier0 numbers types 2 higher than older builds)
+// u16: 0 bool, 5 int32, 9 float32, 10 float64, 13-15 float vectors (this tier0 numbers every type but bool 2 higher
+// than older builds)
+#define CVAR_TYPE 0x28
+#define CVAR_BOOL 0
 #define CVAR_INT32 5
 #define CVAR_FLOAT32 9
 #define CVAR_FLOAT64 10
+#define CVAR_VECTOR2 13
+#define CVAR_VECTOR4 15
 #define CVAR_VALUE 0x58
 // Below ~1e-5 the game's auto exposure breaks while frozen (drops to black at random, then creeps back)
 #define FROZEN_STEP 1e-4
@@ -837,17 +843,39 @@ static double gFramerateBefore, gFpsMaxBefore;
 static int gStepping;
 static double gTimeTarget;
 
+static int cvar_named(uptr data, const char *want, u64 len) {
+    char name[64];
+    uptr name_ptr;
+    return data && len <= sizeof(name) && safe_read(data, &name_ptr, 8) && safe_read(name_ptr, name, len) &&
+           bytes_equal((const u8 *)name, (const u8 *)want, len);
+}
+
 static int cvar_find(struct Cvar *out, const char *want) {
     u64 len = slen(want) + 1;
-    char name[32];
-    uptr name_ptr;
     out->ref.id = 0xffffffff;
     gCvarFind(gCvar, &out->ref.id, want, 0);
-    out->ref.data = gCvarData(gCvar, out->ref.id);
-    return out->ref.data && len <= sizeof(name) && safe_read(out->ref.data, &name_ptr, 8) &&
-           safe_read(name_ptr, name, len) && bytes_equal((const u8 *)name, (const u8 *)want, len) &&
-           safe_read(out->ref.data + CVAR_TYPE, &out->type, 2) &&
-           (out->type == CVAR_INT32 || out->type == CVAR_FLOAT32 || out->type == CVAR_FLOAT64);
+    out->ref.data = (out->ref.id & 0xffff) != 0xffff ? gCvarData(gCvar, out->ref.id) : 0;
+    if (!cvar_named(out->ref.data, want, len)) {
+        // The name lookup skips development-only cvars (the game's DOF settings): walk the cvar list by index the
+        // way cvar-unhide-s2-citadel does, until the data lookup returns what it gives an invalid reference.
+        uptr invalid = gCvarData(gCvar, 0xffffffff), data;
+        out->ref.data = 0;
+        for (u64 index = 0; index < 0xffff; index++) {
+            data = gCvarData(gCvar, index);
+            if (!data || data == invalid)
+                break;
+            if (cvar_named(data, want, len)) {
+                out->ref.id = index;
+                out->ref.data = data;
+                break;
+            }
+        }
+    }
+    return out->ref.data && safe_read(out->ref.data + CVAR_TYPE, &out->type, 2);
+}
+
+static int cvar_scalar(const struct Cvar *c) {
+    return c->type == CVAR_INT32 || c->type == CVAR_FLOAT32 || c->type == CVAR_FLOAT64;
 }
 
 static int resolve_cvars(void) {
@@ -865,10 +893,10 @@ static int resolve_cvars(void) {
     gCvar = (void *)cvar;
     gCvarFind = (CvarFindFn)find;
     gCvarData = (CvarDataFn)data;
-    if (!cvar_find(&gFramerate, "host_framerate") || gFramerate.type == CVAR_INT32)
+    if (!cvar_find(&gFramerate, "host_framerate") || !cvar_scalar(&gFramerate) || gFramerate.type == CVAR_INT32)
         return 0;
     gCvarSet = (CvarSetFn)set;
-    if (!cvar_find(&gFpsMax, "fps_max")) {
+    if (!cvar_find(&gFpsMax, "fps_max") || !cvar_scalar(&gFpsMax)) {
         gFpsMax.ref.data = 0;
         log_line("fps_max not found or of an unknown type: frozen time creeps faster");
     }
@@ -961,6 +989,157 @@ static void update_time(int talking) {
     gTime.framerate = cvar_get(&gFramerate);
     double now;
     gTime.game_time = game_time(&now) ? (float)now : -1.0f;
+}
+
+// Game settings Blender changes (the game's depth of field, ...), hidden cvars included. The bridge keeps each one's
+// value from before the first change: a Blender that stops talking gets the user's values back until it talks
+// again (then its own are set again), and op 3 hands them back for good.
+#define SETTINGS_MAX 32
+#define SETTINGS_PER_PACKET 8
+struct SettingEntry {
+    char name[48];
+    u32 components, pad;
+    double value[4];
+};
+struct SettingResult {
+    i32 result;  // 0 ok, -1 no such setting, -2 a type the bridge can't set, -3 bridge without cvar access, -4 full
+    u32 type;
+    double value[4];  // the value now (after a set)
+};
+static struct {
+    u32 request, op, count, pad;  // op 1 set, 2 read, 3 restore every changed setting
+    struct SettingEntry entries[SETTINGS_PER_PACKET];
+} gSetPending;
+static volatile u32 gSetRequest;
+static struct {
+    char magic[4];  // "DLRG"
+    u32 done, available, count;
+    struct SettingResult results[SETTINGS_PER_PACKET];
+} gSetReply = {{'D', 'L', 'R', 'G'}};
+static struct {
+    struct Cvar cvar;
+    char name[48];
+    u8 original[16], wanted[16];
+} gSettings[SETTINGS_MAX];
+static u32 gSettingCount;
+static int gSettingsRestored;
+
+static int setting_components(u16 type) {
+    return type == CVAR_BOOL || cvar_scalar(&(struct Cvar){.type = type}) ? 1
+           : type >= CVAR_VECTOR2 && type <= CVAR_VECTOR4 ? type - CVAR_VECTOR2 + 2
+                                                           : 0;
+}
+
+static void setting_typed(u16 type, const double *value, u8 *typed) {
+    memset(typed, 0, 16);
+    if (type == CVAR_BOOL) {
+        typed[0] = value[0] != 0;
+    } else if (type == CVAR_INT32) {
+        int i = (int)value[0];
+        memcpy(typed, &i, 4);
+    } else if (type == CVAR_FLOAT64) {
+        memcpy(typed, value, 8);
+    } else {
+        for (int i = 0; i < setting_components(type); i++) {
+            float f = (float)value[i];
+            memcpy(typed + 4 * i, &f, 4);
+        }
+    }
+}
+
+static void setting_values(const struct Cvar *c, double *out) {
+    u8 raw[16] = {0};
+    safe_read(c->ref.data + CVAR_VALUE, raw, 16);
+    memset(out, 0, 4 * sizeof(double));
+    if (c->type == CVAR_BOOL)
+        out[0] = raw[0] != 0;
+    else if (c->type == CVAR_INT32)
+        out[0] = *(int *)raw;
+    else if (c->type == CVAR_FLOAT64)
+        out[0] = *(double *)raw;
+    else
+        for (int i = 0; i < setting_components(c->type); i++)
+            out[i] = ((float *)raw)[i];
+}
+
+static void setting_write(struct Cvar *c, const u8 *typed) {
+    u8 now[16];
+    if (safe_read(c->ref.data + CVAR_VALUE, now, 16) &&
+        bytes_equal(now, typed, c->type == CVAR_BOOL ? 1 : 4u * setting_components(c->type) +
+                                                              (c->type == CVAR_FLOAT64 ? 4 : 0)))
+        return;
+    gCvarSet(&c->ref, 0, typed, (void *)(c->ref.data + CVAR_VALUE), 0);
+}
+
+static void settings_restore(void) {
+    for (u32 i = 0; i < gSettingCount; i++)
+        setting_write(&gSettings[i].cvar, gSettings[i].original);
+}
+
+static void setting_run(u32 op, const struct SettingEntry *e, struct SettingResult *r) {
+    char name[48];
+    memcpy(name, e->name, sizeof(name));
+    name[47] = 0;
+    struct Cvar c;
+    u32 slot = 0;
+    while (slot < gSettingCount && !bytes_equal((const u8 *)gSettings[slot].name, (const u8 *)name, slen(name) + 1))
+        slot++;
+    if (slot < gSettingCount)
+        c = gSettings[slot].cvar;
+    else if (!cvar_find(&c, name)) {
+        r->result = -1;
+        return;
+    }
+    r->type = c.type;
+    if (!setting_components(c.type)) {
+        r->result = -2;
+        return;
+    }
+    if (op == 1) {
+        if (slot == gSettingCount) {
+            if (gSettingCount == SETTINGS_MAX) {
+                r->result = -4;
+                return;
+            }
+            gSettings[slot].cvar = c;
+            memcpy(gSettings[slot].name, name, sizeof(name));
+            safe_read(c.ref.data + CVAR_VALUE, gSettings[slot].original, 16);
+            gSettingCount++;
+        }
+        setting_typed(c.type, e->value, gSettings[slot].wanted);
+        setting_write(&gSettings[slot].cvar, gSettings[slot].wanted);
+    }
+    setting_values(&c, r->value);
+}
+
+// Main thread, after update_time.
+static void settings_update(int talking) {
+    if (!talking && !gSettingsRestored) {
+        settings_restore();
+        gSettingsRestored = 1;
+    } else if (talking && gSettingsRestored) {
+        for (u32 i = 0; i < gSettingCount; i++)
+            setting_write(&gSettings[i].cvar, gSettings[i].wanted);
+        gSettingsRestored = 0;
+    }
+    u32 request = __atomic_load_n(&gSetRequest, __ATOMIC_ACQUIRE);
+    if (request == gSetReply.done)
+        return;
+    u32 op = gSetPending.op, count = gSetPending.count < SETTINGS_PER_PACKET ? gSetPending.count : SETTINGS_PER_PACKET;
+    memset(gSetReply.results, 0, sizeof(gSetReply.results));
+    gSetReply.available = gCvarSet != 0;
+    gSetReply.count = count;
+    if (!gCvarSet) {
+        for (u32 i = 0; i < count; i++)
+            gSetReply.results[i].result = -3;
+    } else if (op == 3) {
+        settings_restore();
+        gSettingCount = 0;
+    } else {
+        for (u32 i = 0; i < count; i++)
+            setting_run(op, &gSetPending.entries[i], &gSetReply.results[i]);
+    }
+    __atomic_store_n(&gSetReply.done, request, __ATOMIC_RELEASE);
 }
 
 // Load a resource the map's manifest doesn't list, without a map load: the engine's own just-in-time path
@@ -1658,6 +1837,7 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     i64 time_now;
     QueryPerformanceCounter(&time_now);
     update_time(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
+    settings_update(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
     jit_load();
     spawn_entities();
     if (time_now - gLastPacket <= RELEASE_AFTER * gFrequency)
@@ -2011,6 +2191,18 @@ static DWORD WINAPI net_thread(void *arg) {
                 }
             }
             sendto(s, (const char *)&reply, sizeof(reply), 0, &from, from_len);
+            continue;
+        }
+        if (n >= 20 && bytes_equal(packet, (const u8 *)"DLRG", 4)) {
+            // request u32 (each new number runs once), op u32 (1 set, 2 read, 3 restore all), count u32, pad u32,
+            // count x (name[48], components u32, pad u32, f64[4]) -> gSetReply once the main thread ran it
+            u32 request = *(const u32 *)(packet + 4);
+            if (request != gSetRequest && request != gSetReply.done && gSetRequest == gSetReply.done &&
+                (u32)n >= 20 + *(const u32 *)(packet + 12) * sizeof(struct SettingEntry)) {
+                memcpy(&gSetPending, packet + 4, (u32)n - 4 < sizeof(gSetPending) ? (u32)n - 4 : sizeof(gSetPending));
+                __atomic_store_n(&gSetRequest, request, __ATOMIC_RELEASE);
+            }
+            sendto(s, (const char *)&gSetReply, sizeof(gSetReply), 0, &from, from_len);
             continue;
         }
         if (n >= 16 && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
