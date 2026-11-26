@@ -1,0 +1,302 @@
+"""Cryptomatte passes for the Deadlock (game) engine.
+
+The game has no object IDs, so the IDs come from Blender: the scene's own objects (posed rigs, Mesh in Game objects,
+an imported map) drawn at the render camera into an ID buffer, supersampled for coverage. A sample keeps its ID only
+where Blender's depth agrees with the game depth of that pixel; anything else the game drew is GAME_WORLD. The passes
+and the metadata follow Blender's own Cryptomatte (CryptoObject00.., MurmurHash3_32, uint32_to_float32).
+"""
+
+import json
+import math
+import struct
+import threading
+
+import bpy
+import gpu
+import numpy as np
+from gpu_extras.batch import batch_for_shader
+
+KINDS = ('Object', 'Material', 'Asset')
+GAME_WORLD = 'Deadlock world'
+NO_MATERIAL = 'default_surface'  # Cycles' name for faces without a material
+# Agreement between Blender's depth and the game's: the game may draw a lower LOD than the rig's mesh.
+DEPTH_RELATIVE = 0.03
+DEPTH_ABSOLUTE = 0.05
+MAX_SAMPLES_SIDE = 3
+MAX_BUFFER_PIXELS = 40_000_000
+
+
+def murmur3_32(data, seed=0):
+    c1, c2 = 0xcc9e2d51, 0x1b873593
+    h = seed
+    n = len(data) // 4
+    for (k,) in struct.iter_unpack('<I', data[:n * 4]):
+        k = (k * c1) & 0xffffffff
+        k = ((k << 15) | (k >> 17)) & 0xffffffff
+        k = (k * c2) & 0xffffffff
+        h ^= k
+        h = ((h << 13) | (h >> 19)) & 0xffffffff
+        h = (h * 5 + 0xe6546b64) & 0xffffffff
+    tail = data[n * 4:]
+    k = 0
+    for i, byte in enumerate(tail):
+        k |= byte << (8 * i)
+    if tail:
+        k = (k * c1) & 0xffffffff
+        k = ((k << 15) | (k >> 17)) & 0xffffffff
+        h ^= (k * c2) & 0xffffffff
+    h ^= len(data)
+    h ^= h >> 16
+    h = (h * 0x85ebca6b) & 0xffffffff
+    h ^= h >> 13
+    h = (h * 0xc2b2ae35) & 0xffffffff
+    return h ^ (h >> 16)
+
+
+def name_hash(name):
+    """The uint32 Cryptomatte ID of a name, with the exponent bits moved off 0 and 255 so the float is finite and
+    normal (the uint32_to_float32 conversion)."""
+    h = murmur3_32(name.encode('utf-8'))
+    exponent = (h >> 23) & 0xff
+    if exponent in (0, 255):
+        h ^= 1 << 23
+    return h
+
+
+def as_float(h):
+    return struct.unpack('<f', struct.pack('<I', h))[0]
+
+
+def pass_count(view_layer):
+    """RGBA passes per kind: two ranks each."""
+    return (view_layer.pass_cryptomatte_depth + 1) // 2
+
+
+def wanted_kinds(view_layer):
+    return [kind for kind in KINDS if getattr(view_layer, f'use_pass_cryptomatte_{kind.lower()}')]
+
+
+def metadata(view_layer, kind, names):
+    """Render result stamp fields of one kind, keyed like Blender's (cryptomatte/<7 hex of the layer hash>/...)."""
+    layer = f'{view_layer.name}.Crypto{kind}'
+    key = f'cryptomatte/{murmur3_32(layer.encode("utf-8")):08x}'[:len('cryptomatte/') + 7]
+    manifest = json.dumps({name: f'{name_hash(name):08x}' for name in sorted(names)}, separators=(',', ':'))
+    return {f'{key}/name': layer, f'{key}/hash': 'MurmurHash3_32', f'{key}/conversion': 'uint32_to_float32',
+            f'{key}/manifest': manifest}
+
+
+_shader = None
+
+
+def _id_shader():
+    global _shader
+    if _shader is None:
+        info = gpu.types.GPUShaderCreateInfo()
+        info.push_constant('MAT4', 'mvp')
+        info.push_constant('MAT4', 'modelview')
+        info.push_constant('VEC4', 'ids')
+        info.vertex_in(0, 'VEC3', 'pos')
+        iface = gpu.types.GPUStageInterfaceInfo('dlr_crypto_iface')
+        iface.smooth('FLOAT', 'view_depth')
+        info.vertex_out(iface)
+        info.fragment_out(0, 'VEC4', 'out_id')
+        info.vertex_source('void main() { view_depth = -(modelview * vec4(pos, 1.0)).z; '
+                           'gl_Position = mvp * vec4(pos, 1.0); }')
+        info.fragment_source('void main() { out_id = vec4(ids.xyz, view_depth); }')
+        _shader = gpu.shader.create_from_info(info)
+    return _shader
+
+
+def _top_parent(obj):
+    while obj.parent is not None:
+        obj = obj.parent
+    return obj
+
+
+def _mesh_triangles(obj):
+    """(positions (V, 3), [(triangles (T, 3), material slot index)]) of an evaluated object, None without faces."""
+    owner = None
+    if obj.type == 'MESH':
+        mesh = obj.data
+    else:
+        try:
+            mesh = obj.to_mesh()
+        except RuntimeError:
+            return None
+        if mesh is None:
+            return None
+        owner = obj
+    try:
+        mesh.calc_loop_triangles()
+        count = len(mesh.loop_triangles)
+        if not count:
+            return None
+        pos = np.empty(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get('co', pos)
+        tris = np.empty(count * 3, np.int32)
+        mesh.loop_triangles.foreach_get('vertices', tris)
+        mats = np.empty(count, np.int32)
+        mesh.loop_triangles.foreach_get('material_index', mats)
+        tris = tris.reshape(-1, 3)
+        return pos.reshape(-1, 3), [(tris[mats == index], int(index)) for index in np.unique(mats)]
+    finally:
+        if owner is not None:
+            owner.to_mesh_clear()
+
+
+def gather(depsgraph):
+    """The scene's geometry to draw: {mesh key: positions}, [(mesh key, matrix, [(triangles, object, material,
+    asset)])] and {kind: names}. Reads the depsgraph only, so it runs on the render thread."""
+    meshes, draws = {}, []
+    names = {kind: set() for kind in KINDS}
+    for inst in depsgraph.object_instances:
+        obj = inst.object
+        if obj.type not in {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES'}:
+            continue
+        key = (obj.original.name, obj.data.original.name if obj.data else '')
+        if key not in meshes:
+            meshes[key] = _mesh_triangles(obj)
+        if meshes[key] is None:
+            continue
+        original = obj.original
+        parent = inst.parent.original if inst.is_instance and inst.parent else original
+        asset = _top_parent(parent).name
+        slots = obj.material_slots
+        parts = []
+        for tris, index in meshes[key][1]:
+            material = slots[index].material if index < len(slots) else None
+            material_name = material.original.name if material else NO_MATERIAL
+            parts.append((tris, original.name, material_name, asset))
+            names['Material'].add(material_name)
+        names['Object'].add(original.name)
+        names['Asset'].add(asset)
+        draws.append((key, inst.matrix_world.copy(), parts))
+    return {key: value[0] for key, value in meshes.items() if value is not None}, draws, names
+
+
+def draw_ids(meshes, draws, view_matrix, proj, w, h):
+    """(h, w, 4) float32: object/material/asset IDs as floats and the view-axis depth (inf where empty), rows
+    bottom-up. Needs a GPU context."""
+    shader = _id_shader()
+    offscreen = gpu.types.GPUOffScreen(w, h, format='RGBA32F')
+    try:
+        with offscreen.bind():
+            framebuffer = gpu.state.active_framebuffer_get()
+            framebuffer.clear(color=(0.0, 0.0, 0.0, math.inf), depth=1.0)
+            gpu.state.depth_test_set('LESS_EQUAL')
+            gpu.state.depth_mask_set(True)
+            gpu.state.face_culling_set('NONE')
+            gpu.state.blend_set('NONE')
+            shader.bind()
+            batches = {}
+            for key, matrix, parts in draws:
+                modelview = view_matrix @ matrix
+                shader.uniform_float('mvp', proj @ modelview)
+                shader.uniform_float('modelview', modelview)
+                for i, (tris, object_name, material_name, asset) in enumerate(parts):
+                    batch = batches.get((key, i))
+                    if batch is None:
+                        batch = batches[key, i] = batch_for_shader(shader, 'TRIS', {'pos': meshes[key]},
+                                                                   indices=tris)
+                    shader.uniform_float('ids', (as_float(name_hash(object_name)),
+                                                 as_float(name_hash(material_name)), as_float(name_hash(asset)), 0.0))
+                    batch.draw(shader)
+            gpu.state.depth_mask_set(False)
+            gpu.state.depth_test_set('NONE')
+            buf = framebuffer.read_color(0, 0, w, h, 4, 0, 'FLOAT')
+            buf.dimensions = w * h * 4
+            return np.array(buf, np.float32).reshape(h, w, 4)
+    finally:
+        offscreen.free()
+
+
+def on_main_thread(fn, timeout=120.0):
+    """fn() where there is a GPU context: here on the main thread (UI, or the engine's own context in the
+    background), else through a timer while the render thread waits."""
+    if threading.current_thread() is threading.main_thread():
+        return fn()
+    done = threading.Event()
+    out = {}
+
+    def run():
+        try:
+            out['value'] = fn()
+        except Exception as error:
+            out['error'] = error
+        done.set()
+
+    bpy.app.timers.register(run, first_interval=0.0)
+    if not done.wait(timeout):
+        raise TimeoutError('the Cryptomatte ID render never ran on the main thread')
+    if 'error' in out:
+        raise out['error']
+    return out['value']
+
+
+def resolve(ids, blender_z, game_z, side):
+    """Per sample IDs after the depth test: a Blender ID where its depth agrees with the game depth of the pixel or
+    one of its 8 neighbours (anti-aliased edges), GAME_WORLD where the game drew something else, 0 for the sky."""
+    h, w = game_z.shape
+    pad = np.pad(game_z, 1, mode='edge')
+    up = lambda a: np.repeat(np.repeat(a, side, 0), side, 1)
+    agree = np.zeros(blender_z.shape, bool)
+    with np.errstate(invalid='ignore'):
+        for dy in range(3):
+            for dx in range(3):
+                near = up(pad[dy:dy + h, dx:dx + w])
+                agree |= np.abs(blender_z - near) <= near * DEPTH_RELATIVE + DEPTH_ABSOLUTE
+    world = np.uint32(name_hash(GAME_WORLD))
+    fallback = np.where(np.isfinite(up(game_z)), world, np.uint32(0))
+    return np.where(agree[..., None], ids, fallback[..., None]).astype(np.uint32)
+
+
+def ranked(sample_ids, height, width, side, levels, rows=64):
+    """Cryptomatte ranks of one kind: (H, W, levels, 2) float32 (ID as float, coverage), most coverage first."""
+    n = side * side
+    out = np.zeros((height, width, levels, 2), np.float32)
+    grid = sample_ids.reshape(height, side, width, side).transpose(0, 2, 1, 3).reshape(height, width, n)
+    for y0 in range(0, height, rows):
+        block = np.sort(grid[y0:y0 + rows], axis=-1)
+        counts = (block[..., :, None] == block[..., None, :]).sum(-1)
+        first = np.ones(block.shape, bool)
+        first[..., 1:] = block[..., 1:] != block[..., :-1]
+        counts = np.where(first & (block != 0), counts, 0)
+        order = np.argsort(-counts, axis=-1, kind='stable')[..., :levels]
+        top_ids = np.take_along_axis(block, order, -1)
+        top_counts = np.take_along_axis(counts, order, -1)
+        top_ids = np.where(top_counts > 0, top_ids, 0).astype(np.uint32)
+        keep = min(levels, n)
+        out[y0:y0 + rows, :, :keep, 0] = top_ids[..., :keep].view(np.float32)
+        out[y0:y0 + rows, :, :keep, 1] = top_counts[..., :keep] / np.float32(n)
+    return out
+
+
+def samples_side(width, height):
+    side = MAX_SAMPLES_SIDE
+    while side > 1 and width * height * side * side > MAX_BUFFER_PIXELS:
+        side -= 1
+    return side
+
+
+def passes(depsgraph, view_matrix, proj, game_z, kinds, levels):
+    """{f'Crypto{kind}{i:02d}': (H, W, 4) float32} and {kind: names} for the wanted kinds; game_z is the game's
+    view-axis depth in metres at the render size, rows bottom-up, inf for the sky."""
+    height, width = game_z.shape
+    side = samples_side(width, height)
+    meshes, draws, names = gather(depsgraph)
+    data = on_main_thread(lambda: draw_ids(meshes, draws, view_matrix, proj, width * side, height * side))
+    ids = np.ascontiguousarray(data[..., :3]).view(np.uint32)
+    blender_z = data[..., 3]
+    sample_ids = resolve(ids, blender_z, game_z, side)
+    out = {}
+    for k, kind in enumerate(KINDS):
+        if kind not in kinds:
+            continue
+        names[kind].add(GAME_WORLD)
+        ranks = ranked(sample_ids[..., k], height, width, side, levels)
+        for i in range((levels + 1) // 2):
+            rgba = np.zeros((height, width, 4), np.float32)
+            pair = ranks[:, :, 2 * i:2 * i + 2].reshape(height, width, -1)
+            rgba[..., :pair.shape[-1]] = pair
+            out[f'Crypto{kind}{i:02d}'] = rgba
+    return out, names

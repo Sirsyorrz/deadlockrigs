@@ -38,7 +38,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import dof, gamelaunch, gamemodel, matbake, uitext
+from . import crypto, dof, gamelaunch, gamemodel, matbake, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -3460,6 +3460,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
     bl_label = 'Deadlock (game)'
     bl_use_preview = False
     bl_use_shading_nodes_custom = False
+    # The Cryptomatte ID buffer needs a GPU context. In the UI the engine's own one hung the next F12, so there the
+    # drawing goes to the main thread (crypto.on_main_thread); in the background nothing else has one (gpu.init()
+    # gets lost after the first render).
+    bl_use_gpu_context = bpy.app.background
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3613,7 +3617,27 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             if layer_pass is not None:
                 rgba = layers[name][0] if name in layers else np.zeros((width * height, 4), np.float32)
                 layer_pass.rect.foreach_set(np.ascontiguousarray(rgba, np.float32).ravel())
+        kinds = crypto.wanted_kinds(depsgraph.view_layer)
+        names = None
+        if kinds and proj is not None:
+            camera = scene.camera.evaluated_get(depsgraph)
+            try:
+                matte, names = crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
+                                             depsgraph.view_layer.pass_cryptomatte_depth)
+            except Exception as error:
+                self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
+                matte = {}
+            for name, rgba in matte.items():
+                matte_pass = passes.get(name)
+                if matte_pass is not None:
+                    matte_pass.rect.foreach_set(rgba.ravel())
         self.end_result(result)
+        if names is not None:
+            # on the full result, as Cycles does: a tile's stamp data is dropped when it merges
+            full = self.get_result()
+            for kind in kinds:
+                for key, value in crypto.metadata(depsgraph.view_layer, kind, names[kind]).items():
+                    full.stamp_data_add_field(key, value)
 
     def update_render_passes(self, scene=None, renderlayer=None):
         self.register_pass(scene, renderlayer, 'Combined', 4, 'RGBA', 'COLOR')
@@ -3623,6 +3647,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             self.register_pass(scene, renderlayer, 'Mist', 1, 'Z', 'VALUE')
         for name in wanted_layers(renderlayer):
             self.register_pass(scene, renderlayer, name, 4, 'RGBA', 'COLOR')
+        for kind in crypto.wanted_kinds(renderlayer):
+            for i in range(crypto.pass_count(renderlayer)):
+                self.register_pass(scene, renderlayer, f'Crypto{kind}{i:02d}', 4, 'RGBA', 'COLOR')
 
     def _render_blurred(self, depsgraph, scene, width, height):
         """_render_pixels, or with motion blur the weighted mean of captures at subframes across the shutter. Depth,
@@ -3696,7 +3723,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         layer_names = wanted_layers(layer)
-        want_depth = use_dof or layer.use_pass_z or layer.use_pass_mist or bool(layer_names)
+        want_depth = (use_dof or layer.use_pass_z or layer.use_pass_mist or bool(layer_names)
+                      or bool(crypto.wanted_kinds(layer)))
         z = None
         game_layers = {}
         if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
@@ -3715,8 +3743,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             finally:
                 os.remove(path)
         if want_depth and z is None:
-            self.report({'WARNING'}, 'Deadlock (game): depth of field, the Z and Mist passes and the layers need '
-                                     'the bridge\'s frame capture (no game depth in this session)')
+            self.report({'WARNING'}, 'Deadlock (game): depth of field, the Z, Mist and Cryptomatte passes and the '
+                                     'layers need the bridge\'s frame capture (no game depth in this session)')
         pixels = _resample(frame, view, proj, width, height)
         if z is None:
             return pixels, None, None, {}
@@ -4768,6 +4796,13 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col = layout.column(heading='Layers')
         for name in LAYER_CLASSES:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
+        col = layout.column(heading='Cryptomatte')
+        col.prop(context.view_layer, 'use_pass_cryptomatte_object', text='Object')
+        col.prop(context.view_layer, 'use_pass_cryptomatte_material', text='Material')
+        col.prop(context.view_layer, 'use_pass_cryptomatte_asset', text='Asset')
+        col.prop(context.view_layer, 'pass_cryptomatte_depth', text='Levels')
+        uitext.label(context, col, 'IDs from the Blender objects where they line up with the game\'s depth; the '
+                                   'rest of the game frame is one "Deadlock world" ID', icon='INFO')
 
 
 class DLR_PT_game(bpy.types.Panel):
