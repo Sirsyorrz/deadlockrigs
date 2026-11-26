@@ -854,6 +854,13 @@ def _set_param(root, kind, name, value):
 
 # Blender emission strength 1 to self illumination scale, matched by eye against EEVEE
 EMISSION_SCALE = 1.0
+# Hero shading: the NPR light as the hero vmats set it (hazev2_head, abrams_book), with the game's default masks
+# (outline everywhere, no transmissive colour, tint and rim light everywhere).
+NPR_INTS = {'F_USE_NPR_LIGHTING': 1, 'F_NO_SPECULAR_AT_FULL_ROUGHNESS': 1, 'F_SOLID_COLOR_OUTLINE': 1}
+NPR_TEXTURES = {'g_tNprOutlineMask': 'materials/default/default_mask_tga_344101f8.vtex',
+                'g_tNprTransmissiveColor': 'materials/default/default_black_mask_tga_e7be3cc.vtex',
+                'g_tTintMaskRimLightMask': 'materials/default/default_mask_tga_8d0774e6.vtex'}
+NPR_OUTLINE_TINT = [0.101961, 0.101961, 0.101961, 0.0]
 
 
 def material_key(name):
@@ -885,8 +892,9 @@ def model_materials(game, model):
     return _model_materials[key]
 
 
-def write_material(game, root, material, reader=None):
-    """A material's vmat_c (and textures), named for its contents: 'models/dlrigs/custom/mat_<hash>.vmat'."""
+def write_material(game, root, material, reader=None, npr=False):
+    """A material's vmat_c (and textures), named for its contents: 'models/dlrigs/custom/mat_<hash>.vmat'.
+    npr: lit like a hero (NPR light, rim, outline) instead of like a prop."""
     surf = surface(material, reader)
     mode = alpha_mode(surf)
     res = _template(game, MATERIAL_TEMPLATE)
@@ -910,6 +918,12 @@ def write_material(game, root, material, reader=None):
         _set_param(r, 'm_vectorParams', 'g_vSelfIllumTint1', [c / glow for c in surf.emission] + [0.0])
         _set_param(r, 'm_floatParams', 'g_flSelfIllumScale1', glow * EMISSION_SCALE)
         _set_param(r, 'm_floatParams', 'g_flSelfIllumAlbedoFactor1', 1.0 if surf.emission_mask is not None else 0.0)
+    if npr:
+        for name, value in NPR_INTS.items():
+            _set_param(r, 'm_intParams', name, value)
+        for name, path in NPR_TEXTURES.items():
+            _set_param(r, 'm_textureParams', name, path)
+        _set_param(r, 'm_vectorParams', 'g_vSolidOutlineTint', NPR_OUTLINE_TINT)
     refs = [p['m_pValue'].v for p in r['m_textureParams'].v]
     settings = [(p['m_name'].v, p[PARAM_VALUE[k]].py()) for k in PARAM_VALUE for p in r[k].v]
     mat_path = f'{FOLDER}/mat_{_short_hash(MATERIAL_TEMPLATE, settings)}.vmat'
@@ -1085,13 +1099,14 @@ def model_name(obj):
     return re.sub(r'[^a-z0-9_]+', '_', obj.name.lower()).strip('_') or 'mesh'
 
 
-def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None):
+def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None, npr=False):
     """Write an object's mesh as a game model into the session overlay: its path ('models/dlrigs/custom/x.vmdl')
     and Layout, ('', None) when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity
     only scales uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an
     edit needs a new name (or, same topology, live_vertices into the loaded one). salt goes into the name: a model
     whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it.
-    game_materials (model_materials): materials drawn with the game's own vmat of the same name, not rebuilt."""
+    game_materials (model_materials): materials drawn with the game's own vmat of the same name, not rebuilt.
+    npr: the materials written are lit like a hero's (write_material)."""
     root = overlay_root(game)
     skin = skin_of(obj, depsgraph)
     try:
@@ -1119,7 +1134,7 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
         own = game_materials.get(material_key(material.name)) if game_materials and material else None
         if own is None:
             written.add(material.name if material else '')
-        groups.append((own or write_material(game, root, material, reader), first, count))
+        groups.append((own or write_material(game, root, material, reader, npr), first, count))
     indices = tri_indices.reshape(-1)
     digest = [pos.tobytes(), frames.tobytes(), uv.tobytes(), indices.tobytes(), groups, salt]
     if colors is not None:

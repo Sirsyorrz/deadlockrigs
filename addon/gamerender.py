@@ -115,6 +115,7 @@ CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or remo
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
 LIGHT_KEY = 'dlr_game_light'  # Object.dlr_game_light: the game draws a light at this Blender light
 MESH_KEY = 'dlr_game_mesh'  # Object.dlr_game_mesh (on by default): the game draws this object's mesh as a model
+NPR_KEY = 'dlr_game_npr'  # Object.dlr_game_npr: that model's materials are lit like a hero's (NPR), not a prop's
 # Object.dlr_game_rig_meshes (armatures, on by default): the rig's own meshes are drawn as models (face rig: shape
 # keys, face bones, added mouth parts) and the hero model the rig poses is folded away
 RIG_MESH_KEY = 'dlr_game_rig_meshes'
@@ -2399,7 +2400,7 @@ class Link:
             try:
                 materials = gamemodel.model_materials(game, _arm_model(owner) or '') if owner else None
                 model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '',
-                                                 materials)
+                                                 materials, getattr(orig, NPR_KEY, False))
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
@@ -4218,6 +4219,8 @@ def _object_toggles(context, col):
         col.prop(obj, LIGHT_KEY)
     elif obj.type in MESH_TYPES:
         col.prop(obj, MESH_KEY)
+        if getattr(obj, MESH_KEY) and rig_mesh_owner(obj) is None:
+            col.prop(obj, NPR_KEY)
     elif obj.type == 'ARMATURE' and obj.get('dlrig'):
         col.prop(obj, RIG_MESH_KEY)
 
@@ -4226,6 +4229,14 @@ def _mesh_toggled(obj, _context):
     if _link:
         _link.declined.discard(obj.name)
     # Sends it (or takes it out) with the next viewport update.
+    obj.update_tag()
+
+
+def _npr_toggled(obj, _context):
+    mesh = _link.meshes.get(obj.name) if _link else None
+    if mesh is not None:
+        # new materials, so a new model: live vertices can't carry it
+        mesh.changed_at, mesh.rebuild = time.time(), True
     obj.update_tag()
 
 
@@ -4299,6 +4310,10 @@ def register():
         description='The game draws this object\'s mesh too, with its materials\' base colour or image (Deadlock '
                     'Game render engine). On for every mesh; untick to keep one out. No collision; edits are sent '
                     'once the mesh has been still for a moment')
+    bpy.types.Object.dlr_game_npr = bpy.props.BoolProperty(
+        name='Hero Shading', update=_npr_toggled,
+        description='The game lights this mesh like a hero (toon light, rim light, dark outline) instead of like a '
+                    'map prop. Alt+click to set it on every selected mesh')
     bpy.types.Object.dlr_game_rig_meshes = bpy.props.BoolProperty(
         name='Rig Meshes in Game', default=True, update=_rig_meshes_toggled,
         description='The game draws this rig\'s own meshes, with its face rig (shape keys, face bones, mouth) and '
@@ -4422,3 +4437,4 @@ def unregister():
     del bpy.types.Object.dlr_game_light
     del bpy.types.Object.dlr_game_mesh
     del bpy.types.Object.dlr_game_rig_meshes
+    del bpy.types.Object.dlr_game_npr
