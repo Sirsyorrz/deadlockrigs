@@ -185,7 +185,7 @@ struct Status {
     float game_aspect;
     char message[96];
 };
-static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 1};
+static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 2};
 
 static void wcopy(WCHAR *dst, const WCHAR *src) {
     while ((*dst++ = *src++))
@@ -439,7 +439,7 @@ static int resolve_cache(void) {
 #define MODEL_INV_BIND 0x210     // model space inverse bind, 32-byte entries like the pose buffer
 #define BIND_CHUNK 256
 #define MAX_BONES 1024
-#define POSE_SLOTS 32
+#define POSE_SLOTS 256  // status version 2; version 1 bridges had 32
 
 static int safe_read(uptr address, void *out, u64 size) {
     u64 done = 0;

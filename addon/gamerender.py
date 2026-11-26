@@ -81,7 +81,8 @@ def _time_state(data):
     return {'available': f[1], 'frozen': f[2], 'step_done': f[3], 'framerate': f[4], 'game_time': game_time}
 
 
-POSE_SLOTS = 32
+# Pose slots by bridge status version (a game started by an older add-on keeps its old bridge until restarted).
+POSE_SLOTS = {1: 32, 2: 256}
 # Replays: a timeline jump further ahead than this (game seconds) goes through demo_gototick instead of clock steps,
 # and a seek is done once the game time is this close.
 REPLAY_STEP_MAX = 4.0
@@ -91,9 +92,9 @@ REPLAY_PREROLL = 1.0
 REPLAY_CREPT = 0.008  # half a 60 fps frame: a paused demo doesn't creep, a frame step back must not count as there
 REPLAY_RUN_STEP = 1 / 30
 CUT_FRAMES = 2  # a capture skips this many frames after its camera (see capture_stream)
-PAWN_SLOT = POSE_SLOTS - 1  # holds the player's own hero folded away
-STALE_RAGDOLLS = 8
-DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a changed pose  # pose slots a replay may use folding away ragdolls left over from before a seek
+PAWN_SLOT = 31  # holds the player's own hero folded away (the last slot of a version 1 bridge)
+STALE_RAGDOLLS = 8  # pose slots a replay may use folding away ragdolls left over from before a seek
+DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a changed pose
 # A puppet's entity follows its pose (the game culls a model by its entity's bounds) once the pose has moved this
 # far, in game units.
 FOLLOW_DISTANCE = 16.0
@@ -345,8 +346,8 @@ class Bridge:
             self.sock.sendto(packet, self.addr)
             data, _ = self.sock.recvfrom(4096)
         f = _BRIDGE_STATUS.unpack(data[:_BRIDGE_STATUS.size])
-        status = {'state': f[2], 'views': f[3], 'applied': f[4], 'size': (f[5], f[6]), 'origin': f[7:10],
-                  'angles': f[10:13], 'fov': f[13], 'message': f[15].split(b'\0')[0].decode(errors='replace')}
+        status = {'version': f[1], 'state': f[2], 'views': f[3], 'applied': f[4], 'size': (f[5], f[6]),
+                  'origin': f[7:10], 'angles': f[10:13], 'fov': f[13], 'message': f[15].split(b'\0')[0].decode(errors='replace')}
         if status['size'][1] > 0:
             self.size = status['size']
         return status
@@ -1586,6 +1587,7 @@ class Link:
         self.start_camera = None
         self.history = deque(maxlen=120)  # (time sent, View), for pairing stream frames with views
         self.poses = None
+        self.pose_slots = POSE_SLOTS[1]
         self.verts = None  # VertexChannel: shape keys of game meshes without an export
         self.model_salt = f'{random.getrandbits(32):08x}'
         self.pending_verts = []  # (GameMesh, bytes) for _upload_verts
@@ -1744,8 +1746,10 @@ class Link:
             time.sleep(2.0)
         bridge = Bridge()
         try:
-            if bridge.status()['state'] == 1:
+            status = bridge.status()
+            if status['state'] == 1:
                 self.bridge = bridge
+                self.pose_slots = POSE_SLOTS.get(status['version'], max(POSE_SLOTS.values()))
         except OSError:
             pass
         if self.bridge is None:
@@ -1912,7 +1916,7 @@ class Link:
             raise ValueError(f'{arm.name} is not a Deadlock rig (no game model known for it)')
         slot = self._free_slot()
         if slot is None:
-            raise ValueError(f'all {POSE_SLOTS} pose slots are in use')
+            raise ValueError(f'all {self.pose_slots} pose slots are in use')
         entity = self._spawn(model)
         bound = self.poses.pose(slot, model, entity=entity, active=False)
         end = time.time() + 2.0
@@ -1936,7 +1940,7 @@ class Link:
     def _free_slot(self):
         used = ({p.slot for p in self.puppets.values()} | {p.slot for p in self.props.values()} | {PAWN_SLOT}
                 | set(self.replay_hidden.values()) | set(self.replay_stale.values()))
-        return next((i for i in range(POSE_SLOTS) if i not in used), None)
+        return next((i for i in range(self.pose_slots) if i not in used), None)
 
     def _spawn(self, model, override=False, late_for=None, origin=None, placement=None):
         """Create a prop_dynamic of the model; its entity index. override: prop_dynamic_override, which also takes
@@ -1999,6 +2003,10 @@ class Link:
         if not self.poses:
             raise ConnectionError('game models need the bridge (start the session with --bridge)')
         model = prop_model(obj)
+        mesh = self.meshes.get(obj.name)
+        if mesh is not None and mesh.skin and self._free_slot() is None:
+            # without a slot a skinned mesh would stand in its bind pose (T pose)
+            raise ValueError(f'all {self.pose_slots} pose slots are in use')
         origin = self.spawn_origin(obj)
         placement = self._prop_placement(obj) if self.client_side else None
         entity = self._spawn(model, override=True, late_for=obj.name, origin=origin, placement=placement)
@@ -2681,7 +2689,7 @@ class Link:
             near.update(collection.all_objects)
         own = [obj.name for obj in near if obj.type in MESH_TYPES and obj.visible_get()
                and puppet_armature(obj) == arm and rig_own_mesh(obj, arm) and wants_game_mesh(obj)]
-        return bool(own) and all(name in self.props for name in own)
+        return bool(own) and all(name in self.props and self.props[name].puppet for name in own)
 
     def _send_pose(self, puppet, obj, hidden=()):
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
