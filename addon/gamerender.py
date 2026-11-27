@@ -5454,6 +5454,11 @@ MATERIAL_PANELS_EEVEE = ('EEVEE_MATERIAL_PT_context_material', 'EEVEE_MATERIAL_P
 CAMERA_PANELS_DOF = ('DATA_PT_camera_dof', 'DATA_PT_camera_dof_aperture')
 # The Mist pass (DLR_PT_game_passes) reads the world's mist start, depth and falloff.
 WORLD_PANELS_EEVEE = ('EEVEE_WORLD_PT_mist',)
+# Film > Transparent (Workbench's panel has only that) and the view transform: F12 results are linear, so AgX
+# washes the game frame out unless the user can pick Standard here.
+RENDER_PANELS = ('RENDER_PT_opengl_film', 'RENDER_PT_color_management', 'RENDER_PT_color_management_working_space',
+                 'RENDER_PT_color_management_white_balance', 'RENDER_PT_color_management_curves',
+                 'RENDER_PT_color_management_advanced')
 
 
 def _shared_panels():
@@ -5463,7 +5468,8 @@ def _shared_panels():
         if (isinstance(engines, set) and 'BLENDER_RENDER' in engines and name not in LIGHT_PANELS_SKIPPED
                 and getattr(panel, 'bl_context', None) in SHARED_PANEL_CONTEXTS):
             yield panel
-    for name in LIGHT_PANELS_EEVEE + MATERIAL_PANELS_EEVEE + CAMERA_PANELS_DOF + WORLD_PANELS_EEVEE:
+    for name in (LIGHT_PANELS_EEVEE + MATERIAL_PANELS_EEVEE + CAMERA_PANELS_DOF + WORLD_PANELS_EEVEE
+                 + RENDER_PANELS):
         panel = getattr(bpy.types, name, None)
         if panel is not None and isinstance(getattr(panel, 'COMPAT_ENGINES', None), set):
             yield panel
