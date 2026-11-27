@@ -627,7 +627,8 @@ static void depth_fail(const char *text) {
     gDepth.done = gDepth.request;
 }
 
-static void publish_depth(void) {
+// texels: rows `pitch` bytes apart, `texel` bytes each; the depth's 4 bytes are the first of each texel.
+static void publish_depth(const u8 *texels, u32 pitch, u32 texel) {
     u64 bytes = (u64)gDepth.width * gDepth.height * 4, size = FILE_HEADER + bytes;
     if (!gDepth.view || size > gDepth.view_size) {
         if (gDepth.view)
@@ -669,7 +670,20 @@ static void publish_depth(void) {
     h->step_done = gDepth.step_done;
     h->views = gDepth.views;
     h->present = gDepth.recorded_at;
-    fast_copy(gDepth.view + FILE_HEADER, gDepth.mapped, bytes);
+    u32 row = gDepth.width * 4;
+    if (texel == 4 && pitch == row) {
+        fast_copy(gDepth.view + FILE_HEADER, texels, bytes);
+    } else {
+        for (u32 y = 0; y < gDepth.height; y++) {
+            u8 *to = gDepth.view + FILE_HEADER + (u64)y * row;
+            const u8 *from = texels + (u64)y * pitch;
+            if (texel == 4)
+                fast_copy(to, from, row);
+            else
+                for (u32 x = 0; x < gDepth.width; x++)
+                    memcpy(to + x * 4, from + x * texel, 4);
+        }
+    }
     __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
     gDepth.message[0] = 0;
     gDepth.state = 0;
@@ -790,7 +804,7 @@ static void depth_present(void *queue) {
         gDepth.state = 1;
     } else if (gDepth.state == 2 && gCap.presents >= gDepth.recorded_at + 3) {
         vk.queue_wait_idle(queue);
-        publish_depth();
+        publish_depth(gDepth.mapped, gDepth.width * 4, 4);
     }
 }
 

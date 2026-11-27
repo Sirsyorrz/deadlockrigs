@@ -4,7 +4,8 @@
 // mapped (without waiting) a present or more later on the render thread, and the reader thread copies it into the
 // shared file. Included by capture.c.
 //
-// No depth yet: Game Plates need the Vulkan renderer.
+// Scene depth and the forced scene clear (capture.c's protocols, render layers and the Z/Mist/Cryptomatte passes):
+// the device context's copy and clear calls are swapped in the immediate and deferred context classes' vtables.
 //
 // Live vertices (verts.c's protocol): ID3D11Device::CreateBuffer is swapped in the device class's vtable to list
 // every vertex/shader-resource buffer (immutable ones are made default so they can be written), the buffer class's
@@ -37,6 +38,11 @@ static const GUID kIID_IDXGISwapChain1 = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3
 #define CONTEXT_COPY_SUBRESOURCE_REGION 46
 #define CONTEXT_COPY_RESOURCE 47
 #define CONTEXT_UPDATE_SUBRESOURCE 48
+#define CONTEXT_CLEAR_RENDER_TARGET_VIEW 50
+#define CONTEXT_OM_GET_RENDER_TARGETS 89
+#define DEVICE_CREATE_DEFERRED_CONTEXT 27
+#define VIEW_GET_RESOURCE 7
+#define RESOURCE_GET_TYPE 7
 #define COM_ADD_REF 1
 
 #define DXGI_PRESENT_TEST 1u
@@ -282,11 +288,16 @@ static void dx_capture(void *swapchain) {
 }
 
 static void dx_verts_present(void *swapchain);
+static void dx_depth_present(void);
+static void dx_hook_scene(void *device, void *immediate);
 
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
         return;
     count_present();
+    if ((gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done) &&
+        (gDx.context || dx_bind(swapchain)))
+        dx_depth_present();
     if (__atomic_load_n(&gVerts.pending, __ATOMIC_ACQUIRE) != gVerts.done)
         dx_verts_present(swapchain);
     if (!(flags & DXGI_PRESENT_TEST) && gCap.wanted && gCap.path_set)
@@ -621,6 +632,8 @@ static void install_dx11(void) {
     }
     if (ok && device)
         dx_hook_create(*(void ***)device);
+    if (ok && device && context)
+        dx_hook_scene(device, context);
     RELEASE(swapchain);
     if (context)
         RELEASE(context);
@@ -632,4 +645,188 @@ static void install_dx11(void) {
     CloseHandle(CreateThread(0, 0, dx_reader_thread, 0, 0, 0));
     log_line(gDx.present1 ? "capture: D3D11 Present and Present1 hooked" : "capture: D3D11 Present hooked");
     cap_fail("D3D11: waiting for the game's present");
+}
+
+// Scene depth: the game copies its scene depth (R24G8 / R32G8X24 typeless with stencil, bound as depth-stencil; shadow
+// maps have no stencil) mid-frame, CopySubresourceRegion on the immediate context under DXVK (call probe
+// 2026-11-27: twice a frame, scratchrendertarget_*_14). While armed every such copy is followed by one
+// into a staging texture on the same context, so a deferred context runs it in order with the game's; the GPU's last
+// one (the most finished depth) is what stays, as on Vulkan.
+#define D3D11_BIND_DEPTH_STENCIL 64u
+#define DX_DEPTH_GIVE_UP 120  // presents armed without a scene depth copy
+
+static struct {
+    void **vtables[2];  // immediate, deferred (0 when they share one)
+    void *copy_region[2], *copy[2], *clear_rtv[2];
+    void *staging;
+    u32 width, height, format, mips;
+    u64 armed_at;
+} gDxD;
+
+typedef void(__stdcall *DxCopyRegion)(void *, void *, u32, u32, u32, u32, void *, u32, const struct Box *);
+typedef void(__stdcall *DxCopy)(void *, void *, void *);
+typedef void(__stdcall *DxClearView)(void *, void *, const float *);
+
+static int dx_class(void *context) {
+    return gDxD.vtables[1] && *(void ***)context == gDxD.vtables[1];
+}
+
+static int dx_texture(void *resource, struct TextureDesc *desc) {
+    u32 type = 0;
+    if (!resource)
+        return 0;
+    ((void(__stdcall *)(void *, u32 *))VT(resource, RESOURCE_GET_TYPE))(resource, &type);
+    if (type != 3)  // D3D11_RESOURCE_DIMENSION_TEXTURE2D
+        return 0;
+    ((void(__stdcall *)(void *, struct TextureDesc *))VT(resource, TEXTURE2D_GET_DESC))(resource, desc);
+    return 1;
+}
+
+static int dx_scene_depth(void *resource, struct TextureDesc *desc) {
+    return dx_texture(resource, desc) && (desc->bind & D3D11_BIND_DEPTH_STENCIL) && desc->samples == 1 &&
+           desc->array == 1 && (desc->format == 44 || desc->format == 45 || desc->format == 19 || desc->format == 20);
+}
+
+// Game threads: after a copy out of a resource, while a snapshot is armed.
+static void dx_depth_copied(void *context, void *source) {
+    u32 state = gDepth.state;
+    if (state != 1 && !(state == 2 && gCap.presents == gDepth.recorded_at))
+        return;
+    struct TextureDesc desc;
+    if (!dx_scene_depth(source, &desc))
+        return;
+    if (state == 1) {
+        if (!gDxD.staging || desc.width != gDxD.width || desc.height != gDxD.height || desc.format != gDxD.format ||
+            desc.mips != gDxD.mips) {
+            if (gDxD.staging)
+                RELEASE(gDxD.staging);
+            struct TextureDesc staging = desc;
+            staging.usage = D3D11_USAGE_STAGING;
+            staging.bind = staging.misc = 0;
+            staging.cpu_access = D3D11_CPU_ACCESS_READ;
+            gDxD.staging = 0;
+            if (((HRESULT(__stdcall *)(void *, const struct TextureDesc *, const void *, void **))VT(
+                    gDx.device, DEVICE_CREATE_TEXTURE2D))(gDx.device, &staging, 0, &gDxD.staging) < 0) {
+                gDxD.staging = 0;
+                return depth_fail("could not create the D3D11 depth readback texture");
+            }
+            gDxD.width = desc.width;
+            gDxD.height = desc.height;
+            gDxD.format = desc.format;
+            gDxD.mips = desc.mips;
+        }
+        u32 expected = 1;
+        if (!__atomic_compare_exchange_n(&gDepth.state, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+        gDepth.recorded_at = gCap.presents;
+        gDepth.width = desc.width;
+        gDepth.height = desc.height;
+        gDepth.format = desc.format == 19 || desc.format == 20 ? 130 : 129;  // Vulkan's D32_SFLOAT_S8 / D24_UNORM_S8
+        gDepth.applied_seq = gStatus.applied_seq;
+        gDepth.step_done = gTime.step_done;
+        gDepth.views = gStatus.views;
+    } else if (desc.width != gDxD.width || desc.height != gDxD.height || desc.format != gDxD.format) {
+        return;
+    }
+    ((DxCopy)gDxD.copy[dx_class(context)])(context, gDxD.staging, source);
+}
+
+static void __stdcall dx_copy_region_hook(void *context, void *target, u32 sub, u32 x, u32 y, u32 z, void *source,
+                                          u32 source_sub, const struct Box *box) {
+    ((DxCopyRegion)gDxD.copy_region[dx_class(context)])(context, target, sub, x, y, z, source, source_sub, box);
+    if (gDepth.state == 1 || gDepth.state == 2)
+        dx_depth_copied(context, source);
+}
+
+static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
+    ((DxCopy)gDxD.copy[dx_class(context)])(context, target, source);
+    if ((gDepth.state == 1 || gDepth.state == 2) && target != gDxD.staging)
+        dx_depth_copied(context, source);
+}
+
+// Render thread, in the present: arm a requested snapshot, publish a recorded one once its frame has run.
+static void dx_depth_present(void) {
+    if (gDepth.state == 0 && gDepth.request != gDepth.done) {
+        if (!gCap.path_set)
+            return depth_fail("no shared file path yet");
+        if (!gDxD.vtables[0])
+            return depth_fail("the D3D11 copy hooks are not installed");
+        gDxD.armed_at = gCap.presents;
+        gDepth.state = 1;
+    } else if (gDepth.state == 1 && gCap.presents > gDxD.armed_at + DX_DEPTH_GIVE_UP) {
+        u32 expected = 1;
+        if (__atomic_compare_exchange_n(&gDepth.state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            depth_fail("the game copied no scene depth");
+    } else if (gDepth.state == 2 && gCap.presents >= gDepth.recorded_at + 2) {
+        struct MappedSubresource mapped;
+        if (((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
+                gDx.context, CONTEXT_MAP))(gDx.context, gDxD.staging, 0, D3D11_MAP_READ, 0, &mapped) < 0)
+            return depth_fail("could not map the D3D11 depth readback texture");
+        publish_depth(mapped.data, mapped.row_pitch, gDxD.format == 19 || gDxD.format == 20 ? 8 : 4);
+        ((void(__stdcall *)(void *, void *, u32))VT(gDx.context, CONTEXT_UNMAP))(gDx.context, gDxD.staging, 0);
+    }
+}
+
+// Forced scene clear: the scene pass binds the scene depth and 2+ colour targets, the HDR scene colour
+// (R16G16B16A16) first, and clears that once a frame (probe: 5 targets, ClearRenderTargetView right after binding).
+static int dx_scene_colour(void *context, void *view) {
+    void *targets[8] = {0}, *depth = 0;
+    ((void(__stdcall *)(void *, u32, void **, void **))VT(context, CONTEXT_OM_GET_RENDER_TARGETS))(context, 8, targets,
+                                                                                                  &depth);
+    u32 count = 0;
+    for (int i = 0; i < 8; i++)
+        count += targets[i] != 0;
+    int hit = depth && count >= 2 && targets[0] == view;
+    if (hit) {
+        void *resource = 0;
+        struct TextureDesc desc;
+        ((void(__stdcall *)(void *, void **))VT(view, VIEW_GET_RESOURCE))(view, &resource);
+        hit = dx_texture(resource, &desc) && desc.format >= 9 && desc.format <= 14;
+        if (resource)
+            RELEASE(resource);
+    }
+    for (int i = 0; i < 8; i++)
+        if (targets[i])
+            RELEASE(targets[i]);
+    if (depth)
+        RELEASE(depth);
+    return hit;
+}
+
+static void __stdcall dx_clear_rtv_hook(void *context, void *view, const float *color) {
+    float forced[4];
+    if (gClear.enabled && view && dx_scene_colour(context, view)) {
+        for (int i = 0; i < 4; i++)
+            forced[i] = gClear.color[i];
+        color = forced;
+        __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
+    }
+    ((DxClearView)gDxD.clear_rtv[dx_class(context)])(context, view, color);
+}
+
+static void dx_hook_scene(void *device, void *immediate) {
+    void *deferred = 0;
+    ((HRESULT(__stdcall *)(void *, u32, void **))VT(device, DEVICE_CREATE_DEFERRED_CONTEXT))(device, 0, &deferred);
+    void **classes[2] = {*(void ***)immediate, deferred ? *(void ***)deferred : 0};
+    if (classes[1] == classes[0])
+        classes[1] = 0;
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+        if (!classes[i])
+            continue;
+        ok &= swap_vtable_entry(&classes[i][CONTEXT_COPY_SUBRESOURCE_REGION], (void *)dx_copy_region_hook,
+                                &gDxD.copy_region[i]);
+        ok &= swap_vtable_entry(&classes[i][CONTEXT_COPY_RESOURCE], (void *)dx_copy_hook, &gDxD.copy[i]);
+        ok &= swap_vtable_entry(&classes[i][CONTEXT_CLEAR_RENDER_TARGET_VIEW], (void *)dx_clear_rtv_hook,
+                                &gDxD.clear_rtv[i]);
+    }
+    if (deferred)
+        RELEASE(deferred);
+    if (!ok)
+        return log_line("capture: D3D11 copy/clear hooks failed");
+    gDxD.vtables[1] = classes[1];
+    __atomic_store_n(&gDxD.vtables[0], classes[0], __ATOMIC_RELEASE);
+    gClear.state = 1;
+    log_line(classes[1] ? "capture: D3D11 depth and clear hooks installed (immediate, deferred)"
+                        : "capture: D3D11 depth and clear hooks installed");
 }

@@ -2052,8 +2052,6 @@ static DWORD WINAPI net_thread(void *arg) {
                 if (gDepth.state == 3)
                     gDepth.state = 0;
                 gDepth.request = request;
-                if (gCap.backend == 2)
-                    depth_fail("no game depth with the D3D11 renderer yet");
             }
             depth_status();
             sendto(s, (const char *)&gDepthStatus, sizeof(gDepthStatus), 0, &from, from_len);
