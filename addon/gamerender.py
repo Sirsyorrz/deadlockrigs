@@ -1344,6 +1344,15 @@ def frames_path(port=BRIDGE_PORT):
     return f'/dev/shm/dlr-frames-{port}'  # the same tmpfs in Steam's containers (game and Blender) and the host
 
 
+_logged = set()
+
+
+def _log_once(text):
+    if text not in _logged:
+        _logged.add(text)
+        gamelaunch.log(text)
+
+
 def verts_path(port=BRIDGE_PORT):
     if sys.platform == 'win32':
         return os.path.join(tempfile.gettempdir(), f'dlr-verts-{port}')
@@ -1997,7 +2006,8 @@ class Link:
             except OSError as error:
                 status = f'no status ({error})'
         gamelaunch.log(f'connected: {sys.platform}, Blender {bpy.app.version_string}, bridge '
-                       f'{"yes: " + status if self.bridge else "no"}, frames {frames}'
+                       f'{"yes: " + status if self.bridge else "no"}, frames {frames}, '
+                       f'live vertices {"on" if self.verts else "off"}'
                        + (f' (bridge frames failed: {self.frames_error})' if self.frames_error else ''))
         if self.frames_error and game_dir():
             gamelaunch.log('bridge log:\n' + gamelaunch.bridge_log(game_dir()).strip())
@@ -2634,9 +2644,13 @@ class Link:
         """Shape keys moved or the mesh was edited without changing its topology: the new vertices go into the model
         the game has loaded, no export. True when that is done (or nothing changed), False when it needs one.
         wait (renders): a model still loading is waited for rather than drawn as it was."""
-        if mesh.rebuild or mesh.layout is None or self.verts is None:
-            return False
         keys = _shape_key_values(obj, depsgraph)
+        if mesh.rebuild or mesh.layout is None or self.verts is None:
+            if keys != mesh.keys:
+                # rig-driven keys never mark the mesh edited (_edited_meshes): without live vertices only an
+                # export shows them
+                mesh.changed_at = mesh.changed_at or now
+            return False
         if mesh.changed_at is None and keys == mesh.keys:
             return True
         while mesh.handle is None:
@@ -2650,6 +2664,8 @@ class Link:
             if mesh.handle is None:
                 # not drawn yet (a model loads ~1 s after its entity), else it never will be: export afresh
                 if time.time() - mesh.exported_at > LIVE_FIND_FOR:
+                    _log_once(f'live vertices: {obj.name} not found in the game ({mesh.layout.size} bytes), '
+                              'exporting instead')
                     mesh.rebuild = True
                     mesh.changed_at = mesh.changed_at or now
                     return False
@@ -2676,6 +2692,7 @@ class Link:
             gone = set(self.verts.upload([(mesh.handle, data) for mesh, data in pending]))
         except OSError as error:
             self.error = f'vertices: {error}'
+            _log_once(self.error)
             gone = {mesh.handle for mesh, _ in pending}
         for mesh, data in pending:
             if mesh.handle in gone:
