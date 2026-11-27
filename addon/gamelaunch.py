@@ -393,6 +393,9 @@ class Session:
                 '-w', str(w), '-h', str(h)]
         if self.map_name != 'dl_hideout':
             args += ['+map', self.map_name]
+        # D3D11 everywhere (DXVK under Proton): Windows' default, and the capture whose hooks are the same on both
+        if '-vulkan' not in self.extra:
+            args.append('-dx11')
         return args + self.extra
 
     def setup_commands(self):
