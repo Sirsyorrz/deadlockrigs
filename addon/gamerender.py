@@ -947,6 +947,8 @@ class GameMesh:
         # key values they were made with
         self.layout = layout
         self.handle = None
+        self.twins = ()  # more buffers holding the same vertices (written too: which one the game draws is unknown)
+        self.checked = False  # a write was read back once (logged)
         self.current = layout.rows.tobytes() if layout is not None else b''
         self.keys = None
         self.stale = frozenset()  # buffers of its size from before the export: not this model's
@@ -1401,21 +1403,26 @@ class VertexChannel:
         return struct.unpack_from(f'<{2 * found}Q', data, 12)[0::2]
 
     def find(self, size, expect, skip=()):
-        """The vertex buffer of exactly `size` bytes holding `expect` (checked at its start, middle and end), or
-        None. skip: buffers that were there before the model was exported (an earlier model with the same
-        vertices, which the game keeps loaded but no longer draws)."""
+        """(the vertex buffers of exactly `size` bytes holding `expect`, checked at their start, middle and end;
+        how many buffers have that size). skip: buffers that were there before the model was exported (an earlier
+        model with the same vertices, which the game keeps loaded but no longer draws)."""
         handles = [h for h in self.buffers(size) if h not in skip]
         part = min(1024, len(expect))
         checks = sorted({0, (len(expect) - part) // 2, len(expect) - part})
+        found = []
         for handle in handles:
             for at in checks:
-                reply = self._ask(struct.pack('<IQII', 3, handle, at, part))
-                state, length = struct.unpack_from('<II', reply, 4)
-                if state != 0 or reply[12:12 + length] != expect[at:at + part]:
+                if self.read(handle, at, part) != expect[at:at + part]:
                     break
             else:
-                return handle
-        return None
+                found.append(handle)
+        return found, len(handles)
+
+    def read(self, handle, at, length):
+        """Bytes of a buffer as the GPU has them (after earlier writes), or None."""
+        reply = self._ask(struct.pack('<IQII', 3, handle, at, length))
+        state, got = struct.unpack_from('<II', reply, 4)
+        return reply[12:12 + got] if state == 0 else None
 
     def _reserve(self, size):
         if self.map is not None and size <= self.size:
@@ -2629,7 +2636,7 @@ class Link:
             mesh.keys = _shape_key_values(orig, depsgraph)
             live = self.live_models.get(model)
             if live is not None:
-                mesh.handle, mesh.current = live
+                mesh.handle, mesh.twins, mesh.current = live
                 mesh.keys = None  # written afresh from the mesh as it is now
             if old is not None and old.model == model:
                 mesh.stale = old.stale  # the same model again: the game still has it loaded
@@ -2662,9 +2669,13 @@ class Link:
             return True
         while mesh.handle is None:
             try:
-                mesh.handle = self.verts.find(mesh.layout.size, mesh.current, mesh.stale)
+                found, sized = self.verts.find(mesh.layout.size, mesh.current, mesh.stale)
             except OSError:
-                mesh.handle = None
+                found, sized = [], 0
+            if found:
+                mesh.handle, mesh.twins = found[0], tuple(found[1:])
+                _log_once(f'live vertices: {obj.name}: {len(found)} of {sized} new buffers of '
+                          f'{mesh.layout.size} bytes hold its vertices')
             if mesh.handle is None and wait and time.time() - mesh.exported_at < LIVE_FIND_FOR:
                 time.sleep(0.1)
                 continue
@@ -2696,18 +2707,40 @@ class Link:
         if not pending:
             return
         try:
-            gone = set(self.verts.upload([(mesh.handle, data) for mesh, data in pending]))
+            gone = set(self.verts.upload([(handle, data) for mesh, data in pending
+                                          for handle in (mesh.handle,) + mesh.twins]))
         except OSError as error:
             self.error = f'vertices: {error}'
             _log_once(self.error)
             gone = {mesh.handle for mesh, _ in pending}
         for mesh, data in pending:
+            mesh.twins = tuple(h for h in mesh.twins if h not in gone)
             if mesh.handle in gone:
                 mesh.handle = None  # moved by the allocator (or failed): found again by its bytes next time
                 mesh.keys = None
             else:
+                if not mesh.checked:
+                    mesh.checked = True
+                    self._check_write(mesh, data)
                 mesh.current = data
-            self.live_models[mesh.model] = (mesh.handle, mesh.current)
+            self.live_models[mesh.model] = (mesh.handle, mesh.twins, mesh.current)
+
+    def _check_write(self, mesh, data):
+        """Log whether a mesh's first live write reads back from the game (bug reports: a write that lands but
+        doesn't show means the game draws from another copy of the vertices)."""
+        at = next((i for i in range(0, min(len(data), len(mesh.current)), 4096)
+                   if data[i:i + 4096] != mesh.current[i:i + 4096]), None)
+        if at is None:
+            return
+        at = next(i for i in range(at, at + 4096) if data[i] != mesh.current[i])
+        at = max(0, min(at, len(data) - 256))
+        try:
+            backs = [self.verts.read(h, at, 256) for h in (mesh.handle,) + mesh.twins]
+        except OSError as error:
+            backs = [str(error)]
+        states = ['new' if b == data[at:at + 256] else 'old' if b == mesh.current[at:at + 256]
+                  else 'unreadable' if b is None else 'other' for b in backs]
+        _log_once(f'live vertices: {os.path.basename(mesh.model)} first write reads back {", ".join(states)}')
 
     def sync_puppets(self, depsgraph, mesh_settle=MESH_SETTLE):
         """Every visible Deadlock rig in the scene is posed in the game (rigs taken out stay out)."""
