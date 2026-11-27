@@ -5263,6 +5263,7 @@ class DLR_PT_game(bpy.types.Panel):
     bl_category = 'Deadlock Rigs'
     bl_label = 'Game'
     bl_parent_id = 'DLR_PT_main'
+    bl_order = 2
 
     def draw(self, context):
         col = self.layout.column()

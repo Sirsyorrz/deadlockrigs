@@ -683,13 +683,24 @@ class DLR_PT_main(bpy.types.Panel):
     bl_label = 'Deadlock Rigs'
 
     def draw(self, context):
-        layout = self.layout
-        sc = context.scene
         newest = available_update(context)
         if newest:
-            box = layout.box()
+            box = self.layout.box()
             uitext.label(context, box, f'Update {newest} available', icon='INFO', boxed=1)
             uitext.label(context, box, 'Edit > Preferences > Get Extensions', boxed=1)
+
+
+class DLR_PT_rigs(bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Deadlock Rigs'
+    bl_label = 'Rigs'
+    bl_parent_id = 'DLR_PT_main'
+    bl_order = 0
+
+    def draw(self, context):
+        layout = self.layout
+        sc = context.scene
         col = layout.column(align=True)
         col.prop(sc, 'dlr_hero', text='')
         busy = _job is not None and not _job.done
@@ -745,6 +756,7 @@ class DLR_PT_map(bpy.types.Panel):
     bl_category = 'Deadlock Rigs'
     bl_label = 'Map'
     bl_parent_id = 'DLR_PT_main'
+    bl_order = 1
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
@@ -791,7 +803,7 @@ def map_items(self, context):
 
 
 CLASSES = (DLR_Preferences, DLR_OT_build, DLR_OT_cancel, DLR_OT_open, DLR_OT_append_map, DLR_OT_show_log,
-           DLR_OT_open_folder, DLR_PT_main, DLR_PT_map)
+           DLR_OT_open_folder, DLR_PT_main, DLR_PT_rigs, DLR_PT_map)
 
 
 SUBMODULES = (crop, textures, riglight, particles, effects, npcs, ziplines, gamerender, replay, modelbrowser)
