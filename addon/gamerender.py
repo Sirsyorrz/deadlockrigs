@@ -4752,6 +4752,12 @@ class DLR_OT_game_start(bpy.types.Operator):
         ('1440', '2560 x 1440', ''),
         ('1080', '1920 x 1080', 'Lightest on the viewport'),
     ))
+    mods: bpy.props.EnumProperty(name='Game Files', default='DEFAULT', items=(
+        ('DEFAULT', 'Default Game', "The game as Valve ships it: the mods in Deadlock's addons folders are left out "
+                                    'for the session'),
+        ('MODS', 'With Mods', "Your installed mods stay on (Deadlock's addons folders), so modded heroes, maps and "
+                              'effects show as in your game'),
+    ))
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
@@ -4767,6 +4773,7 @@ class DLR_OT_game_start(bpy.types.Operator):
         if screen and height > screen[1]:
             height = screen[1]
         session = gamelaunch.Session(game, PORT, map_name=self.map, size=(height * 16 // 9, height),
+                                     mods=self.mods == 'MODS',
                                      borderless=bool(screen) and height >= screen[1], precache=sorted(set(rig_models()) | set(scene_prop_models())))
         try:
             session.start()
