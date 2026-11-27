@@ -2106,7 +2106,12 @@ class Link:
         slot = self._free_slot()
         if slot is None:
             raise ValueError(f'all {self.pose_slots} pose slots are in use')
-        entity = self._spawn(model)
+        try:
+            entity = self._spawn(model)
+        except TimeoutError:
+            # prop_dynamic_create silently makes nothing for some precached models (Lady Geist on Windows,
+            # breakables); prop_dynamic_override takes them. No origin: it lands where prop_dynamic_create puts it.
+            entity = self._spawn(model, override=True)
         bound = self.poses.pose(slot, model, entity=entity, active=False)
         end = time.time() + 2.0
         while bound is not None and not bound['count'] and self.client_side and time.time() < end:
@@ -2178,6 +2183,8 @@ class Link:
                 raise NotNearYet(model)
             raise TimeoutError(f'the game is slow to create {os.path.basename(model)}: it is added if it shows up '
                                'in the next minute')
+        if name and any(n == name for _, _, n in self.find_entities(name, 0.4)):
+            raise TimeoutError(f'the game made {model} but the bridge does not see it')
         raise TimeoutError(f'the game did not spawn {model}')
 
     def spawn_origin(self, obj):
