@@ -12,8 +12,8 @@ import threading
 import bpy
 from bpy.app.handlers import persistent
 
-from . import (crop, effects, gamerender, look, modelbrowser, npcs, particles, replay, riglight, textures, uitext,
-               ziplines)
+from . import (crop, effects, gamerender, logexport, look, modelbrowser, npcs, particles, replay, riglight, textures,
+               uitext, ziplines)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -279,6 +279,8 @@ class DLR_Preferences(bpy.types.AddonPreferences):
         col.prop(self, 'exports')
         col.prop(self, 'keep_build_files')
         uitext.label(context, col, f'Build files: {work_dir(context)}', icon='INFO')
+        col.separator()
+        col.operator('dlr.export_logs', icon='EXPORT')
 
 
 # ---------------------------------------------------------------- the build job
@@ -869,7 +871,7 @@ def map_items(self, context):
 
 
 CLASSES = (DLR_Preferences, DLR_OT_build, DLR_OT_cancel, DLR_OT_open, DLR_OT_append_map, DLR_OT_show_log,
-           DLR_OT_open_folder, DLR_PT_main, DLR_PT_rigs, DLR_PT_map)
+           DLR_OT_open_folder, DLR_PT_main, DLR_PT_rigs, DLR_PT_map, logexport.DLR_OT_export_logs)
 
 
 SUBMODULES = (crop, textures, riglight, particles, effects, npcs, ziplines, gamerender, replay, modelbrowser)
