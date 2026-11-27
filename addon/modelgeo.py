@@ -236,7 +236,7 @@ def triangles(model, game):
         path = _cache_file(model)
         geometry = _load(path, stamp)
         if geometry is False:
-            s2v = _addon().tools_module('pipeline').find_s2v(cache=_addon().user_dir('s2v'), download=False)
+            s2v = _addon().tools_module('pipeline').find_s2v(cache=_addon().user_dir('s2v'), fetch=False)
             if s2v is None:
                 return None
             geometry = _export(s2v, vpk, model)
