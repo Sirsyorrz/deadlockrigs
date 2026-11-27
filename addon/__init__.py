@@ -134,7 +134,8 @@ _rig_state = {}
 
 
 def rig_state(slug, context):
-    """'missing', 'current', or 'old' (built by an earlier add-on, or this hero's rig data changed since)."""
+    """'missing', 'current', 'mods' (built with other mods than the hero's Include Mods setting gives now), or
+    'old' (built by an earlier add-on, or this hero's rig data changed since)."""
     path = rig_path(slug, context)
     if path not in _rig_state:
         if not os.path.exists(path):
@@ -143,11 +144,58 @@ def rig_state(slug, context):
             try:
                 with open(path[:-len('.blend')] + '.json', encoding='utf-8') as f:
                     built = json.load(f)
-                state = 'current' if built == tools_module('hero').Hero(slug).rig_stamp() else 'old'
+                want = tools_module('hero').Hero(slug).rig_stamp(mods_fingerprint(slug, context))
+                if built == want:
+                    state = 'current'
+                elif {k: v for k, v in built.items() if k != 'mods'} == {k: v for k, v in want.items() if k != 'mods'}:
+                    state = 'mods'
+                else:
+                    state = 'old'
             except (OSError, ValueError):
                 state = 'old'
         _rig_state[path] = state
     return _rig_state[path]
+
+
+_hero_mods = {}
+
+
+def game_pak(context):
+    given = prefs(context).deadlock_dir
+    return tools_module('pipeline').find_pak(bpy.path.abspath(given) if given else None)
+
+
+def hero_mods(slug, context):
+    """The installed mods with files in this hero's model folders, highest priority first ([] when the game isn't
+    found). Cached: cleared after builds and on file load."""
+    if slug not in _hero_mods:
+        try:
+            _hero_mods[slug] = tools_module('mods').touching(game_pak(context), tools_module('hero').Hero(slug).models)
+        except Exception:
+            _hero_mods[slug] = []
+    return _hero_mods[slug]
+
+
+def mods_on(slug, context):
+    return bool(slug) and slug in prefs(context).mod_heroes.split(',')
+
+
+def mods_fingerprint(slug, context):
+    """What a build of this hero with its current Include Mods setting depends on (pipeline.py --mods)."""
+    if not mods_on(slug, context) or not hero_mods(slug, context):
+        return []
+    return tools_module('mods').fingerprint(game_pak(context), hero_mods(slug, context))
+
+
+def _get_hero_mods(scene):
+    return mods_on(scene.dlr_hero, bpy.context)
+
+
+def _set_hero_mods(scene, value):
+    p = prefs()
+    slugs = [s for s in p.mod_heroes.split(',') if s and s != scene.dlr_hero]
+    p.mod_heroes = ','.join(slugs + ([scene.dlr_hero] if value else []))
+    _rig_state.clear()
 
 
 def tools_module(name):
@@ -217,6 +265,9 @@ class DLR_Preferences(bpy.types.AddonPreferences):
         name='Include Mods', default=True, update=lambda self, context: _map_state.clear(),
         description="Build maps with the mods in Deadlock's addons folders (such as replaced posters and signs), "
                     "as the game shows them. Off: the map as Valve ships it")
+    mod_heroes: bpy.props.StringProperty(
+        name='Heroes built with mods', default='', options={'HIDDEN'},
+        description="Comma-separated slugs whose rigs are built with the mods in Deadlock's addons folders")
     keep_build_files: bpy.props.BoolProperty(
         name='Keep build files', default=False,
         description='Keep the extracted game files and intermediate data (for reporting problems)')
@@ -355,6 +406,7 @@ def tick():
         return 0.25
     _map_state.clear()
     _rig_state.clear()
+    _hero_mods.clear()
     if _job.quiet:
         if _job.ok and _queue:
             start(bpy.context, *_queue.pop(0), quiet=True)
@@ -391,6 +443,8 @@ def start(context, slug, kind, quiet=False):
         cmd.append('--exports')
     if kind == 'MAP' and not p.map_mods:
         cmd.append('--no-mods')
+    if kind in ('RIG', 'ANIMS') and mods_on(slug, context):
+        cmd.append('--mods')
     if p.keep_build_files:
         cmd.append('--keep')
     env = dict(os.environ)
@@ -446,6 +500,7 @@ def pick_open_hero(scene):
 @persistent
 def on_load(_dummy):
     global _idle_on_load
+    _hero_mods.clear()
     if has_rigs():
         pick_open_hero(bpy.context.scene)
         ui = register_rig_ui()
@@ -707,19 +762,30 @@ class DLR_PT_rigs(bpy.types.Panel):
         row = col.row(align=True)
         row.enabled = not busy
         rig = rig_state(sc.dlr_hero, context)
-        row.operator('dlr.build', text='Rebuild Rig' if rig == 'old' else 'Build Rig',
+        row.operator('dlr.build', text='Rebuild Rig' if rig in ('old', 'mods') else 'Build Rig',
                      icon='ARMATURE_DATA').kind = 'RIG'
         row.prop(sc, 'dlr_after', text='')
         sub = col.row()
         sub.enabled = not busy
         sub.operator('dlr.build', text='Export Animations', icon='ACTION').kind = 'ANIMS'
         col.prop(sc, 'dlr_idle_pose')
+        found = hero_mods(sc.dlr_hero, context)
+        if found:
+            row = col.row()
+            row.enabled = not busy
+            row.prop(sc, 'dlr_hero_mods')
+            if sc.dlr_hero_mods:
+                game = os.path.dirname(os.path.dirname(os.path.dirname(found[0])))
+                names = ', '.join(os.path.relpath(v, game).replace(os.sep, '/') for v in found)
+                uitext.label(context, col, f'Mods: {names}', icon='INFO')
 
         if _job is not None and _job.kind != 'MAP' and not _job.quiet and _job.slug == sc.dlr_hero:
             draw_job(layout, context, hero_name(_job.slug))
 
         if rig == 'old':
             uitext.label(context, layout, 'Built by an older add-on, rebuild', icon='ERROR')
+        elif rig == 'mods':
+            uitext.label(context, layout, 'Built with other mods, rebuild', icon='ERROR')
         if rig != 'missing':
             row = uitext.buttons(context, layout, 'Open Rig', 'Append to Scene', align=True)
             row.operator('dlr.open', text='Open Rig', icon='FILE_FOLDER').append = False
@@ -849,6 +915,10 @@ def _register():
         name='Start in Idle Pose', default=False,
         description="Open or append the hero standing as in the game's idle (the pose its weapon hold comes from) "
                     "instead of the rest pose. The rig panel's Idle Pose button does the same later")
+    bpy.types.Scene.dlr_hero_mods = bpy.props.BoolProperty(
+        name='Include Mods', get=_get_hero_mods, set=_set_hero_mods,
+        description="Build this hero from your installed mods (Deadlock's addons folders) as the game shows it: "
+                    'replaced textures, materials or model. Off: the hero as Valve ships it. Remembered per hero')
     bpy.app.handlers.load_post.append(on_load)
     for m in SUBMODULES:
         m.register()
@@ -869,5 +939,6 @@ def _unregister_own():
     del bpy.types.Scene.dlr_map
     del bpy.types.Scene.dlr_after
     del bpy.types.Scene.dlr_idle_pose
+    del bpy.types.Scene.dlr_hero_mods
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

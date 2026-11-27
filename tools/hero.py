@@ -74,12 +74,21 @@ class Hero:
     def rig_stamp_file(self):
         return os.path.join(self.out, f'{self.slug}_rig.json')
 
-    def rig_stamp(self):
+    @property
+    def models(self):
+        """The game models the rig is built from: the hero's and its extra models."""
+        return [self.model] + [cfg['model'] for _key, cfg, _glb in self.extra_models]
+
+    def rig_stamp(self, mods=None):
+        """mods: mods.fingerprint of the mods the rig was built with, so a changed or removed mod shows as old."""
         data = hashlib.sha1(json.dumps(self.cfg, sort_keys=True).encode())
         for path in (self.rigdata, os.path.join(FACES, f'{self.slug}.json')):
             if os.path.exists(path):
                 data.update(open(path, 'rb').read())
-        return {'builder': RIG_BUILDER, 'data': data.hexdigest()[:16]}
+        stamp = {'builder': RIG_BUILDER, 'data': data.hexdigest()[:16]}
+        if mods:
+            stamp['mods'] = mods
+        return stamp
 
     @property
     def anims_blend(self):

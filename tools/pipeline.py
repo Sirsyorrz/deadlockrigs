@@ -19,6 +19,7 @@ Source2Viewer-CLI (--s2v, $S2V; downloaded once otherwise).
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -34,10 +35,11 @@ import zipfile
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TOOLS)
 if __package__:
-    from . import hero as hero_mod, s2v_compat
+    from . import hero as hero_mod, mods, s2v_compat
 else:
     sys.path.insert(0, TOOLS)
     import hero as hero_mod
+    import mods
     import s2v_compat
 
 # 21.1 is the first release that decompiles the vmdl's cloth chains and capsules (before it, a pinned master build)
@@ -244,6 +246,8 @@ class Builder:
         self._s2v = args.s2v
         self._pak = args.pak
         self.python = args.python or sys.executable
+        self.hero_mods = getattr(args, 'mods', False)
+        self.from_mods = []
         if args.work:
             os.environ['DLRIG_WORK'] = os.path.abspath(args.work)
         if args.out:
@@ -349,11 +353,34 @@ class Builder:
     def python_script(self, h, script, *args):
         self.run([self.python, os.path.join(TOOLS, script), *args], h)
 
-    def s2v_export(self, h, out_dir, *flags, stdout_file=None):
-        cmd = [self.s2v, '-i', self.pak, '-f', h.model + '_c']
+    def s2v_files(self, h, files, out_dir, *flags, stdout_file=None):
+        """Source2Viewer on game files (paths with _c). From mods: the files are taken as the game loads them
+        (first mounted vpk that has them) into a vpk of their own, opened with the game's gameinfo.gi, so what they
+        load (materials, textures, meshes) comes through the same search paths as in game, mods first. Opening
+        pak01_dir.vpk itself would read all of that from pak01, which Source2Viewer searches before anything else."""
+        if self.from_mods:
+            src = h.path('modsrc')
+            vpk = os.path.join(src, hashlib.sha1('\n'.join(sorted(files)).encode()).hexdigest()[:12] + '_dir.vpk')
+            if not os.path.exists(vpk):
+                os.makedirs(src, exist_ok=True)
+                found = {}
+                for f in files:
+                    data, _vpk = mods.find(self.pak, f)
+                    if data is not None:
+                        found[f] = data
+                mods.write(vpk, found)
+            # in a subfolder, where Source2Viewer doesn't find it by itself next to the vpk
+            gameinfo = mods.write_gameinfo(self.pak, os.path.join(src, 'game', 'gameinfo.gi'))
+            cmd = [self.s2v, '-i', vpk, '--game', gameinfo]
+        else:
+            cmd = [self.s2v, '-i', self.pak]
+        cmd += ['-f', ','.join(files)]
         if out_dir:
             cmd += ['-o', out_dir]
         self.run(cmd + list(flags), h, show=False, stdout_file=stdout_file)
+
+    def s2v_export(self, h, out_dir, *flags, stdout_file=None):
+        self.s2v_files(h, [h.model + '_c'], out_dir, *flags, stdout_file=stdout_file)
 
     # ------------------------------------------------------------ steps
 
@@ -374,13 +401,11 @@ class Builder:
         s2v_compat.strip_materials(h.raw_glb)
         vmat = h.cfg.get('material')
         if vmat and not os.path.exists(h.path('raw', vmat)):
-            self.run([self.s2v, '-i', self.pak, '-f', vmat + '_c', '-o', h.path('raw'), '-d'], h, show=False)
+            self.s2v_files(h, [vmat + '_c'], h.path('raw'), '-d')
         for _key, cfg, glb in h.extra_models:
             if not os.path.exists(glb):
-                cmd = [self.s2v, '-i', self.pak, '-f', cfg['model'] + '_c', '-o', h.path('raw'),
-                       '--gltf_export_format', 'glb', '--gltf_export_materials', '--gltf_textures_adapt',
-                       '--gltf_export_extras']
-                self.run(cmd, h, show=False)
+                self.s2v_files(h, [cfg['model'] + '_c'], h.path('raw'), '--gltf_export_format', 'glb',
+                               '--gltf_export_materials', '--gltf_textures_adapt', '--gltf_export_extras')
             if os.path.exists(glb):
                 s2v_compat.strip_materials(glb)
         self.motion_textures(h)
@@ -400,8 +425,7 @@ class Builder:
         paths.discard(None)
         missing = sorted(p for p in paths if not os.path.exists(h.path('raw', os.path.splitext(p)[0] + '.png')))
         if missing:
-            self.run([self.s2v, '-i', self.pak, '-f', ','.join(p + '_c' for p in missing), '-o', h.path('raw'),
-                      '-d', '-q'], h, show=False)
+            self.s2v_files(h, [p + '_c' for p in missing], h.path('raw'), '-d', '-q')
 
     def data(self, h):
         os.makedirs(h.data, exist_ok=True)
@@ -443,7 +467,7 @@ class Builder:
         if not os.path.exists(h.rig_blend):
             raise BuildError('rig.py wrote no ' + h.rig_blend)
         with open(h.rig_stamp_file, 'w', encoding='utf-8') as f:
-            json.dump(h.rig_stamp(), f)
+            json.dump(h.rig_stamp(mods.fingerprint(self.pak, self.from_mods)), f)
         if not self.keep:
             for f in glob.glob(os.path.join(h.out, '*.blend1')):
                 os.remove(f)
@@ -457,7 +481,7 @@ class Builder:
         for key, glb in h.extra_clips:
             if not os.path.exists(glb):
                 model = next(cfg['model'] for k, cfg, _g in h.extra_models if k == key)
-                self.run([self.s2v, '-i', self.pak, '-f', model + '_c', '-o', h.path('anim'), *flags], h, show=False)
+                self.s2v_files(h, [model + '_c'], h.path('anim'), *flags)
             if not os.path.exists(glb):
                 raise BuildError('Source2Viewer wrote no ' + glb)
 
@@ -499,11 +523,30 @@ class Builder:
     def clean(self, h):
         shutil.rmtree(h.dir, ignore_errors=True)
 
+    def check_source(self, h):
+        """Drops files kept from a build with other mods (or none), which the steps would otherwise reuse."""
+        shutil.rmtree(h.path('modsrc'), ignore_errors=True)
+        source = mods.fingerprint(self.pak, self.from_mods)
+        path = h.path('source.json')
+        try:
+            before = json.load(open(path, encoding='utf-8'))
+        except (OSError, ValueError):
+            before = []
+        if before != source:
+            for d in ('raw', 'dec', 'anim', 'data', 'build'):
+                shutil.rmtree(h.path(d), ignore_errors=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(source, f)
+        for vpk in self.from_mods:
+            log('  with mod ' + os.path.relpath(vpk, os.path.dirname(os.path.dirname(self.pak))))
+
     def build(self, slug, steps):
         h = hero_mod.Hero(slug)
         os.makedirs(h.dir, exist_ok=True)
         open(os.path.join(h.dir, 'build.log'), 'w').close()
         log(f'== {h.name} ({h.model}): {" ".join(steps)}')
+        self.from_mods = mods.touching(self.pak, h.models) if self.hero_mods else []
+        self.check_source(h)
         for i, step in enumerate(steps):
             self.begin_step(i, len(steps), step)
             getattr(self, step)(h)
@@ -523,6 +566,8 @@ def main(argv=None):
     ap.add_argument('--out', help='finished files go in <out>/<hero>/ (default: heroes/<hero>/out/)')
     ap.add_argument('--exports', action='store_true', help='also write the model as .glb and .fbx')
     ap.add_argument('--keep', action='store_true', help='keep intermediate files')
+    ap.add_argument('--mods', action='store_true',
+                    help="build from the hero as the game shows it with the mods in Deadlock's addons folders")
     ap.add_argument('--backup', action='store_true', help='rename an existing rig to <hero>_rig.old.blend')
     ap.add_argument('--list', action='store_true', help='print the heroes as json and exit')
     args = ap.parse_args(argv)
