@@ -1739,22 +1739,36 @@ class DLRIG_PT_ik(bpy.types.Panel):
     def poll(cls, context):
         return bool(ik_props(rig(context)))
 
+    def draw_header(self, context):
+        self.layout.prop(context.scene, 'dlrig_ik_selected', text='', icon='RESTRICT_SELECT_OFF')
+
     def draw(self, context):
         ob = rig(context)
         layout = self.layout
-        for limb in limb_list(ob):
-            if not rider_of(limb, ob):
-                ik_options(layout, ob, limb)
-        if any(foot_names(ob, 'leg', s) for s in 'LR'):
+        limbs = [lb for lb in limb_list(ob) if not rider_of(lb, ob)]
+        sides = {(lb, s) for lb in limbs for s in 'LR'}
+        if context.scene.dlrig_ik_selected:
+            sides = {t for t in sides if any(ob.pose.bones[n].select for n in limb_bones(ob, *t)
+                                             if n in ob.pose.bones)}
+            if not sides:
+                layout.label(text='Select a limb bone', icon='INFO')
+                return
+        for limb in limbs:
+            ik_options(layout, ob, limb, only={s for lb, s in sides if lb == limb})
+        if any(foot_names(ob, 'leg', s) and ('leg', s) in sides for s in 'LR'):
             col = layout.column(align=True)
             col.prop(ob, '["foot_roll_break"]', text='Foot roll break')
             col.label(text='Heel arc: X rolls, Y banks, Z swivels', icon='INFO')
             col.label(text='Ankle ring turns the foot alone', icon='INFO')
 
 
-def ik_options(layout, ob, limb, label=None, sliders=True):
+def limb_bones(ob, limb, s):
+    return limb_names(limb, s)[:5] + tweak_names(limb, s) + foot_names(ob, limb, s)
+
+
+def ik_options(layout, ob, limb, label=None, sliders=True, only='LR'):
     for s, side in (('L', 'Left'), ('R', 'Right')):
-        if f'ik_{limb}_{s}' not in ob:
+        if f'ik_{limb}_{s}' not in ob or s not in only:
             continue
         col = layout.box().column(align=True) if sliders else layout.column(align=True)
         col.label(text=f'{side} {(label or limb).replace("_", " ")}')
@@ -2149,6 +2163,8 @@ def register():
     S.dlrig_phys_collide = P.BoolProperty(name='Collide with body', default=True)
     S.dlrig_phys_loop = P.BoolProperty(name='Looping animation', default=False,
                                         description='Simulate the range twice so the end flows into the start')
+    S.dlrig_ik_selected = P.BoolProperty(name='Selected Only', default=False,
+                                          description='Only show the limbs that have a selected bone')
     S.dlrig_in_place = P.BoolProperty(name='Stay in Place', default=False,
                                        description='Load clips without their forward/sideways travel (runs, dashes): '
                                                    'the body still bobs, jumps still rise')
