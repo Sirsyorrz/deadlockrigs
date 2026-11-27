@@ -197,6 +197,7 @@ static void dx_advance(void) {
 }
 
 static void dx_hook_create(void **vtable);
+static void dx_hook_scene(void *device, void *immediate, int probe);
 
 // The game's device and immediate context, from the swapchain being presented. 0: none.
 static int dx_bind(void *swapchain) {
@@ -215,6 +216,7 @@ static int dx_bind(void *swapchain) {
             cap_fail("no D3D11 immediate context");
             return 0;
         }
+        dx_hook_scene(device, gDx.context, 0);
     } else {
         RELEASE(device);
     }
@@ -289,7 +291,6 @@ static void dx_capture(void *swapchain) {
 
 static void dx_verts_present(void *swapchain);
 static void dx_depth_present(void);
-static void dx_hook_scene(void *device, void *immediate);
 
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
@@ -633,7 +634,7 @@ static void install_dx11(void) {
     if (ok && device)
         dx_hook_create(*(void ***)device);
     if (ok && device && context)
-        dx_hook_scene(device, context);
+        dx_hook_scene(device, context, 1);
     RELEASE(swapchain);
     if (context)
         RELEASE(context);
@@ -655,20 +656,38 @@ static void install_dx11(void) {
 #define D3D11_BIND_DEPTH_STENCIL 64u
 #define DX_DEPTH_GIVE_UP 120  // presents armed without a scene depth copy
 
+#define DX_CONTEXT_CLASSES 6
+
+static void dx_log_counts(const char *a, u32 x, const char *b, u32 y, const char *c, u32 z);
+
+// Hooked context classes and their originals. The probe device's immediate and deferred classes are hooked at load;
+// the game's own device can have other ones (native d3d11.dll picks the class by device flags and layers, DXVK has
+// one of each), so its immediate context and a deferred context of it are checked once it presents.
+struct DxContextClass {
+    void **vtable;
+    void *copy_region, *copy, *clear_rtv;
+};
+
 static struct {
-    void **vtables[2];  // immediate, deferred (0 when they share one)
-    void *copy_region[2], *copy[2], *clear_rtv[2];
+    struct DxContextClass classes[DX_CONTEXT_CLASSES];
+    volatile u32 count;
     void *staging;
     u32 width, height, format, mips;
     u64 armed_at;
+    volatile u32 copies, depth_copies;  // seen while armed, for the give-up log line
 } gDxD;
 
 typedef void(__stdcall *DxCopyRegion)(void *, void *, u32, u32, u32, u32, void *, u32, const struct Box *);
 typedef void(__stdcall *DxCopy)(void *, void *, void *);
 typedef void(__stdcall *DxClearView)(void *, void *, const float *);
 
-static int dx_class(void *context) {
-    return gDxD.vtables[1] && *(void ***)context == gDxD.vtables[1];
+static const struct DxContextClass *dx_class(void *context) {
+    void **vtable = *(void ***)context;
+    u32 count = __atomic_load_n(&gDxD.count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < count; i++)
+        if (gDxD.classes[i].vtable == vtable)
+            return &gDxD.classes[i];
+    return &gDxD.classes[0];
 }
 
 static int dx_texture(void *resource, struct TextureDesc *desc) {
@@ -693,9 +712,12 @@ static void dx_depth_copied(void *context, void *source) {
     if (state != 1 && !(state == 2 && gCap.presents == gDepth.recorded_at))
         return;
     struct TextureDesc desc;
+    if (state == 1)
+        __atomic_fetch_add(&gDxD.copies, 1, __ATOMIC_RELAXED);
     if (!dx_scene_depth(source, &desc))
         return;
     if (state == 1) {
+        __atomic_fetch_add(&gDxD.depth_copies, 1, __ATOMIC_RELAXED);
         if (!gDxD.staging || desc.width != gDxD.width || desc.height != gDxD.height || desc.format != gDxD.format ||
             desc.mips != gDxD.mips) {
             if (gDxD.staging)
@@ -728,18 +750,18 @@ static void dx_depth_copied(void *context, void *source) {
     } else if (desc.width != gDxD.width || desc.height != gDxD.height || desc.format != gDxD.format) {
         return;
     }
-    ((DxCopy)gDxD.copy[dx_class(context)])(context, gDxD.staging, source);
+    ((DxCopy)dx_class(context)->copy)(context, gDxD.staging, source);
 }
 
 static void __stdcall dx_copy_region_hook(void *context, void *target, u32 sub, u32 x, u32 y, u32 z, void *source,
                                           u32 source_sub, const struct Box *box) {
-    ((DxCopyRegion)gDxD.copy_region[dx_class(context)])(context, target, sub, x, y, z, source, source_sub, box);
+    ((DxCopyRegion)dx_class(context)->copy_region)(context, target, sub, x, y, z, source, source_sub, box);
     if (gDepth.state == 1 || gDepth.state == 2)
         dx_depth_copied(context, source);
 }
 
 static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
-    ((DxCopy)gDxD.copy[dx_class(context)])(context, target, source);
+    ((DxCopy)dx_class(context)->copy)(context, target, source);
     if ((gDepth.state == 1 || gDepth.state == 2) && target != gDxD.staging)
         dx_depth_copied(context, source);
 }
@@ -749,14 +771,18 @@ static void dx_depth_present(void) {
     if (gDepth.state == 0 && gDepth.request != gDepth.done) {
         if (!gCap.path_set)
             return depth_fail("no shared file path yet");
-        if (!gDxD.vtables[0])
+        if (!__atomic_load_n(&gDxD.count, __ATOMIC_ACQUIRE))
             return depth_fail("the D3D11 copy hooks are not installed");
         gDxD.armed_at = gCap.presents;
+        gDxD.copies = gDxD.depth_copies = 0;
         gDepth.state = 1;
     } else if (gDepth.state == 1 && gCap.presents > gDxD.armed_at + DX_DEPTH_GIVE_UP) {
         u32 expected = 1;
-        if (__atomic_compare_exchange_n(&gDepth.state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(&gDepth.state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            dx_log_counts("depth: gave up, copies seen ", gDxD.copies, ", from depth-stencil ", gDxD.depth_copies,
+                          ", context classes hooked ", gDxD.count);
             depth_fail("the game copied no scene depth");
+        }
     } else if (gDepth.state == 2 && gCap.presents >= gDepth.recorded_at + 2) {
         struct MappedSubresource mapped;
         if (((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
@@ -801,32 +827,71 @@ static void __stdcall dx_clear_rtv_hook(void *context, void *view, const float *
         color = forced;
         __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
     }
-    ((DxClearView)gDxD.clear_rtv[dx_class(context)])(context, view, color);
+    ((DxClearView)dx_class(context)->clear_rtv)(context, view, color);
 }
 
-static void dx_hook_scene(void *device, void *immediate) {
+static void dx_log_counts(const char *a, u32 x, const char *b, u32 y, const char *c, u32 z) {
+    char line[160];
+    u64 n = 0;
+    const char *parts[3] = {a, b, c};
+    u32 values[3] = {x, y, z};
+    for (int p = 0; p < 3; p++) {
+        for (const char *t = parts[p]; *t && n < sizeof(line) - 12; t++)
+            line[n++] = *t;
+        char digits[11];
+        int d = 0;
+        do
+            digits[d++] = (char)('0' + values[p] % 10);
+        while ((values[p] /= 10) && d < 10);
+        while (d)
+            line[n++] = digits[--d];
+    }
+    line[n] = 0;
+    log_line(line);
+}
+
+// 1: hooked now, 0: already hooked or no room, -1: the swap failed.
+static int dx_hook_context_class(void **vtable) {
+    u32 count = gDxD.count;
+    for (u32 i = 0; i < count; i++)
+        if (gDxD.classes[i].vtable == vtable)
+            return 0;
+    if (count >= DX_CONTEXT_CLASSES || vtable[CONTEXT_COPY_SUBRESOURCE_REGION] == (void *)dx_copy_region_hook)
+        return 0;
+    // Originals are published before the swaps, so a hook running on another thread always finds its class.
+    struct DxContextClass *entry = &gDxD.classes[count];
+    entry->vtable = vtable;
+    entry->copy_region = vtable[CONTEXT_COPY_SUBRESOURCE_REGION];
+    entry->copy = vtable[CONTEXT_COPY_RESOURCE];
+    entry->clear_rtv = vtable[CONTEXT_CLEAR_RENDER_TARGET_VIEW];
+    __atomic_store_n(&gDxD.count, count + 1, __ATOMIC_RELEASE);
+    void *unused;
+    int ok = swap_vtable_entry(&vtable[CONTEXT_COPY_SUBRESOURCE_REGION], (void *)dx_copy_region_hook, &unused);
+    ok &= swap_vtable_entry(&vtable[CONTEXT_COPY_RESOURCE], (void *)dx_copy_hook, &unused);
+    ok &= swap_vtable_entry(&vtable[CONTEXT_CLEAR_RENDER_TARGET_VIEW], (void *)dx_clear_rtv_hook, &unused);
+    return ok ? 1 : -1;
+}
+
+// probe: the throwaway device at load; otherwise the game's own, from its first present.
+static void dx_hook_scene(void *device, void *immediate, int probe) {
+    if (!probe && !gDxD.count)
+        return;  // the probe's hooks failed already: no depth or clear on this renderer
     void *deferred = 0;
     ((HRESULT(__stdcall *)(void *, u32, void **))VT(device, DEVICE_CREATE_DEFERRED_CONTEXT))(device, 0, &deferred);
-    void **classes[2] = {*(void ***)immediate, deferred ? *(void ***)deferred : 0};
-    if (classes[1] == classes[0])
-        classes[1] = 0;
-    int ok = 1;
-    for (int i = 0; i < 2; i++) {
-        if (!classes[i])
-            continue;
-        ok &= swap_vtable_entry(&classes[i][CONTEXT_COPY_SUBRESOURCE_REGION], (void *)dx_copy_region_hook,
-                                &gDxD.copy_region[i]);
-        ok &= swap_vtable_entry(&classes[i][CONTEXT_COPY_RESOURCE], (void *)dx_copy_hook, &gDxD.copy[i]);
-        ok &= swap_vtable_entry(&classes[i][CONTEXT_CLEAR_RENDER_TARGET_VIEW], (void *)dx_clear_rtv_hook,
-                                &gDxD.clear_rtv[i]);
-    }
+    int a = dx_hook_context_class(*(void ***)immediate);
+    int b = deferred ? dx_hook_context_class(*(void ***)deferred) : 0;
     if (deferred)
         RELEASE(deferred);
-    if (!ok)
-        return log_line("capture: D3D11 copy/clear hooks failed");
-    gDxD.vtables[1] = classes[1];
-    __atomic_store_n(&gDxD.vtables[0], classes[0], __ATOMIC_RELEASE);
+    if (a < 0 || b < 0)
+        return log_line(probe ? "capture: D3D11 copy/clear hooks failed"
+                              : "capture: D3D11 copy/clear hooks failed on the game's context class");
     gClear.state = 1;
-    log_line(classes[1] ? "capture: D3D11 depth and clear hooks installed (immediate, deferred)"
-                        : "capture: D3D11 depth and clear hooks installed");
+    if (probe)
+        log_line(b ? "capture: D3D11 depth and clear hooks installed (immediate, deferred)"
+                   : "capture: D3D11 depth and clear hooks installed");
+    else if (a || b)
+        dx_log_counts("capture: the game's device has its own context classes: immediate ", (u32)a, ", deferred ",
+                      (u32)b, ", hooked ", gDxD.count);
+    else
+        log_line("capture: the game's context classes are the probe's");
 }
