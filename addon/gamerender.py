@@ -4707,7 +4707,35 @@ def _poll_frames_once():
     if changed:
         for area in areas:
             area.tag_redraw()
+    if lk and lk.running and bpy.context.scene.render.engine != ENGINE_ID:
+        _follow_view_away(lk)
     return 1 / 60 if stream else 0.03
+
+
+def _follow_view_away(lk):
+    """Under another render engine the game camera keeps following the biggest perspective 3D viewport, so the
+    game is already there when the viewport goes back to Deadlock (game)."""
+    best = None
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas if window.screen else ():
+            if area.type != 'VIEW_3D':
+                continue
+            rv3d = area.spaces.active.region_3d
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if rv3d is None or region is None or not rv3d.is_perspective:
+                continue
+            if best is None or region.width * region.height > best[0]:
+                best = (region.width * region.height, rv3d)
+    if best is None:
+        return
+    rv3d = best[1]
+    if lk.stream:
+        w, h = lk.stream.size
+        aspect = w / h
+    else:
+        img = bpy.data.images.get(FRAME)
+        aspect = img.size[0] / img.size[1] if img and img.size[1] else 16 / 9
+    lk.want(game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, aspect, lk.min_vfov, bool(lk.bridge)))
 
 
 def jump_viewports(context, pos, pitch, yaw):
@@ -5631,6 +5659,8 @@ def register():
         handlers.append(_render_finished)
     bpy.app.handlers.depsgraph_update_post.append(_mark_mesh_edits)
     bpy.app.handlers.frame_change_post.append(_mark_frame_meshes)
+    bpy.app.handlers.depsgraph_update_post.append(_sync_away)
+    bpy.app.handlers.frame_change_post.append(_sync_away)
 
 
 @atexit.register
@@ -5713,6 +5743,20 @@ def _mark_frame_meshes(_scene, _depsgraph):
 
 
 @bpy.app.handlers.persistent
+def _sync_away(scene, depsgraph):
+    """Under another render engine nothing calls view_update: rigs, props, meshes and lights are sent from here, so
+    the game matches the scene when the viewport goes back to Deadlock (game)."""
+    lk = _link
+    if (lk is None or not lk.running or scene.render.engine == ENGINE_ID or lk.render_shown is not None
+            or bpy.app.is_job_running('RENDER')):
+        return
+    try:
+        lk.sync_puppets(depsgraph)
+    except (OSError, ValueError, TimeoutError) as error:
+        lk.error = f'pose: {error}'
+
+
+@bpy.app.handlers.persistent
 def _render_finished(*_args):
     if _link:
         hid = _link.render_shown is not None and (_link.puppets or _link.props or _link.lights)
@@ -5743,6 +5787,9 @@ def unregister():
         bpy.app.handlers.depsgraph_update_post.remove(_mark_mesh_edits)
     if _mark_frame_meshes in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(_mark_frame_meshes)
+    for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.frame_change_post):
+        if _sync_away in handlers:
+            handlers.remove(_sync_away)
     if _link:
         _link.stop()
         _link = None
