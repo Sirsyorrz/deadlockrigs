@@ -47,10 +47,10 @@
                     {"half": [0, 0, -12], "n": [0, 0, 1], "soft": 5}]}
  },
  "hold": "seam",
- "tongue": {"tip": -84, "root": -70, "top": -28, "width": 22, "height": 5, "gap": 0.3, "lift": -24, "reach": 25, "droop": 6,
+ "tongue": {"tip": -84, "root": -70, "top": -28, "width": 28, "height": 6, "gap": 0.3, "lift": -26, "reach": 25, "droop": 11, "spread": 0.9,
             "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight"]},
  "bag": {"region": {"box": [0, -78, -26], "size": [26, 12, 10], "soft": 0.05}, "inner": 0.5, "deep": 2, "spread": 15,
-         "dark": {"all": [{"piece": "skin"}, {"box": [0, -74, -26], "size": [22, 10, 10], "soft": 0.1}, {"half": [0, -83, 0], "n": [0, 1, 0], "soft": 1}]}},
+         "dark": {"all": [{"piece": "skin"}, {"box": [0, -74, -26], "size": [22, 10, 10], "soft": 0.1}, {"half": [0, -85.5, 0], "n": [0, 1, 0], "soft": 1}]}},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0, -15, 20], "axis": [1, 0, 0], "deg": 13}, {"move": "jaw", "by": [0, -7, 0]}],
   "mouthClose": [{"turn": "jaw", "about": [0, -15, 20], "axis": [1, 0, 0], "deg": -6}, {"move": "jaw", "by": [0, 3, 0]}],

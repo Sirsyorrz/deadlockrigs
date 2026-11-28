@@ -664,7 +664,7 @@ class Face:
         droop = cfg.get('droop', 6) / 1000 * np.clip(1 - uu / 0.35, 0, 1) ** 2
         thin = -0.25 * (co[:, 2] - ring_z)
         # a followed tongueOut (the head's own key opens the jaw a little) carries the tongue with the floor too
-        out['tongueOut'] = out['tongueOut'] + np.stack([-0.1 * (co[:, 0] - o[0]) * lead, -cfg['reach'] / 1000 * slide,
+        out['tongueOut'] = out['tongueOut'] + np.stack([cfg.get('spread', -0.1) * (co[:, 0] - o[0]) * lead, -cfg['reach'] / 1000 * slide,
                                                         (lift + thin) * slide - droop], 1)
         # rig.py peaks it at tongueOut 0.5: the tip reaches lip height before it slides through the lower lip
         # "hold": share of the half-way slide and droop held back, for teeth the tip must clear before it drops
