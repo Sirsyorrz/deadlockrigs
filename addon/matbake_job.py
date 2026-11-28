@@ -155,6 +155,9 @@ def main():
     scene.render.bake.margin_type = 'EXTEND'
     image = bpy.data.images.new('dlr_bake', size, size, float_buffer=True, is_data=True)
     covered = bake(obj, material, 'cover', image)[..., :1] > 0.5
+    if not covered.any():
+        # faces with no uv area (generated tongues: every uv at 0,0) would bake to black
+        raise RuntimeError('the faces cover no texels of the uv map')
     for channel in [c for c in CHANNELS if c != 'cover'] + ['normal']:
         px = bake(obj, material, channel, image)
         if channel == 'transparency':
