@@ -630,6 +630,12 @@ class Evaluator:
     def _rgb(self, node, out, groups):
         return _const(list(out.default_value)[:3], 'c')
 
+    def _ambient_occlusion(self, node, out, groups):
+        # unoccluded: the game shades its own occlusion
+        if out.name == 'AO':
+            return _const(1.0, 'f')
+        return self._input(node, 'Color', groups)
+
     def _value(self, node, out, groups):
         return _const(out.default_value, 'f')
 
