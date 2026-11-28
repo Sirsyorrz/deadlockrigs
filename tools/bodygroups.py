@@ -31,6 +31,31 @@ def body_groups(vmdl_text):
     return out
 
 
+def card_faces(o, spec):
+    """Polygon indices of the loose pieces in spec["mats"] whose every vertex is inside spec["box"]."""
+    mats = {i for i, m in enumerate(o.data.materials) if m and m.name in spec['mats']}
+    polys = [p for p in o.data.polygons if p.material_index in mats]
+    parent = {}
+
+    def find(v):
+        while parent.setdefault(v, v) != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for p in polys:
+        root = find(p.vertices[0])
+        for v in p.vertices[1:]:
+            parent[find(v)] = root
+    lo, hi = spec['box']
+    mw = o.matrix_world
+    outside = set()
+    for v in parent:
+        co = mw @ o.data.vertices[v].co
+        if not all(lo[i] <= co[i] <= hi[i] for i in range(3)):
+            outside.add(find(v))
+    return {p.index for p in polys if find(p.vertices[0]) not in outside}
+
+
 def keep_faces(o, keep):
     """Deletes the faces keep(face) rejects, and the vertices left with none."""
     import bmesh
@@ -50,7 +75,9 @@ def split_meshes(hero):
     after their heroes.json "split" key; build.py and dump.py split the same way, so vertex order matches.
     A split is a list of materials, or {"mats": [...], "bones": [...]} for a head that shares the body's material
     (Infernus'): the faces whose every vertex is mostly weighted to those bones or below them; "mesh" picks the
-    mesh by name when several share the material; "near" + "r" keeps only the faces around a point."""
+    mesh by name when several share the material; "near" + "r" keeps only the faces around a point; "cards":
+    {"mats": [...], "box": [min, max]} (world m) also takes the whole loose pieces of those materials lying inside the
+    box (Silver's brow and lash cards, which share the hair's material)."""
     import bpy
     for name, spec in hero.cfg.get('split', {}).items():
         mats = spec if isinstance(spec, list) else spec['mats']
@@ -79,9 +106,12 @@ def split_meshes(hero):
             near, reach = Vector(spec['near']), spec['r']
             mw = src.matrix_world
 
+        cards = card_faces(src, spec['cards']) if isinstance(spec, dict) and 'cards' in spec else set()
+
         def mine(f):
-            return (f.material_index in idx and (inside is None or all(inside[v.index] for v in f.verts))
-                    and (near is None or (mw @ f.calc_center_median() - near).length < reach))
+            return f.index in cards or (
+                f.material_index in idx and (inside is None or all(inside[v.index] for v in f.verts))
+                and (near is None or (mw @ f.calc_center_median() - near).length < reach))
         # the piece shows with its mesh's bodygroup choices (rig.py)
         part['split_from'] = src.name
         keep_faces(part, mine)

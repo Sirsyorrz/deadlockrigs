@@ -1197,15 +1197,35 @@
   "codename": "werewolf",
   "model": "models/heroes_wip/werewolf/werewolf.vmdl",
   "split": {
-   "Head": [
-    "werewolf_head",
-    "werewolf_eye",
-    "werewolf_teeth"
-   ]
+   "Head": {
+    "mats": [
+     "werewolf_head",
+     "werewolf_eye",
+     "werewolf_teeth"
+    ],
+    "cards": {
+     "mats": [
+      "werewolf_hair"
+     ],
+     "box": [
+      [
+       -0.092,
+       -0.13,
+       2.343
+      ],
+      [
+       0.092,
+       -0.06,
+       2.395
+      ]
+     ]
+    }
+   }
   },
   "face": {
    "part": "Head",
-   "mesh": "Head"
+   "mesh": "Head",
+   "builder": "handkeys.py"
   },
   "hold_arm": "root",
   "extra_models": {
