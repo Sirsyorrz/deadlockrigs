@@ -2970,6 +2970,7 @@ class Link:
     def _rig_drawn(self, arm):
         """The rig's own meshes are our models in the game, so its hero model is folded away."""
         if not rig_meshes_in_game(arm):
+            self._log_rig_meshes(arm, (), ('Rig meshes in game is off',), False)
             return False
         # every one the game should show, not just the ones exported: one that failed would leave a hole
         near = set(arm.children_recursive)
@@ -2977,7 +2978,19 @@ class Link:
             near.update(collection.all_objects)
         own = [obj.name for obj in near if obj.type in MESH_TYPES and obj.visible_get()
                and puppet_armature(obj) == arm and rig_own_mesh(obj, arm) and wants_game_mesh(obj)]
-        return bool(own) and all(name in self.props and self.props[name].puppet for name in own)
+        drawn = bool(own) and all(name in self.props and self.props[name].puppet for name in own)
+        self._log_rig_meshes(arm, near, own, drawn)
+        return drawn
+
+    def _log_rig_meshes(self, arm, near, own, drawn):
+        """game.log line when a rig's meshes change between drawn as our models and not (bug reports)."""
+        meshes = sorted(o.name for o in near if o.type in MESH_TYPES)
+        state = (drawn, tuple(own), tuple(n for n in own if n in self.props), tuple(n for n in own if n in self.meshes))
+        if getattr(self, 'rig_log', {}).get(arm.name) == state:
+            return
+        self.__dict__.setdefault('rig_log', {})[arm.name] = state
+        gamelaunch.log(f'rig meshes: {arm.name}: {"drawn" if drawn else "hero model"}; near {meshes}, wanted '
+                       f'{list(own)}, exported {list(state[3])}, spawned {list(state[2])}')
 
     def _send_pose(self, puppet, obj, hidden=()):
         """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
