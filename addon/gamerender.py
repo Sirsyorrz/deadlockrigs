@@ -205,9 +205,23 @@ WORLD_GROUPS = (
      ('citadel_powerup_spawn_enabled 0', 'citadel_pickup_spawner_enabled 0'),
      ('citadel_powerup_spawn_enabled 1', 'citadel_pickup_spawner_enabled 1')),
 )
+# The same groups by model path prefix, which the bridge hides (bones at scale 0) for as long as Blender is connected.
+# A demo has no server for ent_remove_all, and the client won't remove networked entities itself. Paths as seen in
+# a Midtown demo on client 6883 (trooper gibs and sinner's sacrifice pieces are client props under the same paths).
+WORLD_MODELS = {
+    'PATRONS': ('models/npc/patron_', 'models/npc/effigy_', 'models/npc/core_'),
+    'WALKERS': ('models/npc/boss_tier_02_',),
+    'GUARDIANS': ('models/npc/boss_tier_01_',),
+    'BASE_GUARDIANS': ('models/props_endgame/t3_watcher/', 'models/npc/boss_defense/'),
+    'MIDBOSS': ('models/npc/midboss/',),
+    'TROOPERS': ('models/npc_units/troopers/', 'models/npc/trooper_zipline_container/'),
+    'NEUTRALS': ('models/npc_units/neutral_', 'models/npc/neutral_drain_creature/'),
+    'SINNERS': ('models/props_gameplay/sinners_sacrifice_vault/',),
+}
 WORLD_STATIC = {'PATRONS', 'WALKERS', 'GUARDIANS', 'BASE_GUARDIANS', 'MIDBOSS', 'LABELS'}
 WORLD_DEFAULT_OFF = {'RIFT', 'LABELS'}
 WORLD_PURGE_EVERY = 3.0
+PIECES_EVERY = 0.5
 NPC_NUDGES = 8
 # Console camera (no bridge): the camera is the hero's own eye.
 SETUP = (
@@ -594,6 +608,13 @@ class PoseChannel:
 
     def client_remove(self, entity):
         self._client(2, entity, wait=False)
+
+    def hide_models(self, prefixes):
+        """Have the game draw no model whose path starts with one of `prefixes` (except ones a slot binds); an empty
+        list shows them again. Bridges without it don't answer (TimeoutError)."""
+        packet = b'DLRN' + struct.pack('<I', len(prefixes)) + b''.join(p.encode()[:63].ljust(64, b'\0')
+                                                                    for p in prefixes)
+        return struct.unpack_from('<I', self._exchange(packet), 4)[0]
 
     def client_move(self, entity, origin, angles):
         """Place a client-only entity: game units, angles pitch yaw roll. Lands on the next game frame."""
@@ -1870,6 +1891,7 @@ class Link:
         self.saved_cvars = {}  # RESTORED_CVARS as they were before the link changed them
         self.world_removed = set()  # static groups removed since the map loaded
         self.purged_at = 0.0
+        self.pieces_at = 0.0
 
     @property
     def min_vfov(self):
@@ -2920,6 +2942,7 @@ class Link:
             self._fold_hidden()
         except OSError as error:
             self.error = f'pose: {error}'
+        self.remove_pieces()
 
     def _sync_props(self, depsgraph):
         """Visible objects with a dlr_game_model are in the game; hidden ones, or ones whose model changed, leave it."""
@@ -3440,6 +3463,11 @@ class Link:
                 commands += on_commands
         self.world_off = off
         self.con.send(*commands)
+        if self.poses:
+            try:
+                self.poses.hide_models([p for gid in sorted(off) for p in WORLD_MODELS.get(gid, ())])
+            except OSError as error:
+                gamelaunch.log(f'hide models: {error}')
         # notarget keeps what is left from attacking the hidden hero, which follows the camera (not god: a god hero
         # pushed out of the play area is stuck). It only toggles; its reply says the new state.
         quiet = bool(off - WORLD_DEFAULT_OFF - {'BUFFS'})
@@ -3552,6 +3580,21 @@ class Link:
         if classes and self.con and self.con.alive:
             self.con.send(*(f'ent_remove_all {c}' for c in classes))
 
+    def remove_pieces(self):
+        """Pieces of dead troopers and broken sinner's sacrifices are client-only physics props: the bridge's bone
+        hiding doesn't reach them (no skeleton), so the hidden groups' ones are removed."""
+        prefixes = [p for gid in sorted(self.world_off) for p in WORLD_MODELS.get(gid, ())]
+        if not (prefixes and self.poses):
+            return
+        own = {p.entity for p in self.props.values()} | {p.entity for p in self.puppets.values()}
+        try:
+            for prefix in prefixes:
+                for entity in self.poses.entities(prefix) - own:
+                    if entity >= CLIENT_ONLY:
+                        self.poses.client_remove(entity)
+        except OSError:
+            pass
+
     def _keepalive(self):
         """The bridge gives the camera back to the game after 3 s without packets (Blender closed or crashed). Its
         own thread: a slow capture (a screenshot can take seconds) must not let the camera snap back meanwhile.
@@ -3568,6 +3611,9 @@ class Link:
             if self.world_off and time.time() - self.purged_at >= WORLD_PURGE_EVERY:
                 self.purged_at = time.time()
                 self._purge()
+            if self.client_side and time.time() - self.pieces_at >= PIECES_EVERY:
+                self.pieces_at = time.time()
+                self.remove_pieces()
             bridge = self.bridge
             if bridge and time.time() - last >= 1.0:
                 last = time.time()
