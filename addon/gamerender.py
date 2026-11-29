@@ -150,6 +150,9 @@ PROP_SETTLE = 0.15
 # A freshly spawned model (a re-exported Mesh in Game) is drawn ~1 s after its entity exists (model load).
 PROP_DRAW_IN = 1.0
 TOGGLE_SETTLE = 0.25  # an ent_fire TurnOff/TurnOn before a capture: seconds the running game gets to apply it
+# A render-hidden entity also goes this far down (game units) for the capture: TurnOff stops its particles emitting,
+# but live ones fade over their lifetime, and those riding its attachments go with it.
+HIDDEN_DROP = 8000.0
 MOTION_BLUR_STEPS = 8  # captures per blurred frame while EEVEE's Steps field is at its default 1
 CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or removal (a puppet's took ~7)
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
@@ -960,6 +963,10 @@ def _shape_key_values(obj, depsgraph):
     return values.tobytes()
 
 
+def dropped(pos):
+    return (pos[0], pos[1], pos[2] - HIDDEN_DROP)
+
+
 def scene_prop_models():
     return sorted({m for m in (prop_model(obj) for obj in bpy.data.objects) if m})
 
@@ -1010,8 +1017,11 @@ class GameProp:
         return self.puppet.slot if self.puppet else self.transform_slot
 
     def transform(self, obj, folded=False):
-        """The object's game world transform as one pose entry: pos xyz, uniform scale, quat xyzw. folded: scale 0."""
+        """The object's game world transform as one pose entry: pos xyz, uniform scale, quat xyzw. folded: scale 0,
+        HIDDEN_DROP down."""
         loc, rot, scale = (GAME_FROM_BLENDER @ self.world(obj) @ BLENDER_FROM_GAME).decompose()
+        if folded:
+            loc = dropped(loc)
         scale = 0.0 if folded else (scale.x + scale.y + scale.z) / 3
         return struct.pack('<8f', *loc, scale, rot.x, rot.y, rot.z, rot.w)
 
@@ -1031,9 +1041,12 @@ class GameProp:
         return (tuple(loc), (math.degrees(pitch), math.degrees(yaw), math.degrees(roll)),
                 (scale.x + scale.y + scale.z) / 3)
 
-    def commands(self, obj):
-        """Console commands that move the entity to the object (none when it hasn't moved)."""
+    def commands(self, obj, away=False):
+        """Console commands that move the entity to the object (none when it hasn't moved). away: HIDDEN_DROP below."""
         pos, angles, scale = placement = self.placement(obj)
+        if away:
+            pos = dropped(pos)
+            placement = pos, angles, scale
         old = self.sent
         out = []
         if old is None or math.dist(pos, old[0]) > 0.01:
@@ -2921,8 +2934,9 @@ class Link:
                 continue
             off = self._rig_drawn(arm) or puppet.render_hidden(self.render_hides)
             self._turn_off(puppet, off)
+            away = puppet.render_hidden(self.render_hides)
             hidden = range(len(puppet.bones)) if off else puppet.hidden_bones(depsgraph, self.render_hides)
-            arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden)
+            arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden, away)
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
             if obj is None:
@@ -2930,7 +2944,8 @@ class Link:
                 continue
             obj = obj.evaluated_get(depsgraph)
             off = self.render_hides(prop.obj_name)
-            # folding (bones, transform slot) is instant, but leaves the model's own particles (turret glow) drawn
+            # folding (bones, transform slot) is instant, but leaves the model's own particles (turret glow) drawn:
+            # TurnOff stops new ones and the move away takes the live ones out of the shot
             self._turn_off(prop, off)
             if prop.puppet:
                 arm = bpy.data.objects.get(prop.skin) if prop.skin else None
@@ -2938,7 +2953,7 @@ class Link:
                     self.remove_prop(prop)
                     continue
                 hidden = range(len(prop.puppet.bones)) if off else ()
-                arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj, hidden)
+                arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj, hidden, off)
                 continue
             if off and prop.transform_slot is None and prop.entity >= CLIENT_ONLY:
                 # no TurnOff without a server: the viewport spawns it again after the render
@@ -2954,7 +2969,7 @@ class Link:
                     self.demo_pulse()
                 commands = ()
             else:
-                commands = prop.commands(obj)
+                commands = prop.commands(obj, away=off)
             if commands:
                 self.con.send(*commands)
                 self.setpos_at = time.time()
@@ -3033,9 +3048,13 @@ class Link:
         gamelaunch.log(f'rig meshes: {arm.name}: {"drawn" if drawn else "hero model"}; near {meshes}, wanted '
                        f'{list(own)}, exported {list(state[3])}, spawned {list(state[2])}')
 
-    def _send_pose(self, puppet, obj, hidden=()):
-        """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet."""
+    def _send_pose(self, puppet, obj, hidden=(), away=False):
+        """Pose one puppet from an evaluated object; False while its entity hasn't reached the pose yet. away: folded
+        HIDDEN_DROP below it (particles on its attachments follow the posed bones)."""
         data, anchor = puppet.pose(obj, hidden)
+        if away:
+            anchor = dropped(anchor)
+            data = struct.pack('<3ff4f', *anchor, 0.0, 0.0, 0.0, 0.0, 1.0) * len(puppet.bones)
         client = puppet.entity >= CLIENT_ONLY
         if self.replay is not None and data != puppet.last:
             self.demo_pulse()
