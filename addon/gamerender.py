@@ -697,6 +697,7 @@ class Puppet:
         self.bodygroups = {}  # group -> choice last sent
         self.last = None  # the pose last sent: a paused replay is pulsed only when it changes
         self.turned_off = False
+        self.render_only = not arm.visible_get()  # spawned for a render of a rig hidden in the viewport
 
     def bodygroup_commands(self, obj):
         """ent_fire lines for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
@@ -854,7 +855,21 @@ def wants_game_mesh(obj, map_parts=None):
     if arm is None or not arm.get('dlrig') or not rig_own_mesh(obj, arm):
         return True
     # part toggles (weapon, bodygroup choices) hide a rig's meshes from the render only
-    return rig_meshes_in_game(arm) and arm.visible_get() and not obj.hide_render
+    return rig_meshes_in_game(arm) and kept(arm) and not obj.hide_render
+
+
+def shown(obj):
+    """The game draws it now: shown in the viewport or, during a render, in the render (which takes objects hidden
+    in the viewport too, as Blender's own engines do)."""
+    lk = _link
+    if lk is not None and lk.render_shown is not None:
+        return obj.name in lk.render_shown
+    return obj.visible_get()
+
+
+def kept(obj):
+    """Stays in the game: one the render leaves out is turned off for it, one only the render shows leaves after."""
+    return obj.visible_get() or shown(obj)
 
 
 def rig_mesh_owner(obj):
@@ -2396,7 +2411,7 @@ class Link:
                 continue
             late.next_check = now + 1.0
             obj = bpy.data.objects.get(obj_name)
-            if late.entity is not None and not (keep and obj is not None and obj.visible_get()
+            if late.entity is not None and not (keep and obj is not None and kept(obj)
                                                 and prop_model(obj) == late.what):
                 self.con.send(f'ent_remove {late.entity}')
                 del self.late[obj_name]
@@ -2433,7 +2448,7 @@ class Link:
                     del self.late[obj_name]
                 continue
             del self.late[obj_name]
-            taken = (keep and obj is not None and obj.visible_get() and obj_name not in self.props
+            taken = (keep and obj is not None and kept(obj) and obj_name not in self.props
                      and obj_name not in self.lights)
             if taken and late.kind == 'prop' and prop_model(obj) == late.what:
                 self._bind_prop(obj, late.what, new[-1])
@@ -2475,12 +2490,12 @@ class Link:
         render leaves out stays, turned off (_send_lights)."""
         for light in list(self.lights.values()):
             obj = bpy.data.objects.get(light.obj_name)
-            if obj is None or not wants_game_light(obj) or not obj.visible_get():
+            if obj is None or not wants_game_light(obj) or not kept(obj):
                 self.remove_light(light)
         for inst in depsgraph.objects:
             obj = inst.original
             if (obj.name in self.lights or obj.name in self.declined or not wants_game_light(obj)
-                    or not obj.visible_get() or self.render_hides(obj.name)):
+                    or not shown(obj)):
                 continue
             if obj.data.type not in GAME_LIGHT_TYPES:
                 self.declined.add(obj.name)
@@ -2620,7 +2635,7 @@ class Link:
             orig = obj.original
             # one waiting for the camera to come near (late) keeps its model, or the wait would be dropped
             if (obj.type not in MESH_TYPES or (orig.name in self.declined and orig.name not in self.late)
-                    or not orig.visible_get() or not wants_game_mesh(orig, map_parts)):
+                    or not shown(orig) or not wants_game_mesh(orig, map_parts)):
                 continue
             wanted.add(orig.name)
             mod = gamemodel.skin_modifier(orig, depsgraph.mode == 'RENDER')
@@ -2772,10 +2787,17 @@ class Link:
         self._sync_meshes(depsgraph, mesh_settle)
         if self.late:
             self._check_late(depsgraph)
+        for puppet in list(self.puppets.values()):
+            arm = bpy.data.objects.get(puppet.arm_name)
+            if puppet.render_only and arm is not None:
+                if arm.visible_get():
+                    puppet.render_only = False
+                elif not kept(arm):
+                    self.remove_puppet(puppet)
         for obj in depsgraph.objects:
             arm = obj.original
             if (obj.type != 'ARMATURE' or not arm.get('dlrig') or arm.name in self.puppets
-                    or arm.name in self.declined or not arm.visible_get()):
+                    or arm.name in self.declined or not kept(arm)):
                 continue
             try:
                 self.add_puppet(arm)
@@ -2856,12 +2878,12 @@ class Link:
         """Visible objects with a dlr_game_model are in the game; hidden ones, or ones whose model changed, leave it."""
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
-            if obj is None or prop_model(obj) != prop.model or not obj.visible_get():
+            if obj is None or prop_model(obj) != prop.model or not kept(obj):
                 self.remove_prop(prop)
         for inst in depsgraph.objects:
             obj = inst.original
             if (obj.name in self.props or obj.name in self.declined or not prop_model(obj)
-                    or not obj.visible_get() or self.render_hides(obj.name)):
+                    or not shown(obj)):
                 continue
             try:
                 self.add_prop(obj)
@@ -2995,7 +3017,7 @@ class Link:
         near = set(arm.children_recursive)
         for collection in arm.users_collection:
             near.update(collection.all_objects)
-        own = [obj.name for obj in near if obj.type in MESH_TYPES and obj.visible_get()
+        own = [obj.name for obj in near if obj.type in MESH_TYPES and shown(obj)
                and puppet_armature(obj) == arm and rig_own_mesh(obj, arm) and wants_game_mesh(obj)]
         drawn = bool(own) and all(name in self.props and self.props[name].puppet for name in own)
         self._log_rig_meshes(arm, near, own, drawn)
