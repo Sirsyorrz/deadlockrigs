@@ -1214,12 +1214,25 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
         digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
     bounds = live_bounds(pos) if skin is None and may_deform(obj) else None
+    pos = _stamp(pos, model_path)
     data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds, colors)
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
                               _vertex_rows(pos, frames, uv, skin_data, colors), _topology(lp), bounds,
                               frozenset(written), lp.weights, (lp.tangents, lp.bitangents),
                               key_region(obj, lp.verts, corners.loops[corner_of]) if skin else None)
+
+
+def _stamp(pos, model_path):
+    """pos with the low 8 mantissa bits of the first 4 x values set from model_path's hash (a few ulp, invisible).
+    Live vertices find a model's buffer by its bytes, so two copies of one mesh (two puppets of a hero) would
+    otherwise match each other's buffers and both draw whichever was written last."""
+    pos = np.array(pos, np.float32, order='C')
+    n = min(4, len(pos))
+    key = np.frombuffer(hashlib.sha1(model_path.encode()).digest()[:n], np.uint8).astype(np.uint32)
+    bits = pos[:n, 0].view(np.uint32)
+    pos[:n, 0] = ((bits & ~np.uint32(0xFF)) | key).view(np.float32)
+    return pos
 
 
 def may_deform(obj):
