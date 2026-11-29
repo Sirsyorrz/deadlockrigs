@@ -131,7 +131,7 @@ REPLAY_RUN_STEP = 1 / 30
 CUT_FRAMES = 2  # a capture skips this many frames after its camera (see capture_stream)
 PAWN_SLOT = 31  # holds the player's own hero folded away (the last slot of a version 1 bridge)
 STALE_RAGDOLLS = 8  # pose slots a replay may use folding away ragdolls left over from before a seek
-DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a changed pose
+DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a new client entity
 # A puppet's entity follows its pose (the game culls a model by its entity's bounds) once the pose has moved this
 # far, in game units.
 FOLLOW_DISTANCE = 16.0
@@ -707,7 +707,6 @@ class Puppet:
             self.bones.append((own_name, rest @ BLENDER_FROM_GAME @ bind))
         self.mesh_bones = _mesh_bones(arm, {name: i for i, name in enumerate(names)}) if bones else {}
         self.bodygroups = {}  # group -> choice last sent
-        self.last = None  # the pose last sent: a paused replay is pulsed only when it changes
         self.turned_off = False
         self.render_only = not arm.visible_get()  # spawned for a render of a rig hidden in the viewport
 
@@ -1854,7 +1853,7 @@ class Link:
         self.scene_clear_missing = False  # the bridge can't force the scene clear (no layer alpha pair)
         self.replay_rough = False  # the last seek skipped the preroll: the next full one goes back for it
         self.demo_paused = None  # the demo itself (demo_pause): a frozen clock alone still creeps on
-        self.demo_pulse_until = 0.0  # paused, but running a moment so a new pose gets drawn
+        self.demo_pulse_until = 0.0  # paused, but running a moment so a new entity gets drawn
         self.replay_playing = False  # the timeline plays: the demo runs on its own clock, Blender follows
         # The viewport shows no stream frame set up before this bridge view number: a seek replays the demo from
         # its last full packet and steps through the preroll, all drawn, and that is a jump back and forth.
@@ -2836,8 +2835,6 @@ class Link:
         """Heroes the Replay panel hides are folded away."""
         players = getattr(depsgraph.scene, 'dlr_replay_players', ())
         hidden = {p.entity for p in players if p.hide}
-        if hidden != set(self.replay_hidden):
-            self.demo_pulse()
         for entity in set(self.replay_hidden) - hidden:
             self.poses.pose(self.replay_hidden.pop(entity), '', entity=entity, active=False)
         for entity in hidden - set(self.replay_hidden):
@@ -2883,8 +2880,8 @@ class Link:
             self.demo_paused = paused
 
     def demo_pulse(self):
-        """A paused demo builds no bones, so a pose sent meanwhile isn't drawn: run it a few frames (on the frozen
-        clock: it moves on by well under a millisecond)."""
+        """A paused demo runs no interpolation passes, so a new client entity isn't drawn: run it a few frames (on
+        the frozen clock: it moves on by well under a millisecond). Poses and moves show while paused."""
         if self.demo_paused and self.con:
             if not self.demo_pulse_until:
                 self.con.send('demo_resume')
@@ -2978,7 +2975,6 @@ class Link:
                 move = prop.client_move(obj)
                 if move:
                     self.poses.client_move(prop.entity, *move)
-                    self.demo_pulse()
                 commands = ()
             else:
                 commands = prop.commands(obj, away=off)
@@ -3068,9 +3064,6 @@ class Link:
             anchor = dropped(anchor)
             data = struct.pack('<3ff4f', *anchor, 0.0, 0.0, 0.0, 0.0, 1.0) * len(puppet.bones)
         client = puppet.entity >= CLIENT_ONLY
-        if self.replay is not None and data != puppet.last:
-            self.demo_pulse()
-        puppet.last = data
         commands = () if client else puppet.bodygroup_commands(obj)
         if commands:
             self.con.send(*commands)
