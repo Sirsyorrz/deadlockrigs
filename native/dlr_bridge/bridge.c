@@ -1586,6 +1586,11 @@ static void create_entity(struct SpawnJob *job, uptr system) {
         job_note(job, "no such model");
         return;
     }
+    // Same for a particle system's effect: one the map doesn't list makes the entity but never a system (a
+    // missing file loads too, as an empty effect).
+    const char *effect = keyvalue(text, job->text_size, "effect_name");
+    if (effect && *effect)
+        resource_load(effect, 0, 0, 0);
     // In the map's spawn group, like the game's own client entities.
     u32 spawn_group = gSpawnFns.spawn_group(system);
     uptr entity = gSpawnFns.create(system, (i32)spawn_group, classname, 0, -1, -1, 0), identity = 0;
