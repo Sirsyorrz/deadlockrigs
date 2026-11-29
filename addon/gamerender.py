@@ -578,7 +578,7 @@ class PoseChannel:
                           'model': f[7].split(b'\0')[0].decode(errors='replace')})
         return {'tickcount': tickcount, 'curtime': curtime, 'pawns': pawns}
 
-    def _client(self, op, entity=0, classname='', body=b'', wait=True, timeout=15.0):
+    def _client(self, op, entity=0, classname='', body=b'', wait=True, timeout=15.0, message=False):
         self.client_request = (self.client_request + 1) & 0xffffffff
         request = self.client_request
         packet = _CLIENT_HEAD.pack(b'DLRK', request, op, entity, classname.encode()[:63]) + body[:2048]
@@ -593,7 +593,7 @@ class PoseChannel:
             if f is not None and f[1] == request and f[2] == 2:
                 if f[4] < 0:
                     raise ValueError(f[5].split(b'\0')[0].decode(errors='replace') or 'the game refused it')
-                return f[4]
+                return f[5] if message else f[4]
             if f is not None and not f[3] and f[2] != 1:
                 raise ConnectionError('this bridge cannot make client entities (game update?)')
             if time.time() > end:
@@ -608,6 +608,11 @@ class PoseChannel:
 
     def client_remove(self, entity):
         self._client(2, entity, wait=False)
+
+    def effect_age(self, entity):
+        """Seconds a client info_particle_system's effect has run by the game's particle clock (pre_sim_time
+        included). Bridges before it say "bad request" (ValueError)."""
+        return struct.unpack_from('<f', self._client(6, entity, timeout=1.0, message=True))[0]
 
     def hide_models(self, prefixes):
         """Have the game draw no model whose path starts with one of `prefixes` (except ones a slot binds); an empty
@@ -1233,6 +1238,8 @@ EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
 # Seconds a game effect's age may differ from the clip's when the timeline moves before it is fired again at the
 # clip's age (pre_sim_time): playback at speed stays well inside, a scrub or a jump doesn't.
 EFFECT_SLACK = 0.15
+EFFECT_PULSES = 3  # pulses a paused demo gets at most to make a new effect's particle system
+MAX_PULSE_LEAD = 0.5
 EFFECT_TICKS = 2  # server ticks a render frame's clock steps after firing an effect, so it draws
 
 
@@ -1260,6 +1267,9 @@ class GameEffect:
         self.synced = None  # the scene frame of the last sync
         self.clock = None  # game time when it was fired
         self.fired_age = 0.0
+        self.pulses = 0  # extra pulses a paused demo was given to make its particle system (Link._pulse_effects)
+        self.measured = False  # its age was read after the pulse that made it (Link.pulse_lead)
+        self.seen = False  # its particle system was there once
 
     def showing(self, frame):
         return self.first <= frame <= self.last + 1
@@ -1268,11 +1278,16 @@ class GameEffect:
         """Seconds the effect has run at the scene frame (the bake's clock)."""
         return self.lead + max(0.0, frame - self.first) / self.fps
 
-    def out_of_step(self, frame, now, slack):
-        """Whether the game's effect has run longer or shorter than the clip has at this frame (game time now)."""
+    def clock_age(self, now):
+        """The effect's age by the game clock (game time now), or None. Paused demos age particles by real time
+        over pulses while the clock barely moves: only for bridges that can't read the age itself."""
         if self.clock is None or now is None:
-            return False
-        return abs(self.fired_age + now - self.clock - self.age(frame)) > slack
+            return None
+        return self.fired_age + now - self.clock
+
+    def out_of_step(self, frame, game_age, slack):
+        """Whether the game's effect (game_age seconds old) has run longer or shorter than the clip at this frame."""
+        return game_age is not None and abs(game_age - self.age(frame)) > slack
 
     def placements(self, holder, frame):
         """{cp: (origin, angles)} in the game's world at the scene frame (the nearest sample)."""
@@ -1921,6 +1936,8 @@ class Link:
         self.lights = {}  # object name -> GameLight
         self.effects = {}  # effect holder name -> GameEffect
         self.effect_head_start = 0.0  # seconds younger effects are fired (retime_effects)
+        self.effect_ages = True  # the bridge reads an effect's age (older ones say "bad request")
+        self.pulse_lead = 0.0  # seconds a paused demo's pulse runs a new effect (_pulse_effects)
         self.effect_count = 0
         self.light_count = 0
         self.prop_count = 0
@@ -2614,7 +2631,6 @@ class Link:
         speed)."""
         scene = depsgraph.scene
         frame = scene.frame_current + scene.frame_subframe
-        now = ()
         for effect in list(self.effects.values()):
             holder = bpy.data.objects.get(effect.obj_name)
             if game_effect(holder) is None or not self._effect_shown(holder) or not effect.showing(frame):
@@ -2622,9 +2638,8 @@ class Link:
                 continue
             if frame != effect.synced and self.render_frame is None:
                 # renders check after the clock is stopped (retime_effects)
-                if now == ():
-                    now = self.game_clock()
-                if (effect.out_of_step(frame, now, EFFECT_SLACK) if now is not None
+                game_age = self.effect_game_age(effect)
+                if (effect.out_of_step(frame, game_age, EFFECT_SLACK) if game_age is not None
                         else frame < effect.frame - 1):
                     self.remove_effect(effect)
                     continue
@@ -2653,8 +2668,7 @@ class Link:
             return
         scene = depsgraph.scene
         fps = scene.render.fps / scene.render.fps_base
-        now = self.game_clock()
-        late = [e for e in self.effects.values() if e.out_of_step(frame, now, 0.5 / fps)]
+        late = [e for e in self.effects.values() if e.out_of_step(frame, self.effect_game_age(e), 0.5 / fps)]
         if not late:
             return
         for effect in late:
@@ -2668,6 +2682,41 @@ class Link:
             self.effect_head_start = 0.0
         self._step_ticks(ticks)
         self._send_effects(depsgraph)
+
+    def effect_game_age(self, effect):
+        """Seconds the game's effect has run, read from its particle system (the game clock's estimate on older
+        bridges), or None."""
+        if self.effect_ages and effect.entity is not None:
+            try:
+                age = self.poses.effect_age(effect.entity)
+                effect.seen = True
+                return age
+            except ValueError as error:
+                if 'bad request' in str(error):
+                    self.effect_ages = False
+                elif not effect.seen and self.demo_paused:
+                    return None  # made on a later pulse (_pulse_effects)
+                # else it played out (or isn't made yet, live): the clock tells whether the clip is past it
+            except (OSError, TimeoutError, struct.error):
+                return None
+        return effect.clock_age(self.game_clock())
+
+    def _pulse_effects(self):
+        """After a paused demo's pulse: learn how much older than fired the pulse left new effects (pulse_lead), and
+        pulse again for any whose particle system isn't made yet."""
+        if not self.effect_ages:
+            return
+        for effect in list(self.effects.values()):
+            if effect.entity is None or effect.measured:
+                continue
+            age = self.effect_game_age(effect)
+            if age is not None:
+                effect.measured = True
+                if not effect.pulses:
+                    self.pulse_lead = min(max(age - effect.fired_age, 0.0), MAX_PULSE_LEAD)
+            elif effect.pulses < EFFECT_PULSES:
+                effect.pulses += 1
+                self.demo_pulse()
 
     def game_clock(self):
         """The game's time in seconds (what its effects age by), or None."""
@@ -2687,6 +2736,8 @@ class Link:
         placed = effect.placements(holder, frame)
         keys = {'effect_name': effect.path, 'start_active': '1'}
         age = max(0.0, effect.age(frame) - self.effect_head_start)
+        if self.demo_paused:
+            age = max(0.0, age - self.pulse_lead)  # the pulse that makes its particle system runs it a little
         if age > 0.0:
             keys['pre_sim_time'] = f'{age:.4f}'
         for cp in sorted(placed):
@@ -3803,6 +3854,7 @@ class Link:
             if self.demo_pulse_until and time.time() > self.demo_pulse_until:
                 self._pulse_tick()
                 self.demo_hold(True)
+                self._pulse_effects()
             if self.thawed_until and time.time() > self.thawed_until:
                 self.thawed_until = 0.0
                 if self.render_frame is None:
