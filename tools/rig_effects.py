@@ -31,6 +31,7 @@ TAIL = 1.5
 LONGEST = 8.0
 ATTACHED = ('PATTACH_POINT', 'PATTACH_POINT_FOLLOW')
 TAG = 'dlr_clip_effect'
+GAME_KEY = 'dlr_game_effect'
 
 
 def model_of(arm):
@@ -221,12 +222,72 @@ def add(context, arm, clip, start_frame, duration=None, seed=0, progress=None, e
             holder[TAG] = clip
             holder['dlr_clip_start'] = float(start_frame)
             show_between(holder, begin, begin + (length - lead) * fps)
+            holder[GAME_KEY] = game_effect(effect['path'], begin, begin + (length - lead) * fps, sampled,
+                                           control_points(definition))
             holders.append(holder)
     finally:
         scene.frame_set(frame_was[0], subframe=frame_was[1])
     for holder in holders:
         bridge.place_floor(context, holder)
     return holders
+
+
+def game_effect(path, first, last, sampled, used=()):
+    """What the Deadlock render engine needs to fire the effect itself (addon/gamerender.py GameEffect): the vpcf,
+    the scene frames it shows on, and per control point its samples in the holder's space (game units): points[cp] =
+    position + 3x3 rotation (rows) per frame of 'frames' (or one row: it stays), or values[cp] = a literal value.
+    Control points in ``used`` that nothing drives sit at the holder's origin as in the bake (the game's default
+    is the world origin)."""
+    frames = sorted(sampled)
+    out = {'path': path, 'first': float(first), 'last': float(last), 'frames': [float(f) for f in frames],
+           'points': {}, 'values': {}}
+    for cp, (position, rotation, *_) in sampled[frames[0]].items():
+        if rotation is None:
+            out['values'][str(cp)] = [float(x) for x in position]
+            continue
+        rows = []
+        for frame in frames:
+            p, r = sampled[frame][cp][:2]
+            rows += [float(x) for x in p] + [float(x) for x in np.asarray(r).ravel()]
+        out['points'][str(cp)] = rows
+    for cp in sorted(set(used) - set(sampled[frames[0]])):
+        out['points'][str(cp)] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    return out
+
+
+# inputs that read a control point as a number (unset, the bake reads them as 1), or whether it is set at all
+VALUE_READS = ('PF_TYPE_CONTROL_POINT_COMPONENT', 'PF_TYPE_CONTROL_POINT_CHANGE_AGE', 'PF_TYPE_CONTROL_POINT_IS_SET',
+               'PF_TYPE_CONTROL_POINT_SPEED', 'PVEC_TYPE_CP_VALUE')
+
+
+def control_points(definition, seen=None):
+    """The control points above 0 a system tree places things on (its preview configurations and value reads
+    aside)."""
+    seen = set() if seen is None else seen
+    if definition is None or definition.path in seen:
+        return set()
+    seen.add(definition.path)
+    out = set()
+
+    def walk(value, key=''):
+        if isinstance(value, dict):
+            if value.get('m_nType') in VALUE_READS:
+                return
+            for k, v in value.items():
+                if k != 'm_controlPointConfigurations':
+                    walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, key)
+        elif (isinstance(value, (int, float)) and not isinstance(value, bool) and value == int(value)
+              and 0 < value < 64 and ('ControlPoint' in key or 'CP' in key) and 'Field' not in key
+              and 'HSV' not in key):
+            out.add(int(value))
+    walk(definition.params.data)
+    for child in definition.children:
+        if child.path:
+            out |= control_points(definition.library.get(child.path), seen)
+    return out
 
 
 MODEL_FUNCTIONS = ('C_INIT_CreateOnModel', 'C_INIT_CreateOnModelAtHeight', 'C_OP_LockToBone',

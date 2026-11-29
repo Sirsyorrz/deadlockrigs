@@ -1228,6 +1228,58 @@ class GameLight:
         return out
 
 
+EFFECT_KEY = 'dlr_game_effect'  # on a Clip/Ability Effect's holder (tools/rig_effects.game_effect)
+EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
+
+
+def game_effect(holder):
+    return holder.get(EFFECT_KEY) if holder is not None and holder.type == 'EMPTY' else None
+
+
+class GameEffect:
+    """A rig's Clip/Ability Effect fired in the game: a client info_particle_system at control point 0 and an
+    info_particle_target per other control point, moved with the rig. Client-only entities, live and in replays."""
+
+    def __init__(self, holder):
+        data = holder[EFFECT_KEY].to_dict()
+        self.obj_name, self.path = holder.name, data['path']
+        self.first, self.last = data['first'], data['last']
+        self.frames = np.asarray(data['frames'], np.float64)
+        self.points = {int(k): np.asarray(v, np.float64).reshape(-1, 12)
+                       for k, v in data['points'].items()}
+        self.values = {int(k): tuple(v) for k, v in data['values'].items()}
+        self.entity = None
+        self.targets = {}  # cp -> client entity
+        self.sent = {}  # cp -> (origin, angles)
+        self.frame = None  # the latest scene frame it was synced at
+
+    def showing(self, frame):
+        return self.first <= frame <= self.last + 1
+
+    def placements(self, holder, frame):
+        """{cp: (origin, angles)} in the game's world at the scene frame (the nearest sample)."""
+        k = min(int(np.searchsorted(self.frames, frame)), len(self.frames) - 1)
+        if k and frame - self.frames[k - 1] < self.frames[k] - frame:
+            k -= 1
+        world = GAME_FROM_BLENDER @ holder.matrix_world
+        turn = world.to_3x3().normalized()
+        out = {}
+        for cp, rows in self.points.items():
+            row = rows[min(k, len(rows) - 1)]
+            p = world @ (Vector(row[:3]) * UNIT)
+            roll, pitch, yaw = (turn @ Matrix(row[3:].reshape(3, 3).tolist())).to_euler('XYZ')
+            out[cp] = (tuple(p), (math.degrees(pitch), math.degrees(yaw), math.degrees(roll)))
+        for cp, value in self.values.items():
+            out[cp] = (value, (0.0, 0.0, 0.0))
+        return out
+
+    def moved(self, cp, origin, angles):
+        old = self.sent.get(cp)
+        self.sent[cp] = (origin, angles)
+        return old is None or math.dist(origin, old[0]) > 0.01 or max(
+            abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01
+
+
 def _arm_model(arm):
     if arm.get('dlr_model'):
         return arm['dlr_model']
@@ -1849,6 +1901,8 @@ class Link:
         self.props = {}  # object name -> GameProp
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
         self.lights = {}  # object name -> GameLight
+        self.effects = {}  # effect holder name -> GameEffect
+        self.effect_count = 0
         self.light_count = 0
         self.prop_count = 0
         self.declined = set()  # rigs the user took out of the game, or that failed to spawn
@@ -2374,6 +2428,8 @@ class Link:
             self.remove_prop(prop)
         for light in list(self.lights.values()):
             self.remove_light(light)
+        for effect in list(self.effects.values()):
+            self.remove_effect(effect)
         # Called on the way out, when no frame timer may tick a paused game any more: give it the ticks here.
         while self.settle_nudges:
             self.tick_settle()
@@ -2532,6 +2588,79 @@ class Link:
         for entity, classname, name in self.find_entities(PROP_NAME):
             if name.startswith(PROP_NAME) and classname.startswith('prop_dynamic'):
                 self.con.send(f'ent_remove {entity}')
+
+    def _sync_effects(self, depsgraph):
+        """Rig effects whose clip plays at this frame are fired in the game; they leave when it ends, and are fired
+        again when the timeline goes back (the game's effect only runs forward)."""
+        scene = depsgraph.scene
+        frame = scene.frame_current + scene.frame_subframe
+        for effect in list(self.effects.values()):
+            holder = bpy.data.objects.get(effect.obj_name)
+            if (game_effect(holder) is None or not self._effect_shown(holder) or not effect.showing(frame)
+                    or frame < effect.frame - 1):
+                self.remove_effect(effect)
+            else:
+                effect.frame = max(effect.frame, frame)
+        if not self.poses:
+            return
+        for inst in depsgraph.objects:
+            holder = inst.original
+            data = game_effect(holder)
+            if (data is None or holder.name in self.effects or holder.name in self.declined
+                    or not data['first'] <= frame <= data['last'] + 1 or not self._effect_shown(holder)):
+                continue
+            effect = GameEffect(holder)
+            try:
+                self.add_effect(effect, holder, frame)
+            except (OSError, ValueError, TimeoutError) as error:
+                self.remove_effect(effect)
+                self.declined.add(holder.name)
+                self.error = f'{holder.name}: {error}'
+
+    def _effect_shown(self, holder):
+        arm = holder.parent
+        return (arm is not None and kept(arm) and not self.render_hides(arm.name)
+                and any(shown(ob) for ob in holder.children))
+
+    def add_effect(self, effect, holder, frame):
+        effect.frame = frame
+        self.effects[effect.obj_name] = effect
+        placed = effect.placements(holder, frame)
+        keys = {'effect_name': effect.path, 'start_active': '1'}
+        for cp in sorted(placed):
+            origin, angles = placed[cp]
+            effect.moved(cp, origin, angles)
+            at = {'origin': '{:.3f} {:.3f} {:.3f}'.format(*origin), 'angles': '{:.3f} {:.3f} {:.3f}'.format(*angles)}
+            if cp == 0:
+                keys.update(at)
+                continue
+            self.effect_count += 1
+            name = f'{EFFECT_NAME}{os.getpid()}_{self.effect_count}'
+            effect.targets[cp] = self.poses.client_spawn('info_particle_target', {'targetname': name, **at})
+            keys[f'cpoint{cp}'] = name
+        effect.entity = self.poses.client_spawn('info_particle_system', keys)
+        self.demo_pulse()
+
+    def remove_effect(self, effect):
+        self.effects.pop(effect.obj_name, None)
+        for entity in [effect.entity, *effect.targets.values()]:
+            if entity is not None:
+                self._remove_entity(entity)
+        effect.entity = None
+        effect.targets = {}
+
+    def _send_effects(self, depsgraph):
+        scene = depsgraph.scene
+        frame = scene.frame_current + scene.frame_subframe
+        for effect in list(self.effects.values()):
+            holder = bpy.data.objects.get(effect.obj_name)
+            if holder is None or effect.entity is None:
+                self.remove_effect(effect)
+                continue
+            for cp, (origin, angles) in effect.placements(holder.evaluated_get(depsgraph), frame).items():
+                entity = effect.entity if cp == 0 else effect.targets.get(cp)
+                if entity is not None and effect.moved(cp, origin, angles):
+                    self.poses.client_move(entity, origin, angles)
 
     def _sync_lights(self, depsgraph):
         """Visible Blender lights with dlr_game_light are in the game; hidden or unmarked ones leave it. One the
@@ -2854,7 +2983,8 @@ class Link:
                 self.error = f'{arm.name}: {error}'
         self._sync_props(depsgraph)
         self._sync_lights(depsgraph)
-        if self.puppets or self.props or self.lights:
+        self._sync_effects(depsgraph)
+        if self.puppets or self.props or self.lights or self.effects:
             self.send_poses(depsgraph)
 
     def _sync_replay(self, depsgraph):
@@ -2985,6 +3115,7 @@ class Link:
     def _send_poses(self, depsgraph):
         arrived = True
         self._send_lights(depsgraph)
+        self._send_effects(depsgraph)
         for puppet in list(self.puppets.values()):
             arm = bpy.data.objects.get(puppet.arm_name)
             if arm is None or arm.type != 'ARMATURE':
