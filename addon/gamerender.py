@@ -1230,6 +1230,10 @@ class GameLight:
 
 EFFECT_KEY = 'dlr_game_effect'  # on a Clip/Ability Effect's holder (tools/rig_effects.game_effect)
 EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
+# Seconds a game effect's age may differ from the clip's when the timeline moves before it is fired again at the
+# clip's age (pre_sim_time): playback at speed stays well inside, a scrub or a jump doesn't.
+EFFECT_SLACK = 0.15
+EFFECT_TICKS = 2  # server ticks a render frame's clock steps after firing an effect, so it draws
 
 
 def game_effect(holder):
@@ -1244,6 +1248,7 @@ class GameEffect:
         data = holder[EFFECT_KEY].to_dict()
         self.obj_name, self.path = holder.name, data['path']
         self.first, self.last = data['first'], data['last']
+        self.lead, self.fps = data.get('lead', 0.0), data.get('fps', 30.0)
         self.frames = np.asarray(data['frames'], np.float64)
         self.points = {int(k): np.asarray(v, np.float64).reshape(-1, 12)
                        for k, v in data['points'].items()}
@@ -1252,9 +1257,22 @@ class GameEffect:
         self.targets = {}  # cp -> client entity
         self.sent = {}  # cp -> (origin, angles)
         self.frame = None  # the latest scene frame it was synced at
+        self.synced = None  # the scene frame of the last sync
+        self.clock = None  # game time when it was fired
+        self.fired_age = 0.0
 
     def showing(self, frame):
         return self.first <= frame <= self.last + 1
+
+    def age(self, frame):
+        """Seconds the effect has run at the scene frame (the bake's clock)."""
+        return self.lead + max(0.0, frame - self.first) / self.fps
+
+    def out_of_step(self, frame, now, slack):
+        """Whether the game's effect has run longer or shorter than the clip has at this frame (game time now)."""
+        if self.clock is None or now is None:
+            return False
+        return abs(self.fired_age + now - self.clock - self.age(frame)) > slack
 
     def placements(self, holder, frame):
         """{cp: (origin, angles)} in the game's world at the scene frame (the nearest sample)."""
@@ -1902,6 +1920,7 @@ class Link:
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
         self.lights = {}  # object name -> GameLight
         self.effects = {}  # effect holder name -> GameEffect
+        self.effect_head_start = 0.0  # seconds younger effects are fired (retime_effects)
         self.effect_count = 0
         self.light_count = 0
         self.prop_count = 0
@@ -2590,17 +2609,27 @@ class Link:
                 self.con.send(f'ent_remove {entity}')
 
     def _sync_effects(self, depsgraph):
-        """Rig effects whose clip plays at this frame are fired in the game; they leave when it ends, and are fired
-        again when the timeline goes back (the game's effect only runs forward)."""
+        """Rig effects whose clip plays at this frame are fired in the game at the clip's age; they leave when it
+        ends, and are fired again when the timeline jumps (the game's effect only runs forward, at the game's
+        speed)."""
         scene = depsgraph.scene
         frame = scene.frame_current + scene.frame_subframe
+        now = ()
         for effect in list(self.effects.values()):
             holder = bpy.data.objects.get(effect.obj_name)
-            if (game_effect(holder) is None or not self._effect_shown(holder) or not effect.showing(frame)
-                    or frame < effect.frame - 1):
+            if game_effect(holder) is None or not self._effect_shown(holder) or not effect.showing(frame):
                 self.remove_effect(effect)
-            else:
-                effect.frame = max(effect.frame, frame)
+                continue
+            if frame != effect.synced and self.render_frame is None:
+                # renders check after the clock is stopped (retime_effects)
+                if now == ():
+                    now = self.game_clock()
+                if (effect.out_of_step(frame, now, EFFECT_SLACK) if now is not None
+                        else frame < effect.frame - 1):
+                    self.remove_effect(effect)
+                    continue
+            effect.frame = max(effect.frame, frame)
+            effect.synced = frame
         if not self.poses:
             return
         for inst in depsgraph.objects:
@@ -2617,16 +2646,49 @@ class Link:
                 self.declined.add(holder.name)
                 self.error = f'{holder.name}: {error}'
 
+    def retime_effects(self, depsgraph, frame):
+        """A render frame on the stopped clock: effects that have run longer or shorter than their clip are fired
+        again at the clip's age."""
+        if not self.effects or self.render_frame is None:
+            return
+        scene = depsgraph.scene
+        fps = scene.render.fps / scene.render.fps_base
+        now = self.game_clock()
+        late = [e for e in self.effects.values() if e.out_of_step(frame, now, 0.5 / fps)]
+        if not late:
+            return
+        for effect in late:
+            self.remove_effect(effect)
+        # a system made on the stopped clock draws nothing until the clock moves: fire it that much younger
+        ticks = 0 if self.replay is not None else EFFECT_TICKS
+        self.effect_head_start = ticks * SERVER_TICK
+        try:
+            self._sync_effects(depsgraph)
+        finally:
+            self.effect_head_start = 0.0
+        self._step_ticks(ticks)
+        self._send_effects(depsgraph)
+
+    def game_clock(self):
+        """The game's time in seconds (what its effects age by), or None."""
+        try:
+            return self.poses.pawns()['curtime']
+        except (OSError, TimeoutError, struct.error):
+            return None
+
     def _effect_shown(self, holder):
         arm = holder.parent
         return (arm is not None and kept(arm) and not self.render_hides(arm.name)
                 and any(shown(ob) for ob in holder.children))
 
     def add_effect(self, effect, holder, frame):
-        effect.frame = frame
+        effect.frame = effect.synced = frame
         self.effects[effect.obj_name] = effect
         placed = effect.placements(holder, frame)
         keys = {'effect_name': effect.path, 'start_active': '1'}
+        age = max(0.0, effect.age(frame) - self.effect_head_start)
+        if age > 0.0:
+            keys['pre_sim_time'] = f'{age:.4f}'
         for cp in sorted(placed):
             origin, angles = placed[cp]
             effect.moved(cp, origin, angles)
@@ -2639,6 +2701,7 @@ class Link:
             effect.targets[cp] = self.poses.client_spawn('info_particle_target', {'targetname': name, **at})
             keys[f'cpoint{cp}'] = name
         effect.entity = self.poses.client_spawn('info_particle_system', keys)
+        effect.clock, effect.fired_age = self.game_clock(), age
         self.demo_pulse()
 
     def remove_effect(self, effect):
@@ -3202,7 +3265,11 @@ class Link:
         if not (self.paused or self.render_frame is not None):
             time.sleep(max(0.0, toggled_at + TOGGLE_SETTLE - time.time()))
             return
-        for _ in range(CONSOLE_NUDGES):
+        self._step_ticks(CONSOLE_NUDGES)
+
+    def _step_ticks(self, count):
+        """Step the frozen clock on by `count` server ticks, one step each."""
+        for _ in range(count):
             self.time_step += 1
             try:
                 state = self.poses.time(True, self.time_step, SERVER_TICK)
@@ -4255,6 +4322,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         lk.settle_toggles()
         time.sleep(max(lk.streaming(), lk.spawned_at + PROP_DRAW_IN - time.time()))
         lk.advance(frame_number, render.fps / render.fps_base)
+        lk.retime_effects(depsgraph, frame_number)
         # a replay's seek can make its entities anew: their slots bind again with this send
         if (lk.puppets or lk.props) and (not first or lk.replay is not None):
             lk.send_poses(depsgraph, settle=1.0)

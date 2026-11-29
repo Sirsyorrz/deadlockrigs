@@ -223,7 +223,7 @@ def add(context, arm, clip, start_frame, duration=None, seed=0, progress=None, e
             holder['dlr_clip_start'] = float(start_frame)
             show_between(holder, begin, begin + (length - lead) * fps)
             holder[GAME_KEY] = game_effect(effect['path'], begin, begin + (length - lead) * fps, sampled,
-                                           control_points(definition))
+                                           control_points(definition), lead, fps)
             holders.append(holder)
     finally:
         scene.frame_set(frame_was[0], subframe=frame_was[1])
@@ -232,15 +232,15 @@ def add(context, arm, clip, start_frame, duration=None, seed=0, progress=None, e
     return holders
 
 
-def game_effect(path, first, last, sampled, used=()):
+def game_effect(path, first, last, sampled, used=(), lead=0.0, fps=30.0):
     """What the Deadlock render engine needs to fire the effect itself (addon/gamerender.py GameEffect): the vpcf,
-    the scene frames it shows on, and per control point its samples in the holder's space (game units): points[cp] =
+    the scene frames it shows on (at fps; lead: its age in seconds at the first), and per control point its samples in the holder's space (game units): points[cp] =
     position + 3x3 rotation (rows) per frame of 'frames' (or one row: it stays), or values[cp] = a literal value.
     Control points in ``used`` that nothing drives sit at the holder's origin as in the bake (the game's default
     is the world origin)."""
     frames = sorted(sampled)
-    out = {'path': path, 'first': float(first), 'last': float(last), 'frames': [float(f) for f in frames],
-           'points': {}, 'values': {}}
+    out = {'path': path, 'first': float(first), 'last': float(last), 'lead': float(lead), 'fps': float(fps),
+           'frames': [float(f) for f in frames], 'points': {}, 'values': {}}
     for cp, (position, rotation, *_) in sampled[frames[0]].items():
         if rotation is None:
             out['values'][str(cp)] = [float(x) for x in position]
