@@ -384,11 +384,20 @@ class Netcon:
 class View:
     """A game camera: position in game units, pitch/yaw/roll in degrees (Source convention: +pitch looks down),
     vertical FOV in degrees as asked of the game. turn: radians the Blender view is rolled against the game frame
-    when the game can't roll (console path); the frame is then rotated back when it is resampled or drawn."""
-    __slots__ = ('pos', 'pitch', 'yaw', 'roll', 'vfov', 'turn')
+    when the game can't roll (console path); the frame is then rotated back when it is resampled or drawn.
+    needed: the vertical FOV the Blender view would take before clamping to MAX_VFOV."""
+    __slots__ = ('pos', 'pitch', 'yaw', 'roll', 'vfov', 'turn', 'needed')
 
     def __init__(self, pos, pitch, yaw, vfov, roll=0.0, turn=0.0):
         self.pos, self.pitch, self.yaw, self.vfov, self.roll, self.turn = pos, pitch, yaw, vfov, roll, turn
+        self.needed = vfov
+
+    def too_wide(self):
+        """A warning when the view is wider than the game draws (edges stretched from the frame's), else None."""
+        if self.needed <= MAX_VFOV + 0.01:
+            return None
+        return (f'the camera is wider than the game draws ({self.needed:.0f} deg vertical, max {MAX_VFOV:.0f}): '
+                'edges stretched')
 
     def close_to(self, other):
         def angle(a, b):
@@ -1242,7 +1251,8 @@ def game_view(cam_matrix, proj, game_aspect, min_vfov=MIN_VFOV, can_roll=True):
     view = View(tuple(g.translation), pitch, yaw, 0.0, roll, turn)
     corners = [view.to_game(u, v) for u in (u0, u1) for v in (v0, v1)]
     need = max(max(abs(v), abs(u) / game_aspect) for u, v in corners)
-    view.vfov = min(MAX_VFOV, max(min_vfov, math.degrees(2 * math.atan(need))))
+    view.needed = math.degrees(2 * math.atan(need))
+    view.vfov = min(MAX_VFOV, max(min_vfov, view.needed))
     return view
 
 
@@ -4022,6 +4032,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         proj = region_proj(proj, full_w, full_h, *region)
         w, h = lk.bridge.size if lk.bridge else (16, 9)
         view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov, bool(lk.bridge))
+        wide = view.too_wide()
+        if wide and not getattr(self, 'warned_wide', False):
+            self.warned_wide = True  # animation and DOF renders come through here many times
+            self.report({'WARNING'}, f'Deadlock (game): {wide}')
         # Before the puppets: their entities only reach the client near the hero.
         if frame_number is None:
             frame_number = scene.frame_current + scene.frame_subframe
@@ -4631,9 +4645,9 @@ def _force_clear(lk, color, timeout=1.0):
     return False
 
 
-def camera_plate(scene, depsgraph, width, height, settle=0.5):
+def camera_plate(scene, depsgraph, width, height, settle=0.5, warn=None):
     """The game's view of the scene camera as a plate for compositing: linear float RGBA (rows bottom-up) and the
-    view-axis depth in Blender units (inf for sky), both width x height."""
+    view-axis depth in Blender units (inf for sky), both width x height. warn(text) gets a too-wide camera."""
     lk = _link
     if lk is None or not lk.running or not isinstance(lk.stream, BridgeFrames):
         raise ConnectionError('needs a game session with the bridge\'s frame capture')
@@ -4644,6 +4658,8 @@ def camera_plate(scene, depsgraph, width, height, settle=0.5):
                                      scale_y=scene.render.pixel_aspect_y)
     w, h = lk.bridge.size
     view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov)
+    if warn and view.too_wide():
+        warn(view.too_wide())
     with lk.shot_lock:  # the viewport's Clip Start must not come back before the depth grab
         lk.set_near(camera.data.clip_start / UNIT)
         lk.capture_stream(view)
@@ -4719,21 +4735,23 @@ class DLR_OT_game_plate(bpy.types.Operator):
         return _link is not None and _link.running and context.scene.camera is not None
 
     def execute(self, context):
+        notes = []
         try:
-            w, h = write_plate(context.scene, context.evaluated_depsgraph_get())
+            w, h = write_plate(context.scene, context.evaluated_depsgraph_get(), warn=notes.append)
         except (OSError, ValueError, TimeoutError) as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         plate_compositor(context.scene)
-        self.report({'INFO'}, f'game plate {w}x{h} with depth; compositor set to "{PLATE_GROUP}"')
+        done = f'game plate {w}x{h} with depth; compositor set to "{PLATE_GROUP}"'
+        self.report({'WARNING'} if notes else {'INFO'}, '; '.join([done] + notes))
         return {'FINISHED'}
 
 
-def write_plate(scene, depsgraph, settle=0.5):
+def write_plate(scene, depsgraph, settle=0.5, warn=None):
     """The game plate and its depth for the scene camera into the plate images, at the render size."""
     r = scene.render
     w, h = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
-    rgb, z = camera_plate(scene, depsgraph, w, h, settle)
+    rgb, z = camera_plate(scene, depsgraph, w, h, settle, warn)
     depth = np.empty((h, w, 4), np.float32)
     # Blender's own background depth: far past anything, but finite (inf breaks the comparison's anti-aliasing)
     depth[..., :3] = np.minimum(z.reshape(h, w), np.float32(1e10))[..., None]
