@@ -132,6 +132,9 @@ CUT_FRAMES = 2  # a capture skips this many frames after its camera (see capture
 PAWN_SLOT = 31  # holds the player's own hero folded away (the last slot of a version 1 bridge)
 STALE_RAGDOLLS = 8  # pose slots a replay may use folding away ragdolls left over from before a seek
 DEMO_PULSE = 0.15  # seconds a paused replay runs to draw a new client entity
+DEMO_TICKS = 64  # a demo's ticks per second
+PULSE_TICKS = 2  # ticks a pulse runs the clock over (a new entity isn't ready after one)
+PULSE_PAST_TICK = 1e-3  # and this far past the last of them
 # A puppet's entity follows its pose (the game culls a model by its entity's bounds) once the pose has moved this
 # far, in game units.
 FOLLOW_DISTANCE = 16.0
@@ -2880,12 +2883,36 @@ class Link:
             self.demo_paused = paused
 
     def demo_pulse(self):
-        """A paused demo runs no interpolation passes, so a new client entity isn't drawn: run it a few frames (on
-        the frozen clock: it moves on by well under a millisecond). Poses and moves show while paused."""
+        """A paused demo runs no interpolation passes, so a new client entity isn't drawn: run it a few frames, then
+        over the next ticks (_keepalive ends the pulse). Poses and moves show while paused."""
         if self.demo_paused and self.con:
             if not self.demo_pulse_until:
                 self.con.send('demo_resume')
             self.demo_pulse_until = time.time() + DEMO_PULSE
+
+    def _pulse_tick(self):
+        """Step the clock past the next PULSE_TICKS ticks, one step each: a new entity's ready flag is only set on a
+        tick (one tick, or two in one step, isn't enough), and the frozen clock alone moves a running demo well under
+        a millisecond."""
+        if not (self.poses and self.seek_lock.acquire(blocking=False)):
+            return  # a seek runs the demo itself
+        try:
+            now = self.poses.time(True, self.time_step)['game_time']
+            if now < 0:
+                return
+            first = math.floor(now * DEMO_TICKS) + 1
+            for tick in range(first, first + PULSE_TICKS):
+                target = tick / DEMO_TICKS + PULSE_PAST_TICK
+                self.time_step += 1
+                end = time.time() + 1.0
+                state = self.poses.time(True, self.time_step, target=target)
+                while state['game_time'] < target - REPLAY_TOLERANCE and time.time() < end:
+                    time.sleep(0.005)
+                    state = self.poses.time(True, self.time_step, target=target)
+        except OSError:
+            pass
+        finally:
+            self.seek_lock.release()
 
     def replay_rebind(self):
         """After a demo seek: its entities may be new ones, so the slots on them bind again."""
@@ -3532,6 +3559,7 @@ class Link:
         last = 0.0
         while self.running:
             if self.demo_pulse_until and time.time() > self.demo_pulse_until:
+                self._pulse_tick()
                 self.demo_hold(True)
             if self.thawed_until and time.time() > self.thawed_until:
                 self.thawed_until = 0.0
