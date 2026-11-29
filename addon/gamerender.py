@@ -878,9 +878,10 @@ def rig_meshes_in_game(arm):
 
 def wants_game_mesh(obj, map_parts=None):
     """Meshes are in the game by default, except what the game draws already (the built map with its masks, crops
-    and NPCs, Deadlock rigs' own meshes unless rig_meshes_in_game, objects that name a game model). map_parts:
-    map_part_objects(), when known."""
-    if obj is None or obj.type not in MESH_TYPES or not getattr(obj, MESH_KEY, True):
+    and NPCs, Deadlock rigs' own meshes unless rig_meshes_in_game, objects that name a game model), and particle
+    effects: their cards are shaped by geometry nodes and shaders the game model can't carry (solid quads there).
+    map_parts: map_part_objects(), when known."""
+    if obj is None or obj.type not in MESH_TYPES or not getattr(obj, MESH_KEY, True) or 'dl_effect' in obj:
         return False
     if obj.get(PROP_KEY) or _is_map_object(obj) or any(k in obj for k in MAP_OBJECT_KEYS):
         return False
@@ -5630,7 +5631,8 @@ class DLR_PT_game(bpy.types.Panel):
 
 
 def _npr_meshable(obj):
-    return obj.type in MESH_TYPES and getattr(obj, MESH_KEY) and rig_mesh_owner(obj) is None
+    return (obj.type in MESH_TYPES and getattr(obj, MESH_KEY) and 'dl_effect' not in obj
+            and rig_mesh_owner(obj) is None)
 
 
 def npr_targets(context):
@@ -5650,6 +5652,8 @@ def _object_toggles(context, col):
         col.prop(obj, LIGHT_KEY)
         return
     if obj is not None and obj.type in MESH_TYPES:
+        if 'dl_effect' in obj:
+            return
         col.prop(obj, MESH_KEY)
         if _npr_meshable(obj):
             col.prop(obj, NPR_KEY)
