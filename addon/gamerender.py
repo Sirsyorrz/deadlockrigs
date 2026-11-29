@@ -2942,9 +2942,11 @@ class Link:
             if arm is None or arm.type != 'ARMATURE':
                 self.remove_puppet(puppet)
                 continue
-            off = self._rig_drawn(arm) or puppet.render_hidden(self.render_hides)
+            drawn = self._rig_drawn(arm)
+            off = drawn or puppet.render_hidden(self.render_hides)
             self._turn_off(puppet, off)
-            away = puppet.render_hidden(self.render_hides)
+            # a client puppet (replays) takes no TurnOff, and folded bones leave its face drawn at rest
+            away = puppet.render_hidden(self.render_hides) or (drawn and puppet.entity >= CLIENT_ONLY)
             hidden = range(len(puppet.bones)) if off else puppet.hidden_bones(depsgraph, self.render_hides)
             arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden, away)
         for prop in list(self.props.values()):
