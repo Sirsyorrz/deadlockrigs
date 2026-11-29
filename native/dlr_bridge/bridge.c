@@ -1348,6 +1348,17 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 #define SPAWN_OP_LIGHT 4  // a light's settings in place: two struct LightKeys (as it is, all zero to skip the check;
                           // as it becomes)
 #define SPAWN_OP_TRACK_LIGHT 5  // a light the add-on made with ent_create: its shadows switch decal shadows off too
+#define SPAWN_OP_EFFECT_AGE 6  // an info_particle_system's effect age in seconds, a float in the message
+// C_ParticleSystem -> its effect's particle collection (client 6883): CParticleProperty at +0x570, its effect list
+// (size, memory), the first entry's effect, the effect's collection, the collection's own clock (what
+// dumpparticlelist prints as Age: pre_sim_time included, runs with the client's real frame time, also while a
+// demo is paused and resumed for a moment).
+#define PARTICLE_PROPERTY 0x570
+#define PARTICLE_LIST_SIZE 0x10
+#define PARTICLE_LIST_MEMORY 0x18
+#define PARTICLE_LIST_EFFECT 0x18
+#define PARTICLE_EFFECT_COLLECTION 0x20
+#define PARTICLE_COLLECTION_AGE 0x40
 // C_OmniLight2 fields (client 6865), found by spawning lights that differ in one keyvalue. The add-on's idea of the
 // current values must match them before anything is written: a moved field fails the check instead of corrupting.
 #define LIGHT_COLOR_MODE 0xbb4
@@ -1723,6 +1734,23 @@ static void set_light(struct SpawnJob *job, uptr instance) {
     job->result = (i32)job->index;
 }
 
+static void effect_age(struct SpawnJob *job, uptr instance) {
+    i32 count = 0;
+    uptr list = 0, effect = 0, collection = 0;
+    float age = -1.0f;
+    if (!safe_read(instance + PARTICLE_PROPERTY + PARTICLE_LIST_SIZE, &count, 4) || count <= 0 ||
+        !safe_read(instance + PARTICLE_PROPERTY + PARTICLE_LIST_MEMORY, &list, 8) || !list ||
+        !safe_read(list + PARTICLE_LIST_EFFECT, &effect, 8) || !effect ||
+        !safe_read(effect + PARTICLE_EFFECT_COLLECTION, &collection, 8) || !collection ||
+        !safe_read(collection + PARTICLE_COLLECTION_AGE, &age, 4) || !(age >= 0.0f && age < 1e6f)) {
+        job_note(job, "no particle system");
+        return;
+    }
+    memcpy(job->message, &age, 4);
+    job->message[4] = 0;
+    job->result = (i32)job->index;
+}
+
 static void run_job(struct SpawnJob *job, uptr system) {
     job->result = -1;
     job->message[0] = 0;
@@ -1747,6 +1775,10 @@ static void run_job(struct SpawnJob *job, uptr system) {
             set_light(job, instance);
         else
             job_note(job, "bad request");
+        return;
+    }
+    if (job->op == SPAWN_OP_EFFECT_AGE) {
+        effect_age(job, instance);
         return;
     }
     if (job->op == SPAWN_OP_REMOVE) {
