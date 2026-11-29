@@ -5,7 +5,8 @@
 // shared file. Included by capture.c.
 //
 // Scene depth and the forced scene clear (capture.c's protocols, render layers and the Z/Mist/Cryptomatte passes):
-// the device context's copy and clear calls are swapped in the immediate and deferred context classes' vtables.
+// the device context's copy and clear calls are hooked. The game's immediate context is pointed at a table of our own
+// (dx_reroute); deferred context classes get their vtable entries swapped.
 //
 // Live vertices (verts.c's protocol): ID3D11Device::CreateBuffer is swapped in the device class's vtable to list
 // every vertex/shader-resource buffer (immutable ones are made default so they can be written), the buffer class's
@@ -291,11 +292,13 @@ static void dx_capture(void *swapchain) {
 
 static void dx_verts_present(void *swapchain);
 static void dx_depth_present(void);
+static void dx_keep_routed(void);
 
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
         return;
     count_present();
+    dx_keep_routed();
     if ((gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done) &&
         (gDx.context || dx_bind(swapchain)))
         dx_depth_present();
@@ -660,17 +663,26 @@ static void install_dx11(void) {
 
 static void dx_log_counts(const char *a, u32 x, const char *b, u32 y, const char *c, u32 z);
 
-// Hooked context classes and their originals. The probe device's immediate and deferred classes are hooked at load;
-// the game's own device can have other ones (native d3d11.dll picks the class by device flags and layers, DXVK has
-// one of each), so its immediate context and a deferred context of it are checked once it presents.
+// Hooked context classes and their originals. The probe device's deferred class is hooked at load; the game's own
+// device can have other ones (native d3d11.dll picks the class by device flags and layers, DXVK has one of each), so
+// a deferred context of it is checked once it presents, and its immediate context is rerouted then.
+//
+// Native d3d11.dll keeps the immediate context's dispatch table inside the context and rewrites its entries while
+// the game renders (plain and "amortized" method sets, swapped mid-frame), so entries swapped in place there are
+// overwritten before they ever run (Windows: "copies seen 0"), and a saved original can be a method whose state is
+// gone. A rerouted context points at our table instead: each entry jumps through the runtime's live entry, ours
+// call it the same way (live).
 struct DxContextClass {
     void **vtable;
+    void **live;
     void *copy_region, *copy, *clear_rtv;
 };
 
 static struct {
     struct DxContextClass classes[DX_CONTEXT_CLASSES];
     volatile u32 count;
+    void **routed;  // our table on the game's immediate context
+    u32 reroutes, hook_calls;
     void *staging;
     u32 width, height, format, mips;
     u64 armed_at;
@@ -688,6 +700,13 @@ static const struct DxContextClass *dx_class(void *context) {
         if (gDxD.classes[i].vtable == vtable)
             return &gDxD.classes[i];
     return &gDxD.classes[0];
+}
+
+static void *dx_context_original(void *context, u32 slot) {
+    const struct DxContextClass *c = dx_class(context);
+    if (c->live)
+        return __atomic_load_n(&c->live[slot], __ATOMIC_ACQUIRE);
+    return slot == CONTEXT_COPY_RESOURCE ? c->copy : slot == CONTEXT_COPY_SUBRESOURCE_REGION ? c->copy_region : c->clear_rtv;
 }
 
 static int dx_texture(void *resource, struct TextureDesc *desc) {
@@ -750,18 +769,21 @@ static void dx_depth_copied(void *context, void *source) {
     } else if (desc.width != gDxD.width || desc.height != gDxD.height || desc.format != gDxD.format) {
         return;
     }
-    ((DxCopy)dx_class(context)->copy)(context, gDxD.staging, source);
+    ((DxCopy)dx_context_original(context, CONTEXT_COPY_RESOURCE))(context, gDxD.staging, source);
 }
 
 static void __stdcall dx_copy_region_hook(void *context, void *target, u32 sub, u32 x, u32 y, u32 z, void *source,
                                           u32 source_sub, const struct Box *box) {
-    ((DxCopyRegion)dx_class(context)->copy_region)(context, target, sub, x, y, z, source, source_sub, box);
+    gDxD.hook_calls++;
+    ((DxCopyRegion)dx_context_original(context, CONTEXT_COPY_SUBRESOURCE_REGION))(context, target, sub, x, y, z,
+                                                                                 source, source_sub, box);
     if (gDepth.state == 1 || gDepth.state == 2)
         dx_depth_copied(context, source);
 }
 
 static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
-    ((DxCopy)dx_class(context)->copy)(context, target, source);
+    gDxD.hook_calls++;
+    ((DxCopy)dx_context_original(context, CONTEXT_COPY_RESOURCE))(context, target, source);
     if ((gDepth.state == 1 || gDepth.state == 2) && target != gDxD.staging)
         dx_depth_copied(context, source);
 }
@@ -781,6 +803,9 @@ static void dx_depth_present(void) {
         if (__atomic_compare_exchange_n(&gDepth.state, &expected, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             dx_log_counts("depth: gave up, copies seen ", gDxD.copies, ", from depth-stencil ", gDxD.depth_copies,
                           ", context classes hooked ", gDxD.count);
+            dx_log_counts("depth: immediate context reroutes ", gDxD.reroutes, ", ours now ",
+                          gDx.context && gDxD.routed && *(void ***)gDx.context == gDxD.routed, ", hook calls ",
+                          gDxD.hook_calls);
             depth_fail("the game copied no scene depth");
         }
     } else if (gDepth.state == 2 && gCap.presents >= gDepth.recorded_at + 2) {
@@ -827,7 +852,7 @@ static void __stdcall dx_clear_rtv_hook(void *context, void *view, const float *
         color = forced;
         __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
     }
-    ((DxClearView)dx_class(context)->clear_rtv)(context, view, color);
+    ((DxClearView)dx_context_original(context, CONTEXT_CLEAR_RENDER_TARGET_VIEW))(context, view, color);
 }
 
 static void dx_log_counts(const char *a, u32 x, const char *b, u32 y, const char *c, u32 z) {
@@ -872,26 +897,87 @@ static int dx_hook_context_class(void **vtable) {
     return ok ? 1 : -1;
 }
 
-// probe: the throwaway device at load; otherwise the game's own, from its first present.
+#define CONTEXT_METHODS 149  // ID3D11DeviceContext4
+#define STUB_BYTES 12
+
+// Points the context at our table (reused if this live table was rerouted before). 1: rerouted, 0: already ours,
+// -1: failed.
+static int dx_reroute(void *context) {
+    void **live = *(void ***)context;
+    u32 count = gDxD.count;
+    for (u32 i = 0; i < count; i++)
+        if (gDxD.classes[i].vtable == live)
+            return 0;
+    void **table = 0;
+    for (u32 i = 0; i < count && !table; i++)
+        if (gDxD.classes[i].live == live)
+            table = gDxD.classes[i].vtable;
+    if (!table) {
+        if (count >= DX_CONTEXT_CLASSES || live[CONTEXT_COPY_SUBRESOURCE_REGION] == (void *)dx_copy_region_hook ||
+            live[CONTEXT_COPY_RESOURCE] == (void *)dx_copy_hook ||
+            live[CONTEXT_CLEAR_RENDER_TARGET_VIEW] == (void *)dx_clear_rtv_hook)
+            return -1;
+        u64 size = (2 + CONTEXT_METHODS) * 8 + CONTEXT_METHODS * STUB_BYTES;
+        u8 *page = VirtualAlloc(0, size, 0x3000, 0x40);  // MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE
+        if (!page)
+            return -1;
+        table = (void **)page + 2;
+        table[-2] = live[-2];  // RTTI words in front of the table (MSVC: [-1], Itanium/mingw: [-2] and [-1])
+        table[-1] = live[-1];
+        u8 *stubs = page + (2 + CONTEXT_METHODS) * 8;
+        for (u32 i = 0; i < CONTEXT_METHODS; i++) {
+            u8 *stub = stubs + i * STUB_BYTES;
+            u64 entry = (u64)(uptr)&live[i];
+            stub[0] = 0x48;  // mov rax, &live[i]; jmp [rax]
+            stub[1] = 0xB8;
+            memcpy(stub + 2, &entry, 8);
+            stub[10] = 0xFF;
+            stub[11] = 0x20;
+            table[i] = stub;
+        }
+        table[CONTEXT_COPY_SUBRESOURCE_REGION] = (void *)dx_copy_region_hook;
+        table[CONTEXT_COPY_RESOURCE] = (void *)dx_copy_hook;
+        table[CONTEXT_CLEAR_RENDER_TARGET_VIEW] = (void *)dx_clear_rtv_hook;
+        FlushInstructionCache(GetCurrentProcess(), page, size);
+        struct DxContextClass *entry = &gDxD.classes[count];
+        entry->vtable = table;
+        entry->live = live;
+        __atomic_store_n(&gDxD.count, count + 1, __ATOMIC_RELEASE);
+    }
+    gDxD.routed = table;
+    gDxD.reroutes++;
+    __atomic_store_n((void ***)context, table, __ATOMIC_RELEASE);
+    return 1;
+}
+
+// Render thread, each present: put our table back if the runtime pointed the context elsewhere.
+static void dx_keep_routed(void) {
+    if (!gDx.context || !gDxD.routed || *(void ***)gDx.context == gDxD.routed)
+        return;
+    int r = dx_reroute(gDx.context);
+    if (gDxD.reroutes <= 3 || r < 0)
+        dx_log_counts("capture: the game's immediate context table changed, rerouted ", r > 0, ", reroutes ",
+                      gDxD.reroutes, ", classes ", gDxD.count);
+}
+
+// probe: the throwaway device at load (its deferred class only); otherwise the game's own, from its first present.
 static void dx_hook_scene(void *device, void *immediate, int probe) {
     if (!probe && !gDxD.count)
         return;  // the probe's hooks failed already: no depth or clear on this renderer
     void *deferred = 0;
     ((HRESULT(__stdcall *)(void *, u32, void **))VT(device, DEVICE_CREATE_DEFERRED_CONTEXT))(device, 0, &deferred);
-    int a = dx_hook_context_class(*(void ***)immediate);
     int b = deferred ? dx_hook_context_class(*(void ***)deferred) : 0;
     if (deferred)
         RELEASE(deferred);
+    if (probe) {
+        if (b < 0 || !gDxD.count)
+            return log_line("capture: D3D11 copy/clear hooks failed");
+        gClear.state = 1;
+        return log_line("capture: D3D11 depth and clear hooks installed (deferred class)");
+    }
+    int a = dx_reroute(immediate);
     if (a < 0 || b < 0)
-        return log_line(probe ? "capture: D3D11 copy/clear hooks failed"
-                              : "capture: D3D11 copy/clear hooks failed on the game's context class");
-    gClear.state = 1;
-    if (probe)
-        log_line(b ? "capture: D3D11 depth and clear hooks installed (immediate, deferred)"
-                   : "capture: D3D11 depth and clear hooks installed");
-    else if (a || b)
-        dx_log_counts("capture: the game's device has its own context classes: immediate ", (u32)a, ", deferred ",
-                      (u32)b, ", hooked ", gDxD.count);
-    else
-        log_line("capture: the game's context classes are the probe's");
+        return log_line("capture: D3D11 copy/clear hooks failed on the game's context");
+    dx_log_counts("capture: the game's immediate context rerouted ", (u32)a, ", own deferred class ", (u32)b,
+                  ", classes ", gDxD.count);
 }
