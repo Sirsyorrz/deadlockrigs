@@ -600,8 +600,12 @@ static int pawn_visit(void *context, uptr node, u32 index, const char *name) {
 // Models hidden by path prefix (the Map menu's NPC groups in a demo, where the server that removes them is missing:
 // the client ignores a UTIL_Remove of a networked entity). Their bones get scale 0 each time the game builds them,
 // so troopers and camps that spawn later are hidden at once. Entities bound to a slot (the add-on's own) are left.
+// The bones also go to HIDE_FLOOR: the game fills attachments from them after the hook, so the model's particles
+// (trooper sparks, medic glow) are emitted down there instead of where it stands. A fixed height, not a drop, so a
+// node whose bones the game didn't rebuild since the last hook can't sink further.
 #define HIDE_MAX 16
 #define HIDE_TEXT 64
+#define HIDE_FLOOR -12000.0f
 static struct {
     volatile u32 count;
     char prefix[HIDE_MAX][HIDE_TEXT];
@@ -667,8 +671,10 @@ static void pose_node(uptr node) {
     if (!bound && hidden_model(node)) {
         float *bones = *(float **)(node + NODE_MODEL_STATE + STATE_BONES);
         u32 game_count = *(u32 *)(node + NODE_MODEL_STATE + STATE_BONE_COUNT);
-        for (u32 i = 0; bones && i < game_count && i < MAX_BONES; i++)
+        for (u32 i = 0; bones && i < game_count && i < MAX_BONES; i++) {
+            bones[i * 8 + 2] = HIDE_FLOOR;
             bones[i * 8 + 3] = 0.0f;
+        }
     }
 }
 
