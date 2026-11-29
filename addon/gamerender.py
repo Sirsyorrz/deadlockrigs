@@ -221,12 +221,31 @@ SAVED_CVARS = os.path.expanduser('~/.cache/dlr-game/cvars.json')
 _HEADER = struct.Struct('!4sHIH')
 
 
+_found_game = []
+
+
+def _is_game(path):
+    # Not just the folder: sessions create <game>/citadel/dlrigs_bridge wherever game_dir() pointed, so a wrong
+    # guess once left an empty Deadlock/game in the default Steam library that matched ever after.
+    return os.path.isfile(os.path.join(path, 'citadel', 'gameinfo.gi'))
+
+
 def _steam_game_dir():
-    roots = [os.path.expanduser(p) for p in ('~/.local/share/Steam', '~/.steam/steam',
-                                             'C:/Program Files (x86)/Steam')]
-    for root in roots:
-        candidate = os.path.join(root, 'steamapps', 'common', 'Deadlock', 'game')
-        if os.path.isdir(candidate):
+    """Deadlock in any Steam library (registry SteamPath, default folders, libraryfolders.vdf), cached."""
+    if _found_game and _is_game(_found_game[0]):
+        return _found_game[0]
+    _found_game.clear()
+    from . import tools_module
+    try:
+        libraries = tools_module('pipeline').steam_libraries()
+    except Exception:  # noqa: BLE001 (tools/ missing or broken: the default folders below still work)
+        libraries = []
+    libraries += [os.path.expanduser(p) for p in ('~/.local/share/Steam', '~/.steam/steam',
+                                                  'C:/Program Files (x86)/Steam')]
+    for library in libraries:
+        candidate = os.path.join(library, 'steamapps', 'common', 'Deadlock', 'game')
+        if _is_game(candidate):
+            _found_game.append(candidate)
             return candidate
     return None
 
