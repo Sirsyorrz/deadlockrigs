@@ -229,21 +229,34 @@ class Session:
         nl = '\r\n' if '\r\n' in original else '\n'
         lines = original.split(nl)
         block = _search_paths_block(lines)
-        keys = {lines[i].split()[0].lower() for i in block if lines[i].split()}
-        out, inserted = [], False
+        # A tool block's Mod/Write go when the tool unmounts: only the file's own count.
+        keys, in_tool = set(), False
+        for i in block:
+            parts = lines[i].split()
+            if parts[:1] == ['//'] and len(parts) > 2 and parts[-1] in ('BEGIN', 'END'):
+                in_tool = parts[-1] == 'BEGIN'
+            elif parts and not in_tool:
+                keys.add(parts[0].lower())
+        out, inserted, tool_block = [], False, None
         for i, line in enumerate(lines):
             parts = line.split()
             key = parts[0].lower() if parts else ''
             if i not in block:
                 out.append(line)
                 continue
+            # Other tools (Hyperline/modlock: "// NAME BEGIN" ... "// NAME END") remove every Game line between
+            # their markers when they remount, ours too if it went in there: it goes above their block instead.
+            if key == '//' and len(parts) > 2 and parts[-1] in ('BEGIN', 'END'):
+                tool_block = len(out) if parts[-1] == 'BEGIN' else None
             if key == 'game' and not inserted:
                 indent = line[:len(line) - len(line.lstrip())]
                 # The stock file (since the 2026-09-29 update) has no Mod/Write keys, so the first Game path
                 # becomes MOD and the write path: the overlay would take both from citadel and the game dies with
                 # "Unable to read default keybinding configuration (user_keys_default)".
-                out += [f'{indent}{k}\t\t\t\tcitadel\t{MARK}' for k in ('Mod', 'Write') if k.lower() not in keys]
-                out.append(f'{indent}Game\t\t\t\t{OVERLAY}\t{MARK}')
+                ours = [f'{indent}{k}\t\t\t\tcitadel\t{MARK}' for k in ('Mod', 'Write') if k.lower() not in keys]
+                ours.append(f'{indent}Game\t\t\t\t{OVERLAY}\t{MARK}')
+                at = len(out) if tool_block is None else tool_block
+                out[at:at] = ours
                 inserted = True
             # Without mods: Deadlock Mod Manager's mounts are left out, so the session looks like the vanilla game.
             if key in ('game', 'addonroot') and not self.mods and len(parts) > 1 and parts[1] in MOD_PATHS:
