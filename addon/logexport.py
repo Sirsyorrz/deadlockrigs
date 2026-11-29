@@ -43,7 +43,12 @@ def log_files(context):
     if game:
         files += [('game/console.log', os.path.join(game, 'citadel', 'console.log')),
                   ('game/dlr_bridge.log', os.path.join(os.path.dirname(gamelaunch.bridge_path(game)),
-                                                       'dlr_bridge.log'))]
+                                                       'dlr_bridge.log')),
+                  # Mod managers and Hyperline edit its search paths too: the bridge's line can lose to theirs.
+                  ('game/gameinfo.gi', os.path.join(game, 'citadel', 'gameinfo.gi'))]
+    # A session's untouched copy, and copies kept aside when another tool rewrote the file mid-session.
+    for path in sorted(glob.glob(os.path.join(gamelaunch.state_dir(), 'gameinfo.gi.orig*'))):
+        files.append(('game/session/' + os.path.basename(path), path))
     work = work_dir(context)
     for path in glob.glob(os.path.join(work, '*', '*.log')) + glob.glob(os.path.join(work, 'maps', '*', '*.log')):
         files.append(('builds/' + os.path.relpath(path, work).replace(os.sep, '/'), path))
@@ -54,7 +59,7 @@ def log_files(context):
     return [(name, path) for name, path in files if os.path.isfile(path)], game
 
 
-def _info(context, game, missing):
+def _info(context, game, files, missing):
     from . import _job, output_dir, work_dir
     p = context.preferences.addons[__package__].preferences
     lines = [f'exported: {time.strftime("%Y-%m-%d %H:%M:%S")}',
@@ -69,6 +74,9 @@ def _info(context, game, missing):
              f'keep build files: {p.keep_build_files}',
              f'include mods (maps): {p.map_mods}',
              f'last build: {f"{_job.slug} {_job.kind}, {_job.status}" if _job else "none this session"}']
+    # A log the last session didn't rewrite is from an older one: the dates tell them apart.
+    lines += ['', 'file dates:'] + [f'  {name}: {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))}'
+                                    for name, path in files]
     if missing:
         lines += ['', 'not readable:'] + [f'  {m}' for m in missing]
     return '\n'.join(lines) + '\n'
@@ -113,7 +121,7 @@ class DLR_OT_export_logs(bpy.types.Operator, ExportHelper):
                         zf.write(sysinfo, 'blender_system_info.txt')
                     except (RuntimeError, OSError) as error:
                         missing.append(f'Blender system info: {error}')
-                zf.writestr('info.txt', _info(context, game, missing))
+                zf.writestr('info.txt', _info(context, game, files, missing))
         except OSError as error:
             self.report({'ERROR'}, f'Could not write {self.filepath}: {error}')
             return {'CANCELLED'}
