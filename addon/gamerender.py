@@ -3891,9 +3891,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
 
     def render(self, depsgraph):
         scene = depsgraph.scene
-        render = scene.render
-        scale = render.resolution_percentage / 100
-        width, height = int(render.resolution_x * scale), int(render.resolution_y * scale)
+        _full, (_x, _y, width, height) = render_region(scene.render)
         result = self.begin_result(0, 0, width, height)
         depth, proj, layers = None, None, {}
         self.matte = None
@@ -4018,8 +4016,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         # The original camera isn't moved to the frame in animation renders (own depsgraph): use the evaluated one.
         camera = scene.camera.evaluated_get(depsgraph)
         render = scene.render
-        proj = camera.calc_matrix_camera(depsgraph, x=width, y=height, scale_x=render.pixel_aspect_x,
+        (full_w, full_h), region = render_region(render)
+        proj = camera.calc_matrix_camera(depsgraph, x=full_w, y=full_h, scale_x=render.pixel_aspect_x,
                                          scale_y=render.pixel_aspect_y)
+        proj = region_proj(proj, full_w, full_h, *region)
         w, h = lk.bridge.size if lk.bridge else (16, 9)
         view = game_view(camera.matrix_world, proj, w / h, lk.min_vfov, bool(lk.bridge))
         # Before the puppets: their entities only reach the client near the hero.
@@ -4098,6 +4098,34 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                               premultiplied=transparent).reshape(-1, 4)
             layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
         return pixels, z, proj, layers
+
+
+def render_region(render):
+    """((full width, full height), (x, y, width, height)) of an F12 in pixels. Blender's own integer rules
+    (BKE_render_resolution, the border's disprect): with a Render Region the result Blender hands the engine is the
+    region's size, cropped or not."""
+    full_w = render.resolution_x * render.resolution_percentage // 100
+    full_h = render.resolution_y * render.resolution_percentage // 100
+    if not render.use_border:
+        return (full_w, full_h), (0, 0, full_w, full_h)
+    # float32 products as in C: 0.7 * 360 is 252 there, 251.99999 in doubles
+    fw, fh = np.float32(full_w), np.float32(full_h)
+    x0, x1 = (int(np.float32(render.border_min_x) * fw), int(np.float32(render.border_max_x) * fw))
+    y0, y1 = (int(np.float32(render.border_min_y) * fh), int(np.float32(render.border_max_y) * fh))
+    return (full_w, full_h), (x0, y0, max(x1 - x0, 1), max(y1 - y0, 1))
+
+
+def region_proj(proj, full_w, full_h, x, y, width, height):
+    """The camera projection narrowed to a pixel rectangle of the full frame (ndc = P00 u - P02 per axis)."""
+    if (x, y, width, height) == (0, 0, full_w, full_h):
+        return proj
+    proj = proj.copy()
+    for axis, start, size, full in ((0, x, width, full_w), (1, y, height, full_h)):
+        lo, hi = 2 * start / full - 1, 2 * (start + size) / full - 1
+        scale = 2 / (hi - lo)
+        proj[axis][axis] *= scale
+        proj[axis][2] = (proj[axis][2] + (lo + hi) / 2) * scale
+    return proj
 
 
 def motion_blur_steps(scene):
