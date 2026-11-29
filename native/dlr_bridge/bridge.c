@@ -597,9 +597,52 @@ static int pawn_visit(void *context, uptr node, u32 index, const char *name) {
 
 // Runs on the job threads right after the game has built a node's world-space bones, so the pose written here is
 // what the renderer draws this frame. A torn copy (Blender updating the slot meanwhile) is redone at once.
+// Models hidden by path prefix (the Map menu's NPC groups in a demo, where the server that removes them is missing:
+// the client ignores a UTIL_Remove of a networked entity). Their bones get scale 0 each time the game builds them,
+// so troopers and camps that spawn later are hidden at once. Entities bound to a slot (the add-on's own) are left.
+#define HIDE_MAX 16
+#define HIDE_TEXT 64
+static struct {
+    volatile u32 count;
+    char prefix[HIDE_MAX][HIDE_TEXT];
+} gHide;
+
+static int starts_with(const char *text, const char *prefix) {
+    for (; *prefix; text++, prefix++)
+        if (*text != *prefix)
+            return 0;
+    return 1;
+}
+
+static int hidden_model(uptr node) {
+    u32 count = __atomic_load_n(&gHide.count, __ATOMIC_ACQUIRE);
+    const char *name = *(const char **)(node + NODE_MODEL_STATE + STATE_MODEL_NAME);
+    if (!count || !name)
+        return 0;
+    for (u32 i = 0; i < count && i < HIDE_MAX; i++)
+        if (starts_with(name, gHide.prefix[i]))
+            return 1;
+    return 0;
+}
+
+static void hide_request(const u8 *packet, u32 n) {
+    u32 count = *(const u32 *)(packet + 4);
+    if (count > HIDE_MAX || n != 8 + count * HIDE_TEXT)
+        return;
+    __atomic_store_n(&gHide.count, 0, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < count; i++) {
+        memcpy(gHide.prefix[i], packet + 8 + i * HIDE_TEXT, HIDE_TEXT);
+        gHide.prefix[i][HIDE_TEXT - 1] = 0;
+    }
+    __atomic_store_n(&gHide.count, count, __ATOMIC_RELEASE);
+}
+
 static void pose_node(uptr node) {
+    int bound = 0;
     for (u32 i = 0; i < POSE_SLOTS; i++) {
         struct Slot *slot = &gSlots[i];
+        if (slot->node == node)
+            bound = 1;
         if (slot->node != node || !slot->active || slot->transform)
             continue;
         uptr bones = *(uptr *)(node + NODE_MODEL_STATE + STATE_BONES);
@@ -620,6 +663,12 @@ static void pose_node(uptr node) {
             after = slot->lock;
         } while ((before & 1) || before != after);
         return;
+    }
+    if (!bound && hidden_model(node)) {
+        float *bones = *(float **)(node + NODE_MODEL_STATE + STATE_BONES);
+        u32 game_count = *(u32 *)(node + NODE_MODEL_STATE + STATE_BONE_COUNT);
+        for (u32 i = 0; bones && i < game_count && i < MAX_BONES; i++)
+            bones[i * 8 + 3] = 0.0f;
     }
 }
 
@@ -2208,6 +2257,15 @@ static DWORD WINAPI net_thread(void *arg) {
             clear_request(packet);
             clear_status();
             sendto(s, (const char *)&gClearReply, sizeof(gClearReply), 0, &from, from_len);
+            continue;
+        }
+        if (n >= 8 && bytes_equal(packet, (const u8 *)"DLRN", 4)) {
+            // count u32, count x model path prefix[64] (count 0: hide nothing) -> "DLRN", count now hidden
+            hide_request(packet, (u32)n);
+            u8 reply[8] = {'D', 'L', 'R', 'N'};
+            u32 count = gHide.count;
+            memcpy(reply + 4, &count, 4);
+            sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
             continue;
         }
         if (n >= 16 && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
