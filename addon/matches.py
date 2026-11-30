@@ -52,14 +52,14 @@ def _retry_after(error):
     return 0
 
 
-def _api(path):
+def _api(path, missing=(404,)):
     try:
         with _open(API + path) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         if error.code == 429:
             raise RateLimited(_retry_after(error)) from None
-        if error.code == 404:
+        if error.code in missing:
             return None
         raise MatchError(f'The match server answered {error.code} {error.reason}') from None
     except (urllib.error.URLError, TimeoutError, OSError) as error:
@@ -73,6 +73,30 @@ def demo_url(match_id):
         raise MatchError(f'No replay found for match {match_id}. Check the ID; matches still being played have '
                          'no replay yet')
     return salts['demo_url']
+
+
+def _broadcast_up(url):
+    try:
+        with _open(url.rstrip('/') + '/sync') as response:
+            return response.status == 200
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def live_url(match_id):
+    """The broadcast URL of a match being played now. The list of live matches is free; asking the API to spectate a
+    match it doesn't list costs one of 6 an hour (a match someone spectated in the last hour is free)."""
+    for entry in _api('/matches/live/urls') or ():
+        if entry.get('match_id') == match_id and entry.get('broadcast_url'):
+            if _broadcast_up(entry['broadcast_url']):
+                return entry['broadcast_url']
+            raise MatchError(f'Match {match_id} is no longer live; download its replay instead')
+    found = _api(f'/matches/{match_id}/live/url', missing=(400, 404, 500))
+    # the API answers from its cache for an hour, so a match that has just ended still gets a (dead) URL
+    if not found or not found.get('broadcast_url') or not _broadcast_up(found['broadcast_url']):
+        raise MatchError(f'Match {match_id} is not being played right now. Check the ID; finished matches are '
+                         'downloaded as replays')
+    return found['broadcast_url']
 
 
 class Download:
