@@ -622,6 +622,11 @@ class PoseChannel:
         included). Bridges before it say "bad request" (ValueError)."""
         return struct.unpack_from('<f', self._client(6, entity, timeout=1.0, message=True))[0]
 
+    def client_bodygroup(self, entity, group, choice):
+        """Set a client-only model entity's bodygroup by name (choice in the vmdl's order). Bridges before it say
+        "bad request" (ValueError)."""
+        self._client(7, entity, body=struct.pack('<i', choice) + group.encode()[:200] + b'\0', timeout=2.0)
+
     def hide_models(self, prefixes):
         """Have the game draw no model whose path starts with one of `prefixes` (except ones a slot binds); an empty
         list shows them again. Bridges without it don't answer (TimeoutError)."""
@@ -747,8 +752,8 @@ class Puppet:
         self.turned_off = False
         self.render_only = not arm.visible_get()  # spawned for a render of a rig hidden in the viewport
 
-    def bodygroup_commands(self, obj):
-        """ent_fire lines for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
+    def changed_bodygroups(self, obj):
+        """(group, choice) for the rig's bodygroup_<group> choices that changed (same choice order as the vmdl)."""
         out = []
         for key, value in obj.items():
             if not key.startswith('bodygroup_') or not isinstance(value, (int, float)):
@@ -756,8 +761,12 @@ class Puppet:
             group, choice = key[len('bodygroup_'):], int(value)
             if self.bodygroups.get(group) != choice:
                 self.bodygroups[group] = choice
-                out.append(f'ent_fire {self.entity} SetBodygroup "{group},{choice}"')
+                out.append((group, choice))
         return out
+
+    def bodygroup_commands(self, obj):
+        return [f'ent_fire {self.entity} SetBodygroup "{group},{choice}"'
+                for group, choice in self.changed_bodygroups(obj)]
 
     def hidden_bones(self, depsgraph, render_hides):
         """Game bones that only carry meshes hidden in Blender's render (the Weapon/Pillow part toggles, bodygroup
@@ -3371,6 +3380,8 @@ class Link:
             anchor = dropped(anchor)
             data = struct.pack('<3ff4f', *anchor, 0.0, 0.0, 0.0, 0.0, 1.0) * len(puppet.bones)
         client = puppet.entity >= CLIENT_ONLY
+        if client:
+            self._client_bodygroups(puppet, obj)
         commands = () if client else puppet.bodygroup_commands(obj)
         if commands:
             self.con.send(*commands)
@@ -3390,6 +3401,14 @@ class Link:
             self.error = f'pose: {error}'
             return True
         return bound is not None and math.dist(bound['origin'], puppet.origin) <= ARRIVED
+
+    def _client_bodygroups(self, puppet, obj):
+        """A client puppet takes no inputs (no server in a demo): the bridge sets its bodygroups itself."""
+        for group, choice in puppet.changed_bodygroups(obj):
+            try:
+                self.poses.client_bodygroup(puppet.entity, group, choice)
+            except (OSError, ValueError, ConnectionError) as error:
+                gamelaunch.log(f'bodygroup {group} {choice} of {puppet.arm_name}: {error}')
 
     def reshoot(self):
         with self.lock:
