@@ -250,6 +250,7 @@ class Relay:
         self.ticks = {}  # fragment -> its first tick, for fragments with full + delta on disk
         self.gaps = set()  # fragments the CDN dropped before they were fetched
         self.final = None  # the fragment that ends the match
+        self.game_over = None  # tick of the match's GameOver message once a fetched fragment has it
         self.live = None  # the CDN's newest sync fragment: about live
         self.tps = 64
         self.fragment_ticks = 192
@@ -319,14 +320,15 @@ class Relay:
             return None
         return self.ticks[span[0]], self.ticks[span[1]] + self.fragment_ticks - 1
 
+    def end_tick(self):
+        """Last tick the game can show without leaving: the match's End state (~10 s after GameOver) ends playcast
+        and demo playback alike, and a seek past it throws the game out of the broadcast. None before GameOver."""
+        return self.game_over + AFTER_GAME_OVER * self.tps if self.game_over is not None else None
+
     def write_demo(self, out):
-        """The cached run (span) as a .dem; see write_demo. A demo stops playing at the match's End state (like
-        playcast), so one that reaches the match's end stops AFTER_GAME_OVER after GameOver."""
+        """The cached run (span) as a .dem; see write_demo. One that reaches the match's end stops at end_tick."""
         first, last = self.span()
-        end_tick = None
-        if self.final is not None and last >= self.final:
-            over = game_over_tick(self.folder, first, last)
-            end_tick = over + AFTER_GAME_OVER * self.tps if over is not None else None
+        end_tick = self.end_tick() if self.final is not None and last >= self.final else None
         return write_demo(self.folder, first, last, out, end_tick=end_tick)
 
     def status(self):
@@ -357,6 +359,8 @@ class Relay:
                 found = check(file.read())
             if found and found[2]:
                 self.final = max(self.ticks)
+            first, last = self.span()
+            self.game_over = game_over_tick(self.folder, first, last)
 
     def _save(self, name, body):
         part = self._path(name + '.part')
@@ -414,6 +418,11 @@ class Relay:
         if tick is None:
             os.remove(self._path(f'{number}_full'))
             return 'error'
+        if self.game_over is None:
+            try:
+                self.game_over = game_over_tick(self.folder, number, number, search=0)
+            except (OSError, EOFError, zlib.error):
+                pass
         with self._lock:
             self.ticks[number] = tick
         self.last_new = time.monotonic()

@@ -128,7 +128,8 @@ class LiveReplay(Replay):
         """(first, last) tick a seek may go to, or None. Back: the second cached fragment (a gototick into the first
         lands at the start of the second). Ahead: the game's live edge, LIVE_BACK fragments behind the relay's
         newest. playing: up to the newest, as the game plays on into what the relay fetches meanwhile (a playing
-        timeline that reaches the end loops back to the start)."""
+        timeline that reaches the end loops back to the start). Never past the relay's end_tick: the game leaves
+        the broadcast there."""
         found = self.relay.tick_range()
         if found is None:
             return None
@@ -136,6 +137,9 @@ class LiveReplay(Replay):
         first += self.relay.fragment_ticks
         if self.relay.state not in ('ended', 'stopped') and not playing:
             last -= livecast.LIVE_BACK * self.relay.fragment_ticks
+        end = self.relay.end_tick()
+        if end is not None:
+            last = min(last, end)
         return first, max(first, last)
 
     def frames(self, fps, playing=False):
