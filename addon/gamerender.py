@@ -1243,6 +1243,9 @@ class GameLight:
 
     def __init__(self, obj_name, entity, name, spec):
         self.obj_name, self.entity, self.name, self.spec = obj_name, entity, name, spec
+        # A client light's range changed in place to below what it was spawned with shadows its whole -Z cube face
+        # (a dark square under it), so an in-place range never goes below this.
+        self.spawn_range = spec[1]['range']
         self.sent = None  # (origin, angles)
         self.turned_off = False
 
@@ -2840,7 +2843,12 @@ class Link:
                 # no TurnOff without a server: the viewport spawns it again after the render
                 self.remove_light(light)
                 continue
-            classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
+            evaluated = obj.evaluated_get(depsgraph)
+            classname, keys, origin, angles = light_entity(evaluated)
+            if (light.entity >= CLIENT_ONLY and not evaluated.data.use_custom_distance
+                    and float(keys['range']) < float(light.spawn_range)):
+                # the automatic range only trims the faint tail: a longer one looks the same
+                keys['range'] = light.spawn_range
             if (classname, keys) != light.spec and self._light_in_place(light, classname, keys):
                 light.spec = (classname, keys)
             if (classname, keys) != light.spec:
@@ -2870,7 +2878,8 @@ class Link:
         first change of a session checks the game's fields are where the bridge expects them."""
         old_class, old_keys = light.spec
         if (light.entity < CLIENT_ONLY or not self.light_in_place or classname != old_class
-                or keys.get('enabled') != old_keys.get('enabled')):
+                or keys.get('enabled') != old_keys.get('enabled')
+                or float(keys['range']) < float(light.spawn_range)):
             return False
         try:
             checked = self.light_in_place == 'checked'
