@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 import bpy
 
@@ -495,7 +496,8 @@ def _download_poll():
 
 
 def _live_to_demo(scene, match_id, path):
-    """The game still shows the ended live match: play its downloaded replay from the same moment instead."""
+    """The game still shows the ended live match: play its downloaded replay from the same moment instead.
+    Returns whether it started loading."""
     lk = gamerender._link
     replay = lk.replay if lk is not None else None
     watch = _watch[0]
@@ -503,13 +505,14 @@ def _live_to_demo(scene, match_id, path):
         replay = watch.replay
     if (not isinstance(replay, LiveReplay) or replay.match_id != match_id or not lk.running or not lk.poses
             or _loading or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
-        return
+        return False
     try:
         play_demo(path, replay.game_time(scene.frame_current, fps(scene)))
         if watch is not None and watch.state == 'over':
             watch.state = 'stopped'
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         _load_error[0] = f'Could not play the replay: {error}'
+    return True
 
 
 class DLR_OT_replay_download(bpy.types.Operator):
@@ -566,6 +569,46 @@ class DLR_OT_replay_download(bpy.types.Operator):
         if not bpy.app.timers.is_registered(_download_poll):
             bpy.app.timers.register(_download_poll, first_interval=0.5)
         return {'FINISHED'}
+
+
+class DLR_OT_replay_play_recorded(bpy.types.Operator):
+    bl_idname = 'dlr.replay_play_recorded'
+    bl_label = 'Play Recorded Match'
+    bl_description = ('Play what the relay recorded of this live match (from a few minutes before you started '
+                      'watching to the end) as a replay, from the moment the game shows now. Unlike the live view it '
+                      'has the match\'s last half minute and player names')
+
+    @classmethod
+    def poll(cls, context):
+        lk = gamerender._link
+        return (lk is not None and lk.running and lk.poses is not None and not _loading
+                and recorded_relay(_watch[0]) is not None)
+
+    def execute(self, context):
+        watch = _watch[0]
+        relay = recorded_relay(watch)
+        path = relay.folder.rstrip('/\\') + '.dem'
+        try:
+            relay.write_demo(path)
+        except (OSError, ValueError, EOFError, zlib.error) as error:
+            self.report({'ERROR'}, f'Could not write the recorded match: {error}')
+            return {'CANCELLED'}
+        context.scene.dlr_replay_path = path
+        if not _live_to_demo(context.scene, watch.match_id, path):
+            try:
+                play_demo(path)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                self.report({'ERROR'}, f'Could not play the recorded match: {error}')
+                return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def recorded_relay(watch):
+    """The watched match's relay once it has stopped downloading with something cached, else None."""
+    relay = watch.relay if watch is not None else None
+    if relay is None or relay.state not in ('ended', 'stopped') or relay.span() is None:
+        return None
+    return relay
 
 
 class DLR_OT_replay_download_cancel(bpy.types.Operator):
@@ -651,8 +694,11 @@ class Watch:
         if self.state == 'loading':
             return f'Loading live match {self.match_id} ({time.time() - self.since:.0f} s)'
         if self.state == 'over':
-            return (f'Match {self.match_id}: the game left the broadcast (it does when the match ends). Download Full '
-                    'Replay plays the whole match from where you were')
+            if self.relay.state in ('starting', 'live'):
+                return (f'Match {self.match_id}: the game left the broadcast (it does when the match ends). Recording '
+                        f'the rest: {self.relay.status()}')
+            return (f'Match {self.match_id}: the game left the broadcast (it does when the match ends). Play Recorded '
+                    'Match plays the recording from where you were, Download Full Replay the whole match')
         return f'Match {self.match_id}: {self.relay.status()}'
 
 
@@ -791,6 +837,8 @@ def draw_download(context, col):
         row = uitext.label(context, col, watch.status(), icon=icon, buttons=1 if live else 0)
         if live:
             row.operator(DLR_OT_replay_watch_stop.bl_idname, text='', icon='CANCEL')
+        if recorded_relay(watch) is not None:
+            col.operator(DLR_OT_replay_play_recorded.bl_idname, icon='PLAY')
         if ((watch.state == 'over' or watch.state == 'watching' and watch.relay.state == 'ended')
                 and not (job is not None and job.busy and job.match_id == watch.match_id)):
             col.operator(DLR_OT_replay_download.bl_idname, text='Download Full Replay', icon='IMPORT').live = True
@@ -946,7 +994,8 @@ class DLR_PT_game_replay(bpy.types.Panel):
 
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,
-           DLR_OT_replay_download_cancel, DLR_OT_replay_watch_live, DLR_OT_replay_watch_stop, DLR_OT_replay_focus,
+           DLR_OT_replay_download_cancel, DLR_OT_replay_watch_live, DLR_OT_replay_watch_stop,
+           DLR_OT_replay_play_recorded, DLR_OT_replay_focus,
            DLR_OT_replay_markers, DLR_PT_game_replay)
 
 
