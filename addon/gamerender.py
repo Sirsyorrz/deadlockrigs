@@ -5408,6 +5408,8 @@ def _reload_poll():
     if r['steady'] and now - r['steady'] >= RELOAD_STEADY:
         try:
             connect(bpy.context, r['port'], r['setup'], launched=r['launched'])
+            if r['then'] and _link:
+                _link.con.send(*r['then'])
         except OSError as error:
             gamelaunch.log(f'map reload: could not connect again: {error}')
         finally:
@@ -5475,13 +5477,14 @@ def _redraw_properties():
                 area.tag_redraw()
 
 
-def reconnect_after_load(lk, label, setup=None):
-    """The game is loading something new (map, replay): drop the link and connect again once it draws steadily."""
+def reconnect_after_load(lk, label, setup=None, then=()):
+    """The game is loading something new (map, replay): drop the link and connect again once it draws steadily.
+    then: console commands sent once connected (unlike setup, not kept for later reloads)."""
     global _link, _reload
     lk.stop()
     _link = None
     _reload = {'port': lk.port, 'setup': lk.launch_setup if setup is None else setup, 'launched': lk.launched,
-               'since': time.time(), 'steady': None, 'last': -1, 'map': label}
+               'since': time.time(), 'steady': None, 'last': -1, 'map': label, 'then': tuple(then)}
     bpy.app.timers.register(_reload_poll, first_interval=1.0)
 
 

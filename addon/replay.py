@@ -721,7 +721,8 @@ def _left_live(lk, watch):
     watch.state = 'over'
     lk.replay = None
     lk.replay_playing = False
-    gamerender.reconnect_after_load(lk, 'the Hideout', setup=())
+    # The game opens its post-match scoreboard over the Hideout, and the bridge frames would show it.
+    gamerender.reconnect_after_load(lk, 'the Hideout', setup=(), then=('gameui_hide',))
 
 
 def _watch_poll():
