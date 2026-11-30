@@ -4,6 +4,8 @@
 //!   dlr_demo heroes <demo> <from> <to> <out> [step]  -> every hero pawn per demo tick in [from, to] (every
 //!                                                      step-th tick from `from`)
 //!   dlr_demo events <demo>                    -> JSON on stdout: hero kills and ability casts, by entity index
+//!   dlr_demo unpack <out>                     -> a zstd replay download from stdin, unpacked to <out> (Valve's
+//!                                                replay servers send zstd under a .dem.bz2 name)
 //!
 //! heroes file: b"DLRD", u32 version, u32 json length, JSON header, then records of HERO_RECORD (little endian):
 //! i32 tick, entity, hero_id, team, lifestate, health, f32 x y z (game units), body yaw, eye pitch, eye yaw.
@@ -182,11 +184,19 @@ fn events(path: &str) -> Res<()> {
     Ok(())
 }
 
+fn unpack(out: &str) -> Res<()> {
+    let mut file = BufWriter::new(File::create(out)?);
+    zstd::stream::copy_decode(std::io::stdin().lock(), &mut file)?;
+    file.flush()?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("info") if args.len() == 3 => info(&args[2]),
         Some("events") if args.len() == 3 => events(&args[2]),
+        Some("unpack") if args.len() == 3 => unpack(&args[2]),
         Some("heroes") if args.len() == 6 || args.len() == 7 => {
             let step = args.get(6).map_or(Ok(1), |s| s.parse::<i32>());
             match (args[3].parse(), args[4].parse(), step) {
@@ -194,7 +204,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step] | dlr_demo events <demo>".into()),
+        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step] | dlr_demo events <demo> | dlr_demo unpack <out>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -9,6 +9,7 @@ boon-deadlock = "=0.19.0"
 boon-proto = "=0.4.11152727"
 prost = "0.14"
 serde_json = "1"
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 lto = true
