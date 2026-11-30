@@ -135,3 +135,8 @@ static const u8 kSigSCENE_VIEW[] = {0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x
 static const u8 kSigSCENE_VIEWMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
 #define SIG_SCENE_VIEW_DELTA 0
 #define SIG_SCENE_VIEW_KIND 0
+
+static const u8 kSigPARTICLE_STOP[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x8b, 0xfa, 0x48, 0x8b, 0xd9, 0xe8, 0xbc, 0xef, 0x94, 0x00, 0x84, 0xc0, 0x0f, 0x84, 0xa7, 0x00, 0x00, 0x00};
+static const u8 kSigPARTICLE_STOPMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0};
+#define SIG_PARTICLE_STOP_DELTA 0
+#define SIG_PARTICLE_STOP_KIND 0

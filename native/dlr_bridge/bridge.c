@@ -1359,6 +1359,11 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 #define PARTICLE_LIST_EFFECT 0x18
 #define PARTICLE_EFFECT_COLLECTION 0x20
 #define PARTICLE_COLLECTION_AGE 0x40
+// UTIL_Remove only stops a system's emission: its particles live on until they die, which in a paused demo (no
+// simulation between pulses) can be many fires later. The stop with type 1 destroys them at once. Its read of
+// m_bActive (movzx eax, byte [rbx+0xdb0]) is checked so a lookalike function is never called.
+#define PARTICLE_STOP_DESTROY 1
+#define PARTICLE_STOP_CHECK 0x1c
 // C_OmniLight2 fields (client 6865), found by spawning lights that differ in one keyvalue. The add-on's idea of the
 // current values must match them before anything is written: a moved field fails the check instead of corrupting.
 #define LIGHT_COLOR_MODE 0xbb4
@@ -1378,6 +1383,7 @@ struct LightKeys {
     float brightness, skirt, size[3], range, inner_angle, outer_angle;
 };
 typedef void(__fastcall *LightUpdateFn)(uptr, u8);
+typedef void(__fastcall *ParticleStopFn)(uptr, i32);
 #define JOB_FREE 0
 #define JOB_QUEUED 1
 #define JOB_DONE 2
@@ -1449,6 +1455,8 @@ static struct {
     SetVectorFn set_origin, set_angles;
     InterpolateFn interpolate;
     LightUpdateFn light_update;
+    ParticleStopFn particle_stop;
+    uptr particle_vtable;
     void *mem;
     AllocFn alloc;
 } gSpawnFns;
@@ -1471,6 +1479,12 @@ static int resolve_spawn(void) {
     gSpawnFns.set_angles = (SetVectorFn)SIGNATURE(gClient, NODE_SET_ANGLES);
     gSpawnFns.interpolate = (InterpolateFn)SIGNATURE(gClient, ENT_INTERPOLATE);
     gSpawnFns.light_update = (LightUpdateFn)SIGNATURE(gClient, LIGHT_UPDATE);
+    static const u8 active_read[7] = {0x0f, 0xb6, 0x83, 0xb0, 0x0d, 0x00, 0x00};
+    uptr stop = SIGNATURE(gClient, PARTICLE_STOP);
+    if (stop && bytes_equal((const u8 *)stop + PARTICLE_STOP_CHECK, active_read, 7)) {
+        gSpawnFns.particle_stop = (ParticleStopFn)stop;
+        gSpawnFns.particle_vtable = rtti_vtable(gClient, ".?AVC_ParticleSystem@@");
+    }
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
         safe_read((uptr)gSpawnFns.mem, &vtable, 8))
@@ -1783,6 +1797,10 @@ static void run_job(struct SpawnJob *job, uptr system) {
     }
     if (job->op == SPAWN_OP_REMOVE) {
         forget_light(job->index);
+        uptr vtable = 0;
+        if (gSpawnFns.particle_stop && gSpawnFns.particle_vtable && safe_read(instance, &vtable, 8) &&
+            vtable == gSpawnFns.particle_vtable)
+            gSpawnFns.particle_stop(instance, PARTICLE_STOP_DESTROY);
         gSpawnFns.remove(instance);
     } else if (job->op == SPAWN_OP_MOVE && job->text_size >= 24 && safe_read(instance + ENTITY_SCENE_NODE, &node, 8) &&
                node) {

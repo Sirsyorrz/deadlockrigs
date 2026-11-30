@@ -72,6 +72,9 @@ TARGETS = [
     # decal shadows on (match maps) the lighting shader variant has no shadow atlas, so local lights cast nothing
     ('DECAL_SHADOWS', 'client', 'func', 0x63525a),
     ('SCENE_VIEW', 'scenesystem', 'func', 0x1b95e0),
+    # C_ParticleSystem's stop (entity, type: 0 stop emitting, 1 destroy now, 2 end cap; client-only entities only).
+    # Added from client 6883, so its rva is that build's: gen on 6868 would not find it
+    ('PARTICLE_STOP', 'client', 'func', 0x185c9e0),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 
