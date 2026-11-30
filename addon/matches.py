@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -19,6 +20,8 @@ API = 'https://api.deadlock-api.com/v1'
 USER_AGENT = 'DeadlockRigs (Blender add-on)'
 CHUNK = 1 << 20
 TIMEOUT = 30
+WAIT_POLL = 60.0  # the API caches a match's salts for 60 s
+STEAM_AFTER = 600.0
 
 
 class MatchError(Exception):
@@ -67,11 +70,30 @@ def _api(path, missing=(404,)):
         raise MatchError(f'Could not reach the match server: {reason}') from None
 
 
-def demo_url(match_id):
-    salts = _api(f'/matches/{match_id}/salts?disable_steam=true') or _api(f'/matches/{match_id}/salts')
-    if not salts or not salts.get('demo_url'):
-        raise MatchError(f'No replay found for match {match_id}. Check the ID; matches still being played have '
+class NoReplay(MatchError):
+    def __init__(self, match_id, known=False):
+        # The API has the match's metadata but no replay salt. Measured 2026-12-01: that stays so (still none a
+        # day later), though Valve has the file minutes after the match.
+        self.known = known
+        super().__init__(f'The match server has no replay link for match {match_id}: download it in Deadlock\'s '
+                         'match history' if known else
+                         f'No replay found for match {match_id}. Check the ID; matches still being played have '
                          'no replay yet')
+
+
+class ValveMissing(MatchError):
+    def __init__(self, match_id):
+        super().__init__(f'Valve no longer has the replay of match {match_id} (old replays are deleted)')
+
+
+def demo_url(match_id, steam=True):
+    """steam=False asks only the API's own records (free), not Steam (3 an hour)."""
+    salts = _api(f'/matches/{match_id}/salts?disable_steam=true')
+    if not salts and steam:
+        # 400: the API has the match from elsewhere and won't ask Steam
+        salts = _api(f'/matches/{match_id}/salts', missing=(400, 404))
+    if not salts or not salts.get('demo_url'):
+        raise NoReplay(match_id, known=bool(salts))
     return salts['demo_url']
 
 
@@ -102,16 +124,21 @@ def live_url(match_id):
 class Download:
     """One match download on its own thread. The panel reads state/got/size/message; done or failed at the end."""
 
-    def __init__(self, match_id, folder, tool):
+    def __init__(self, match_id, folder, tool, wait=0.0):
         self.match_id = match_id
         self.tool = tool  # dlr_demo, which unpacks zstd
         self.path = os.path.join(folder, f'{match_id}.dem')
-        self.state = 'starting'  # starting, downloading, done, failed, cancelled
+        # a match that has just ended: keep looking this many seconds for its replay to appear
+        self.wait = wait
+        self.since = 0.0
+        self.asked_steam = False
+        self.state = 'starting'  # starting, waiting, downloading, done, failed, cancelled
         self.got = 0
         self.size = 0
         self.message = ''
         self.cancel = False
         self.scene = ''  # the Blender scene whose replay field gets the file
+        self.play = False  # the add-on plays it once downloaded
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -120,11 +147,14 @@ class Download:
 
     @property
     def busy(self):
-        return self.state in ('starting', 'downloading')
+        return self.state in ('starting', 'waiting', 'downloading')
 
     def status(self):
         if self.state == 'starting':
             return f'Looking up match {self.match_id}'
+        if self.state == 'waiting':
+            return (f'Waiting for the replay of match {self.match_id}: Valve puts it up minutes after the end '
+                    f'({(time.monotonic() - self.since) / 60:.0f} min so far)')
         if self.size:
             return f'Downloading match {self.match_id}: {self.got / 1e6:.0f} of {self.size / 1e6:.0f} MB'
         return f'Downloading match {self.match_id}: {self.got / 1e6:.0f} MB'
@@ -132,9 +162,7 @@ class Download:
     def _run(self):
         part = self.path + '.part'
         try:
-            url = demo_url(self.match_id)
-            self.state = 'downloading'
-            self._fetch(url, part)
+            self._wait_and_fetch(part)
             if self.cancel:
                 self.state = 'cancelled'
                 return
@@ -153,13 +181,40 @@ class Download:
                 except OSError:
                     pass
 
+    def _wait_and_fetch(self, part):
+        """Download the replay; with wait, look again every WAIT_POLL s while the API doesn't know the match yet or
+        Valve doesn't have the file yet. Free lookups queue the match for the API's own Steam bots; a Steam lookup
+        (3 an hour) is spent once, after STEAM_AFTER s (Steam answers nothing right after the match ends)."""
+        self.since = time.monotonic()
+        steam = not self.wait
+        while True:
+            try:
+                url = demo_url(self.match_id, steam=steam)
+                self.state = 'downloading'
+                return self._fetch(url, part)
+            except (NoReplay, ValveMissing) as error:
+                waited = time.monotonic() - self.since
+                if not self.wait or getattr(error, 'known', False):
+                    raise
+                if waited >= self.wait:
+                    raise MatchError(f'The replay of match {self.match_id} is not up after {self.wait / 60:.0f} '
+                                     'min; download it in Deadlock\'s match history, or try again later') from None
+                steam = waited >= STEAM_AFTER and isinstance(error, NoReplay) and not self.asked_steam
+                self.asked_steam |= steam
+            self.state = 'waiting'
+            self.got = self.size = 0
+            end = time.monotonic() + WAIT_POLL
+            while time.monotonic() < end and not self.cancel:
+                time.sleep(0.25)
+            if self.cancel:
+                return
+
     def _fetch(self, url, part):
         try:
             response = _open(url)
         except urllib.error.HTTPError as error:
             if error.code in (403, 404, 410):
-                raise MatchError(f'Valve no longer has the replay of match {self.match_id} (old replays are '
-                                 'deleted)') from None
+                raise ValveMissing(self.match_id) from None
             raise MatchError(f'Valve\'s replay server answered {error.code} {error.reason}') from None
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise MatchError(f'Could not reach Valve\'s replay server: {getattr(error, "reason", error)}') from None

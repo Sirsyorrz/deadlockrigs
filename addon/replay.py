@@ -109,6 +109,7 @@ class LiveReplay(Replay):
     def __init__(self, relay, match_id):
         self.path = None  # no demo file: Mark Events can't read one
         self.relay = relay
+        self.match_id = match_id
         self.start_tick = 0
         self.name = f'Live match {match_id}'
         # A broadcast's gototick lands on a keyframe (fragment start): the one before the tick going forward, the
@@ -283,9 +284,10 @@ def _playback_stopped(scene, _depsgraph=None):
     request_seek(frame, rate)
 
 
-def _attach(lk, path, info):
-    """The game plays the demo: the timeline drives it from now on."""
-    _hold(lk, Replay(path, info))
+def _attach(lk, path, info, game_time=None):
+    """The game plays the demo: the timeline drives it from now on, from game_time if given."""
+    replay = Replay(path, info)
+    _hold(lk, replay)
     scene = bpy.context.scene
     rate = fps(scene)
     # the timeline spans the match
@@ -304,6 +306,8 @@ def _attach(lk, path, info):
         hero = hero_for_model(models.get(p['pawn'], ''))
         item.slug = hero['slug'] if hero else ''
         item.hero = hero['name'] if hero else f'hero {p["hero_id"]}'
+    if game_time is not None:
+        scene.frame_current = round(replay.frame(replay.clamp(game_time), rate))
     if not scene.frame_start <= scene.frame_current <= scene.frame_end:
         scene.frame_current = scene.frame_start
     request_seek(scene.frame_current, rate)
@@ -389,9 +393,9 @@ def _load_poll():
         return 0.5
     if state['tickcount'] < r['info']['server_start_tick'] or len(state['pawns']) < 2:
         return 0.5
-    path, info = r['path'], r['info']
+    path, info, game_time = r['path'], r['info'], r.get('game_time')
     _loading.clear()
-    _attach(lk, path, info)
+    _attach(lk, path, info, game_time)
     gamerender.replay_loading = False
     gamerender._redraw_properties()
     return None
@@ -414,22 +418,28 @@ class DLR_OT_replay_play(bpy.types.Operator):
             self.report({'ERROR'}, 'Pick a replay file (.dem) first')
             return {'CANCELLED'}
         try:
-            info = demo_info(path)
+            play_demo(path)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             self.report({'ERROR'}, f'Could not read the replay: {error}')
             return {'CANCELLED'}
-        stop_watching()
-        lk = gamerender._link
-        lk.replay = None
-        lk.remove_spawned()
-        lk.con.send('citadel_hud_visible 0', 'citadel_photomode_enabled 1', f'playdemo "{game_path(path)}"')
-        time.sleep(0.5)
-        gamerender.replay_loading = True
-        gamerender.reconnect_after_load(lk, f'replay {os.path.basename(path)}', setup=())
-        _load_error[0] = ''
-        _loading.update({'path': path, 'info': info, 'since': time.time()})
-        bpy.app.timers.register(_load_poll, first_interval=2.0)
         return {'FINISHED'}
+
+
+def play_demo(path, game_time=None):
+    """Load the demo in the connected game; the timeline starts at game_time (the match's clock) if given."""
+    info = demo_info(path)
+    stop_watching()
+    lk = gamerender._link
+    lk.replay = None
+    lk.remove_spawned()
+    lk.con.send('citadel_hud_visible 0', 'citadel_photomode_enabled 1', f'playdemo "{game_path(path)}"')
+    time.sleep(0.5)
+    gamerender.replay_loading = True
+    gamerender.reconnect_after_load(lk, f'replay {os.path.basename(path)}', setup=())
+    _load_error[0] = ''
+    _loading.update({'path': path, 'info': info, 'since': time.time(), 'game_time': game_time})
+    if not bpy.app.timers.is_registered(_load_poll):
+        bpy.app.timers.register(_load_poll, first_interval=2.0)
 
 
 def replays_dir():
@@ -460,6 +470,7 @@ class DLR_OT_replay_browse(bpy.types.Operator):
         return {'FINISHED'}
 
 
+REPLAY_WAIT = 900.0  # seconds Download Full Replay keeps looking for the replay of a live match that ended
 LIMIT_WARNING = ('Downloads and live watching are rate limited (about 3 downloads and 6 live matches an hour). For '
                  'past matches download the replay in Deadlock (match history) and pick it with the folder button; '
                  'use the match ID here to watch a live game.')
@@ -477,7 +488,22 @@ def _download_poll():
     if job.state == 'done':
         scene = bpy.data.scenes.get(job.scene) or bpy.context.scene
         scene.dlr_replay_path = job.path
+        if job.play:
+            _live_to_demo(scene, job.match_id, job.path)
     return None
+
+
+def _live_to_demo(scene, match_id, path):
+    """The game still shows the ended live match: play its downloaded replay from the same moment instead."""
+    lk = gamerender._link
+    replay = lk.replay if lk is not None else None
+    if (not isinstance(replay, LiveReplay) or replay.match_id != match_id or not lk.running or not lk.poses
+            or _loading or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
+        return
+    try:
+        play_demo(path, replay.game_time(scene.frame_current, fps(scene)))
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        _load_error[0] = f'Could not play the replay: {error}'
 
 
 class DLR_OT_replay_download(bpy.types.Operator):
@@ -486,13 +512,25 @@ class DLR_OT_replay_download(bpy.types.Operator):
     bl_description = ('Download this match\'s replay into the game\'s replay folder. Limited to about 3 an hour for '
                       'matches nobody has looked up before: past matches download faster in Deadlock\'s match history')
 
+    live: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
     @classmethod
     def poll(cls, context):
         return bpy.app.online_access and not (_download[0] and _download[0].busy)
 
+    @classmethod
+    def description(cls, context, properties):
+        if properties.live:
+            return ('Download the whole match and play it from the moment the game shows now. Valve puts the replay '
+                    'up a few minutes after the match ends: this waits for it')
+        return cls.bl_description
+
     def execute(self, context):
         scene = context.scene
-        match_id = matches.parse_match_id(scene.dlr_match_id)
+        watch = _watch[0]
+        if self.live and watch is None:
+            return {'CANCELLED'}
+        match_id = watch.match_id if self.live else matches.parse_match_id(scene.dlr_match_id)
         if match_id is None:
             self.report({'ERROR'}, 'Type a match ID (the number in the game\'s match history)')
             return {'CANCELLED'}
@@ -505,15 +543,19 @@ class DLR_OT_replay_download(bpy.types.Operator):
         if os.path.isfile(path):
             scene.dlr_replay_path = path
             _download[0] = None
-            self.report({'INFO'}, f'Match {match_id} is downloaded already')
+            if self.live:
+                _live_to_demo(scene, match_id, path)
+            else:
+                self.report({'INFO'}, f'Match {match_id} is downloaded already')
             return {'FINISHED'}
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as error:
             self.report({'ERROR'}, f'Could not make the replay folder: {error}')
             return {'CANCELLED'}
-        job = matches.Download(match_id, folder, tool_path())
+        job = matches.Download(match_id, folder, tool_path(), wait=REPLAY_WAIT if self.live else 0.0)
         job.scene = scene.name
+        job.play = self.live
         _download[0] = job.start()
         if not bpy.app.timers.is_registered(_download_poll):
             bpy.app.timers.register(_download_poll, first_interval=0.5)
@@ -717,6 +759,9 @@ def draw_download(context, col):
         row = uitext.label(context, col, watch.status(), icon=icon, buttons=1 if live else 0)
         if live:
             row.operator(DLR_OT_replay_watch_stop.bl_idname, text='', icon='CANCEL')
+        if (watch.state == 'watching' and watch.relay.state == 'ended'
+                and not (job is not None and job.busy and job.match_id == watch.match_id)):
+            col.operator(DLR_OT_replay_download.bl_idname, text='Download Full Replay', icon='IMPORT').live = True
     if not bpy.app.online_access:
         uitext.label(context, col, 'Downloads need Allow Online Access (Preferences > System)', icon='INFO')
     uitext.label(context, col, LIMIT_WARNING, icon='INFO')
