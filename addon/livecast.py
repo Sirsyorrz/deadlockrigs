@@ -87,6 +87,7 @@ class Relay:
         self.ticks = {}  # fragment -> its first tick, for fragments with full + delta on disk
         self.gaps = set()  # fragments the CDN dropped before they were fetched
         self.final = None  # the fragment that ends the match
+        self.live = None  # the CDN's newest sync fragment: about live
         self.tps = 64
         self.fragment_ticks = 192
         self.state = 'starting'  # starting, live, ended, failed, stopped
@@ -117,6 +118,8 @@ class Relay:
 
     def stop(self):
         self._stop.set()
+        if self.state != 'failed':
+            self.state = 'stopped'
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -138,6 +141,13 @@ class Relay:
             while first - 1 in self.ticks:
                 first -= 1
             return first, last
+
+    def caught_up(self):
+        """The cache reaches live (or the match's end)."""
+        span = self.span()
+        if not span:
+            return False
+        return (self.final is not None and span[1] >= self.final) or (self.live is not None and span[1] >= self.live)
 
     def tick_range(self):
         """First and last tick the game can play from the cache, or None."""
@@ -189,7 +199,7 @@ class Relay:
             return None
         try:
             sync = json.loads(body)
-            int(sync['fragment'])
+            self.live = int(sync['fragment'])
             return sync
         except (ValueError, KeyError, TypeError):
             return None

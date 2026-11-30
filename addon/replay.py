@@ -12,7 +12,7 @@ import time
 
 import bpy
 
-from . import gamerender, matches, uitext
+from . import gamerender, livecast, matches, uitext
 
 TICK_RATE = 64
 INTERP_TICKS = 2
@@ -315,6 +315,7 @@ class DLR_OT_replay_play(bpy.types.Operator):
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             self.report({'ERROR'}, f'Could not read the replay: {error}')
             return {'CANCELLED'}
+        stop_watching()
         lk = gamerender._link
         lk.replay = None
         lk.remove_spawned()
@@ -430,18 +431,183 @@ class DLR_OT_replay_download_cancel(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class Watch:
+    """A live match: looked up and relayed on threads (livecast.Relay), then played in the game by _watch_poll."""
+
+    def __init__(self, match_id, folder):
+        self.match_id = match_id
+        self.folder = folder  # the relay keeps each broadcast in a folder of its own below this
+        self.state = 'looking'  # looking, caching, loading, watching, failed, stopped
+        self.message = ''
+        self.relay = None
+        self.since = time.time()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    @property
+    def busy(self):
+        return self.state in ('looking', 'caching', 'loading')
+
+    def _run(self):
+        try:
+            url = matches.live_url(self.match_id)
+        except matches.MatchError as error:
+            self.message, self.state = str(error), 'failed'
+            return
+        if self.state != 'looking':
+            return  # stopped meanwhile
+        relay = livecast.Relay(url, os.path.join(self.folder, url.rstrip('/').rsplit('/', 1)[-1]))
+        try:
+            self.relay = relay.start()
+        except OSError as error:
+            self.message, self.state = f'Could not start the live relay: {error}', 'failed'
+            return
+        self.state = 'caching'
+
+    def ready(self):
+        """The relay's cache reaches live: the game starts a few fragments behind its newest. Pointed at the relay
+        earlier, the game starts minutes behind live (the relay fetches from the oldest fragment the CDN has)."""
+        return self.relay is not None and (self.relay.caught_up() or self.relay.state == 'ended')
+
+    def stop(self):
+        if self.state not in ('failed', 'stopped'):
+            self.state = 'stopped'
+        if self.relay is not None:
+            # joining the download thread can take a fetch's timeout: not on Blender's main thread
+            threading.Thread(target=self.relay.stop, daemon=True).start()
+
+    def status(self):
+        if self.state == 'failed':
+            return self.message
+        if self.state == 'looking':
+            return f'Looking up live match {self.match_id}'
+        if self.state == 'caching':
+            span, live = self.relay.span(), self.relay.live
+            if span and live is not None and live > span[1]:
+                behind = (live - span[1]) * self.relay.fragment_ticks / self.relay.tps
+                return f'Match {self.match_id}: catching up with live, {behind:.0f} s to go'
+            return f'Match {self.match_id}: {self.relay.status()}'
+        if self.state == 'loading':
+            return f'Loading live match {self.match_id} ({time.time() - self.since:.0f} s)'
+        return f'Match {self.match_id}: {self.relay.status()}'
+
+
+_watch = [None]  # the live match being watched (or the last one, for its message)
+
+
+def stop_watching():
+    if _watch[0] is not None and _watch[0].state not in ('failed', 'stopped'):
+        _watch[0].stop()
+
+
+def _watch_poll():
+    """Points the game at the relay once it has enough cached, waits for the match to draw, then redraws the panel
+    for the relay's progress."""
+    gamerender._redraw_properties()
+    w = _watch[0]
+    if w is None or w.state in ('failed', 'stopped'):
+        return None
+    if w.relay is not None and w.relay.state == 'failed':
+        w.message, w.state = w.relay.message, 'failed'
+        gamerender.replay_loading = False
+        return None
+    lk = gamerender._link
+    if w.state == 'caching' and w.ready():
+        if lk is None or not lk.running or not lk.poses:
+            w.message, w.state = 'Connect to the game to watch a live match', 'failed'
+            w.stop()
+            return None
+        lk.replay = None
+        lk.remove_spawned()
+        lk.con.send('citadel_hud_visible 0', 'citadel_photomode_enabled 1', f'playcast "{w.relay.url}"')
+        time.sleep(0.5)
+        gamerender.replay_loading = True
+        gamerender.reconnect_after_load(lk, f'live match {w.match_id}', setup=())
+        w.state, w.since = 'loading', time.time()
+    elif w.state == 'loading':
+        if time.time() - w.since > LOAD_TIMEOUT:
+            w.message, w.state = 'The live match did not load in time', 'failed'
+            gamerender.replay_loading = False
+            return None
+        try:
+            loaded = lk is not None and lk.running and lk.poses and len(lk.poses.pawns()['pawns']) >= 2
+        except OSError:
+            loaded = False
+        if loaded:
+            w.state = 'watching'
+            gamerender.replay_loading = False
+    return 0.5 if w.busy else 2.0
+
+
+class DLR_OT_replay_watch_live(bpy.types.Operator):
+    bl_idname = 'dlr.replay_watch_live'
+    bl_label = 'Watch Live'
+    bl_description = ('Watch this match live in the connected game. Everything from a few minutes before is kept on '
+                      'disk (about 10 MB a minute) in the replay folder\'s live folder, so you can go back. Limited to '
+                      'about 6 an hour for matches that aren\'t in the list of popular live matches')
+
+    @classmethod
+    def poll(cls, context):
+        lk = gamerender._link
+        return (bpy.app.online_access and lk is not None and lk.running and lk.poses is not None and not _loading
+                and not (_watch[0] and _watch[0].busy))
+
+    def execute(self, context):
+        match_id = matches.parse_match_id(context.scene.dlr_match_id)
+        if match_id is None:
+            self.report({'ERROR'}, 'Type a match ID (the number in the game\'s match history)')
+            return {'CANCELLED'}
+        game = gamerender.game_dir()
+        if not game or not os.path.isdir(os.path.join(game, 'citadel')):
+            self.report({'ERROR'}, 'Deadlock was not found: set its folder in the add-on preferences')
+            return {'CANCELLED'}
+        stop_watching()
+        _watch[0] = Watch(match_id, os.path.join(game, 'citadel', 'replays', 'live')).start()
+        if not bpy.app.timers.is_registered(_watch_poll):
+            bpy.app.timers.register(_watch_poll, first_interval=0.5)
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_watch_stop(bpy.types.Operator):
+    bl_idname = 'dlr.replay_watch_stop'
+    bl_label = 'Stop Watching'
+    bl_description = 'Stop downloading the live match. The game stops where the download ended'
+
+    @classmethod
+    def poll(cls, context):
+        return _watch[0] is not None and _watch[0].state not in ('failed', 'stopped')
+
+    def execute(self, context):
+        if _watch[0].state == 'loading':
+            gamerender.replay_loading = False
+        _watch[0].stop()
+        gamerender._redraw_properties()
+        return {'FINISHED'}
+
+
 def draw_download(context, col):
     scene = context.scene
     job = _download[0]
+    watch = _watch[0]
     row = col.row(align=True)
     row.prop(scene, 'dlr_match_id', text='Match')
     if job is not None and job.busy:
         row.operator(DLR_OT_replay_download_cancel.bl_idname, text='', icon='CANCEL')
-        uitext.label(context, col, job.status(), icon='TIME')
     else:
         row.operator(DLR_OT_replay_download.bl_idname, text='', icon='IMPORT')
-        if job is not None and job.state == 'failed':
-            uitext.label(context, col, job.message, icon='ERROR')
+    row.operator(DLR_OT_replay_watch_live.bl_idname, text='', icon='PLAY')
+    if job is not None and job.busy:
+        uitext.label(context, col, job.status(), icon='TIME')
+    elif job is not None and job.state == 'failed':
+        uitext.label(context, col, job.message, icon='ERROR')
+    if watch is not None:
+        icon = {'failed': 'ERROR', 'watching': 'REC', 'stopped': 'PAUSE'}.get(watch.state, 'TIME')
+        live = watch.state not in ('failed', 'stopped')
+        row = uitext.label(context, col, watch.status(), icon=icon, buttons=1 if live else 0)
+        if live:
+            row.operator(DLR_OT_replay_watch_stop.bl_idname, text='', icon='CANCEL')
     if not bpy.app.online_access:
         uitext.label(context, col, 'Downloads need Allow Online Access (Preferences > System)', icon='INFO')
     uitext.label(context, col, LIMIT_WARNING, icon='INFO')
@@ -593,7 +759,8 @@ class DLR_PT_game_replay(bpy.types.Panel):
 
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,
-           DLR_OT_replay_download_cancel, DLR_OT_replay_focus, DLR_OT_replay_markers, DLR_PT_game_replay)
+           DLR_OT_replay_download_cancel, DLR_OT_replay_watch_live, DLR_OT_replay_watch_stop, DLR_OT_replay_focus,
+           DLR_OT_replay_markers, DLR_PT_game_replay)
 
 
 def register():
@@ -618,11 +785,12 @@ def unregister():
                               (bpy.app.handlers.animation_playback_post, _playback_stopped)):
         if handler in handlers:
             handlers.remove(handler)
-    for timer in (_load_poll, _download_poll):
+    for timer in (_load_poll, _download_poll, _watch_poll):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     if _download[0] is not None:
         _download[0].cancel = True
+    stop_watching()
     del bpy.types.Scene.dlr_match_id
     del bpy.types.Scene.dlr_replay_players
     del bpy.types.Scene.dlr_replay_live
