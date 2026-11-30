@@ -300,6 +300,7 @@ class Netcon:
         self.ready = threading.Event()
         self.lines = []
         self.received = 0  # lines ever appended; mark()/since() count from it
+        self.watched = []  # (text, Event) from watch()
         self.lines_lock = threading.Lock()
         self.send_lock = threading.Lock()
         threading.Thread(target=self._drain, daemon=True).start()
@@ -332,11 +333,23 @@ class Netcon:
                         new = text.splitlines()
                         self.lines.extend(new)
                         self.received += len(new)
+                        for watched, event in self.watched:
+                            if any(watched in line for line in new):
+                                event.set()
+                        self.watched = [w for w in self.watched if not w[1].is_set()]
                         # Midtown can print hundreds of lines a second (shadow atlas, prediction): keep enough that a
                         # reply isn't pushed out before it is read.
                         del self.lines[:-4000]
         self.alive = False
         self.ready.set()
+
+    def watch(self, text):
+        """An Event set once a console line containing text is printed. Lines are checked as they arrive, so a
+        busy console can't push one out before it is seen."""
+        event = threading.Event()
+        with self.lines_lock:
+            self.watched.append((text, event))
+        return event
 
     def mark(self):
         """A place in the console output: since(mark) is every line printed after it."""

@@ -336,6 +336,7 @@ def _attach_live(lk, watch):
     """The game plays the live match: the timeline drives it from the moment it shows now. A broadcast has no
     player list: the heroes come from the pawns (no names or teams)."""
     replay = LiveReplay(watch.relay, watch.match_id)
+    watch.left = lk.con.watch('NETWORK_DISCONNECT_HLTVSTOP')
     try:
         now = lk.poses.time(False, lk.time_step)['game_time']
     except OSError:
@@ -497,11 +498,16 @@ def _live_to_demo(scene, match_id, path):
     """The game still shows the ended live match: play its downloaded replay from the same moment instead."""
     lk = gamerender._link
     replay = lk.replay if lk is not None else None
+    watch = _watch[0]
+    if not isinstance(replay, LiveReplay) and watch is not None and watch.state == 'over':
+        replay = watch.replay
     if (not isinstance(replay, LiveReplay) or replay.match_id != match_id or not lk.running or not lk.poses
             or _loading or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
         return
     try:
         play_demo(path, replay.game_time(scene.frame_current, fps(scene)))
+        if watch is not None and watch.state == 'over':
+            watch.state = 'stopped'
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         _load_error[0] = f'Could not play the replay: {error}'
 
@@ -582,9 +588,11 @@ class Watch:
     def __init__(self, match_id, folder):
         self.match_id = match_id
         self.folder = folder  # the relay keeps each broadcast in a folder of its own below this
-        self.state = 'looking'  # looking, caching, loading, watching, failed, stopped
+        self.state = 'looking'  # looking, caching, loading, watching, over, failed, stopped
         self.message = ''
         self.relay = None
+        self.left = None  # Event: the game left the broadcast
+        self.replay = None  # the LiveReplay the game played until the match was over
         self.since = time.time()
 
     def start(self):
@@ -616,8 +624,14 @@ class Watch:
         earlier, the game starts minutes behind live (the relay fetches from the oldest fragment the CDN has)."""
         return self.relay is not None and (self.relay.caught_up() or self.relay.state == 'ended')
 
+    def relaying(self):
+        """Stop Watching has something to stop."""
+        if self.state in ('failed', 'stopped'):
+            return False
+        return self.state != 'over' or self.relay.state in ('starting', 'live')
+
     def stop(self):
-        if self.state not in ('failed', 'stopped'):
+        if self.state not in ('failed', 'stopped', 'over'):
             self.state = 'stopped'
         if self.relay is not None:
             # joining the download thread can take a fetch's timeout: not on Blender's main thread
@@ -636,6 +650,9 @@ class Watch:
             return f'Match {self.match_id}: {self.relay.status()}'
         if self.state == 'loading':
             return f'Loading live match {self.match_id} ({time.time() - self.since:.0f} s)'
+        if self.state == 'over':
+            return (f'Match {self.match_id}: the game left the broadcast (it does when the match ends). Download Full '
+                    'Replay plays the whole match from where you were')
         return f'Match {self.match_id}: {self.relay.status()}'
 
 
@@ -643,8 +660,18 @@ _watch = [None]  # the live match being watched (or the last one, for its messag
 
 
 def stop_watching():
-    if _watch[0] is not None and _watch[0].state not in ('failed', 'stopped'):
+    if _watch[0] is not None and _watch[0].relaying():
         _watch[0].stop()
+
+
+def _left_live(lk, watch):
+    """The game leaves a broadcast by itself once the match is over (the stream's game state turns to End, about
+    half a minute before the relay's last fragment) and loads the Hideout: nothing is left to seek in."""
+    watch.replay = lk.replay
+    watch.state = 'over'
+    lk.replay = None
+    lk.replay_playing = False
+    gamerender.reconnect_after_load(lk, 'the Hideout', setup=())
 
 
 def _watch_poll():
@@ -654,6 +681,8 @@ def _watch_poll():
     w = _watch[0]
     if w is None or w.state in ('failed', 'stopped'):
         return None
+    if w.state == 'over':
+        return 2.0 if w.relaying() else None  # the relay's progress
     if w.relay is not None and w.relay.state == 'failed':
         w.message, w.state = w.relay.message, 'failed'
         gamerender.replay_loading = False
@@ -685,6 +714,9 @@ def _watch_poll():
             gamerender.replay_loading = False
             _attach_live(lk, w)
     elif w.state == 'watching' and lk is not None and isinstance(lk.replay, LiveReplay) and lk.replay.relay is w.relay:
+        if w.left is not None and w.left.is_set():
+            _left_live(lk, w)
+            return 2.0
         _live_range(bpy.context.scene, lk.replay, lk.replay_playing)
     return 0.5 if w.busy else 2.0
 
@@ -725,7 +757,7 @@ class DLR_OT_replay_watch_stop(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _watch[0] is not None and _watch[0].state not in ('failed', 'stopped')
+        return _watch[0] is not None and _watch[0].relaying()
 
     def execute(self, context):
         if _watch[0].state == 'loading':
@@ -754,12 +786,12 @@ def draw_download(context, col):
     elif job is not None and job.state == 'failed':
         uitext.label(context, col, job.message, icon='ERROR')
     if watch is not None:
-        icon = {'failed': 'ERROR', 'watching': 'REC', 'stopped': 'PAUSE'}.get(watch.state, 'TIME')
-        live = watch.state not in ('failed', 'stopped')
+        icon = {'failed': 'ERROR', 'watching': 'REC', 'stopped': 'PAUSE', 'over': 'INFO'}.get(watch.state, 'TIME')
+        live = watch.relaying()
         row = uitext.label(context, col, watch.status(), icon=icon, buttons=1 if live else 0)
         if live:
             row.operator(DLR_OT_replay_watch_stop.bl_idname, text='', icon='CANCEL')
-        if (watch.state == 'watching' and watch.relay.state == 'ended'
+        if ((watch.state == 'over' or watch.state == 'watching' and watch.relay.state == 'ended')
                 and not (job is not None and job.busy and job.match_id == watch.match_id)):
             col.operator(DLR_OT_replay_download.bl_idname, text='Download Full Replay', icon='IMPORT').live = True
     if not bpy.app.online_access:
