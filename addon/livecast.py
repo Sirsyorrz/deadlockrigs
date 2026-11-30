@@ -34,6 +34,10 @@ POLL = 1.0
 WORKERS = 8  # one CDN connection gives ~250 KB/s, about live rate: catching up needs several
 LIVE_AHEAD = 8  # the CDN has fragments up to about its sync fragment + 8
 LIVE_BACK = 4  # fragments behind the newest the game starts a live match
+DEMO_FULL_EVERY = 10  # fragments between a demo's full packets: a seek replays at most this many fragments
+DEMO_VERSION_GUID = b'8e9d71ab-04a1-4c01-bb61-acfede27c046'  # the game's own match demos carry this one
+GAME_OVER = 346  # user message k_EUserMsg_GameOver
+AFTER_GAME_OVER = 5  # seconds a demo keeps after GameOver: the End state follows ~10 s later and ends playback
 
 
 def first_tick(body):
@@ -63,6 +67,165 @@ def check(body):
         last = tick
         at += PACKET.size + size
     return (first, last, False) if at == len(data) and first is not None else None
+
+
+def _varint(n):
+    n &= 0xffffffff
+    out = bytearray()
+    while n > 0x7f:
+        out.append(n & 0x7f | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _pb_bytes(field, data):
+    return _varint(field << 3 | 2) + _varint(len(data)) + data
+
+
+def _pb_int(field, value):
+    return _varint(field << 3) + _varint(value)
+
+
+def _demo_command(command, tick, data):
+    return _varint(command) + _varint(tick) + _varint(len(data)) + data
+
+
+def _packets(path):
+    """(command, tick, payload) of a stored fragment; the stop packet that ends a match is left out."""
+    with open(path, 'rb') as file:
+        data = gzip.decompress(file.read())
+    at = 0
+    while at + PACKET.size <= len(data):
+        command, tick, _, size = PACKET.unpack_from(data, at)
+        at += PACKET.size
+        yield command, tick, data[at:at + size]
+        at += size
+
+
+def _ubitvar(value, at):
+    """Source 2's ubitvar at bit `at` of a little-endian bit stream: (value, bit after it)."""
+    low = (value >> at) & 0x3f
+    extra = {16: 4, 32: 8, 48: 28}.get(low & 0x30, 0)
+    high = (value >> (at + 6)) & ((1 << extra) - 1)
+    return (low & 15) | (high << 4) if extra else low, at + 6 + extra
+
+
+def _net_message(value, at):
+    """The net message at bit `at` (ubitvar type, varint size, payload): (type, bit after it)."""
+    kind, at = _ubitvar(value, at)
+    size = shift = 0
+    while True:
+        byte = (value >> at) & 0xff
+        at += 8
+        size |= (byte & 0x7f) << shift
+        shift += 7
+        if not byte & 0x80:
+            return kind, at + size * 8
+
+
+def _message_bits(data):
+    """Bits the net messages of a packet bit stream take, without the padding after them."""
+    value, at, total = int.from_bytes(data, 'little'), 0, len(data) * 8
+    while at + 8 <= total:
+        at = _net_message(value, at)[1]
+    return min(at, total)
+
+
+def _message_kinds(data):
+    """Types of the net messages in a packet bit stream."""
+    value, at, total = int.from_bytes(data, 'little'), 0, len(data) * 8
+    kinds = []
+    while at + 8 <= total:
+        kind, at = _net_message(value, at)
+        kinds.append(kind)
+    return kinds
+
+
+def game_over_tick(folder, first, last, search=40):
+    """Tick of the GameOver message in the last `search` fragments of first..last, or None."""
+    for number in range(max(first, last - search), last + 1):
+        for command, tick, data in _packets(os.path.join(folder, f'{number}_delta')):
+            if command == 7 and GAME_OVER in _message_kinds(data):
+                return tick + 1
+    return None
+
+
+def _spawn_group_message(record):
+    """A broadcast spawn group record (its index as a ubitvar, then one net message: SpawnGroup_Load,
+    SpawnGroup_SetCreationTick, ...) as (bits, count) of just the message."""
+    value = int.from_bytes(record, 'little')
+    start = _ubitvar(value, 0)[1]
+    end = _net_message(value, start)[1]
+    return (value >> start) & ((1 << (end - start)) - 1), end - start
+
+
+def _prepend_messages(messages, data):
+    value = count = 0
+    for bits, size in messages:
+        value |= bits << count
+        count += size
+    used = _message_bits(data)
+    value |= (int.from_bytes(data, 'little') & ((1 << used) - 1)) << count
+    return value.to_bytes((count + used + 7) // 8, 'little')
+
+
+def write_demo(folder, first, last, out, full_every=DEMO_FULL_EVERY, end_tick=None):
+    """Write cached fragments first..last of a relay folder as a .dem the game's playdemo plays and seeks.
+
+    The broadcast sends what a demo needs in another wrapping: packets (commands 7/8) are bare bit streams, a demo
+    wraps them in CDemoPacket; spawn groups come as command 15 records, a demo carries their messages (SpawnGroup_Load
+    ...) in its first packet (without them playdemo waits forever, as separate packets it plays nothing);
+    delta packets are framed one tick before their net_Tick, a demo frames them at it. A full fragment every
+    full_every becomes a DEM_FullPacket (without string tables; the game seeks back from them, without one it
+    reloads the file and fails). Packets after end_tick are left out. Returns the demo's (server start tick, last
+    tick)."""
+    full = list(_packets(os.path.join(folder, f'{first}_full')))
+    start_tick = full[0][1] - 1
+    groups = [_spawn_group_message(data) for command, _, data in full if command == 15]
+    part = out + '.part'
+    with open(part, 'wb') as file:
+        file.write(b'PBDEMS2\0' + bytes(8))
+        header = (_pb_bytes(1, b'PBDEMS2\0') + _pb_int(2, 48) + _pb_bytes(3, b'DeadlockRigs relay')
+                  + _pb_bytes(4, b'SourceTV Demo') + _pb_bytes(5, b'start') + _pb_bytes(6, b'citadel')
+                  + _pb_int(7, 2) + _pb_int(8, 1) + _pb_int(9, 1) + _pb_bytes(10, b'')
+                  + _pb_bytes(11, b'valve_demo_2') + _pb_bytes(12, DEMO_VERSION_GUID) + _pb_int(15, start_tick))
+        file.write(_demo_command(1, -1, header))
+        for command, _, data in _packets(os.path.join(folder, 'start')):
+            if command in (7, 8):
+                file.write(_demo_command(command, -1, _pb_bytes(3, data)))
+            elif command != 15:
+                file.write(_demo_command(command, -1, data))
+        file.write(_demo_command(3, -1, b''))
+        end = full[0][1] - start_tick
+        for number in range(first, last + 1):
+            if number == first or (number - first) % full_every == 0:
+                fulls = full if number == first else _packets(os.path.join(folder, f'{number}_full'))
+                for command, tick, data in fulls:
+                    if command == 7:
+                        if number == first:
+                            file.write(_demo_command(7, tick - start_tick,
+                                                     _pb_bytes(3, _prepend_messages(groups, data))))
+                        file.write(_demo_command(13, tick - start_tick, _pb_bytes(2, _pb_bytes(3, data))))
+            if end_tick is not None and end + start_tick >= end_tick:
+                break
+            for command, tick, data in _packets(os.path.join(folder, f'{number}_delta')):
+                if command == 15:
+                    continue
+                if end_tick is not None and tick + 1 > end_tick:
+                    break
+                end = tick + 1 - start_tick
+                file.write(_demo_command(command, end, _pb_bytes(3, data) if command in (7, 8) else data))
+        file.write(_demo_command(0, end, b''))
+        spawn_at = file.tell()
+        file.write(_demo_command(15, end, b''))
+        info_at = file.tell()
+        info = (b'\x0d' + struct.pack('<f', end / 64) + _pb_int(2, end) + _pb_int(3, end) + _pb_bytes(4, b''))
+        file.write(_demo_command(2, end, info))
+        file.seek(8)
+        file.write(struct.pack('<ii', info_at, spawn_at))
+    os.replace(part, out)
+    return start_tick, end + start_tick
 
 
 def _get(url, method='GET'):
@@ -155,6 +318,16 @@ class Relay:
         if not span:
             return None
         return self.ticks[span[0]], self.ticks[span[1]] + self.fragment_ticks - 1
+
+    def write_demo(self, out):
+        """The cached run (span) as a .dem; see write_demo. A demo stops playing at the match's End state (like
+        playcast), so one that reaches the match's end stops AFTER_GAME_OVER after GameOver."""
+        first, last = self.span()
+        end_tick = None
+        if self.final is not None and last >= self.final:
+            over = game_over_tick(self.folder, first, last)
+            end_tick = over + AFTER_GAME_OVER * self.tps if over is not None else None
+        return write_demo(self.folder, first, last, out, end_tick=end_tick)
 
     def status(self):
         if self.state == 'failed':
