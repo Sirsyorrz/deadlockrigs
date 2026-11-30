@@ -223,7 +223,8 @@ def add(context, arm, clip, start_frame, duration=None, seed=0, progress=None, e
             holder['dlr_clip_start'] = float(start_frame)
             show_between(holder, begin, begin + (length - lead) * fps)
             holder[GAME_KEY] = game_effect(effect['path'], begin, begin + (length - lead) * fps, sampled,
-                                           control_points(definition), lead, fps)
+                                           control_points(definition), lead, fps, literal_spots(definition),
+                                           written_points(definition))
             holders.append(holder)
     finally:
         scene.frame_set(frame_was[0], subframe=frame_was[1])
@@ -232,25 +233,32 @@ def add(context, arm, clip, start_frame, duration=None, seed=0, progress=None, e
     return holders
 
 
-def game_effect(path, first, last, sampled, used=(), lead=0.0, fps=30.0):
+def game_effect(path, first, last, sampled, used=(), lead=0.0, fps=30.0, spots=(), written=()):
     """What the Deadlock render engine needs to fire the effect itself (addon/gamerender.py GameEffect): the vpcf,
     the scene frames it shows on (at fps; lead: its age in seconds at the first), and per control point its samples in the holder's space (game units): points[cp] =
     position + 3x3 rotation (rows) per frame of 'frames' (or one row: it stays), or values[cp] = a literal value.
     Control points in ``used`` that nothing drives sit at the holder's origin as in the bake (the game's default
-    is the world origin)."""
+    is the world origin). Literal control points in ``spots`` are places in the effect's space, as the bake reads
+    them, so they go in points (moved with the holder); other literals stay values. Literal or undriven control
+    points in ``written`` get nothing: the system's own operators place them."""
     frames = sorted(sampled)
     out = {'path': path, 'first': float(first), 'last': float(last), 'lead': float(lead), 'fps': float(fps),
            'frames': [float(f) for f in frames], 'points': {}, 'values': {}}
     for cp, (position, rotation, *_) in sampled[frames[0]].items():
         if rotation is None:
-            out['values'][str(cp)] = [float(x) for x in position]
+            if cp in written:
+                continue
+            if cp in spots:
+                out['points'][str(cp)] = [float(x) for x in position] + [float(x) for x in np.eye(3).ravel()]
+            else:
+                out['values'][str(cp)] = [float(x) for x in position]
             continue
         rows = []
         for frame in frames:
             p, r = sampled[frame][cp][:2]
             rows += [float(x) for x in p] + [float(x) for x in np.asarray(r).ravel()]
         out['points'][str(cp)] = rows
-    for cp in sorted(set(used) - set(sampled[frames[0]])):
+    for cp in sorted(set(used) - set(sampled[frames[0]]) - set(written)):
         out['points'][str(cp)] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     return out
 
@@ -288,6 +296,101 @@ def control_points(definition, seen=None):
         if child.path:
             out |= control_points(definition.library.get(child.path), seen)
     return out
+
+
+# CP-reading input types: as a place (distance, direction, the position itself) or as numbers (one component)
+PLACE_READS = ('PVEC_TYPE_CP_VALUE', 'PVEC_TYPE_CP_RELATIVE_POSITION', 'PVEC_TYPE_CP_RELATIVE_DIR',
+               'PVEC_TYPE_CP_DELTA', 'PF_TYPE_CONTROL_POINT_DISTANCE', 'PF_TYPE_CONTROL_POINT_SPEED')
+NUMBER_READS = ('PF_TYPE_CONTROL_POINT_COMPONENT',)
+
+
+def literal_spots(definition):
+    """Control points a system tree reads only as places, never as numbers: a literal one is a spot in the
+    effect's space (yamato_blade_dash_full's path end CP1 = 1000 0 50), not a world position or a value."""
+    places, numbers = set(), set()
+
+    def index(value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == int(value) and 0 <= value < 64:
+            return int(value)
+        return None
+
+    def walk(value, cls=''):
+        if isinstance(value, list):
+            for v in value:
+                walk(v, cls)
+            return
+        if not isinstance(value, dict):
+            return
+        cls = value.get('_class', cls)
+        kind = value.get('m_nType')
+        if kind is not None:
+            cp = index(value.get('m_nControlPoint'))
+            if cp is not None and kind in PLACE_READS:
+                places.add(cp)
+                if kind == 'PVEC_TYPE_CP_DELTA' and index(value.get('m_nDeltaControlPoint')) is not None:
+                    places.add(index(value['m_nDeltaControlPoint']))
+            elif cp is not None and kind in NUMBER_READS:
+                numbers.add(cp)
+            for k, v in value.items():
+                if isinstance(v, (dict, list)):
+                    walk(v, cls)
+            return
+        # control points the function sets itself are not read
+        writer = cls.startswith(('C_OP_Set', 'C_INIT_Set')) and 'ControlPoint' in cls
+        for k, v in value.items():
+            if isinstance(v, (dict, list)):
+                walk(v, cls)
+            elif (('ControlPoint' in k or 'CP' in k) and 'Field' not in k and 'HSV' not in k and 'Output' not in k
+                  and not (writer and (k.startswith('m_nCP') or k == 'm_nFirstControlPoint'))):
+                cp = index(v)
+                if cp is not None:
+                    places.add(cp)
+
+    seen = set()
+
+    def tree(d):
+        if d is None or d.path in seen:
+            return
+        seen.add(d.path)
+        walk({k: v for k, v in d.params.data.items() if k != 'm_controlPointConfigurations'})
+        for child in d.children:
+            if child.path:
+                tree(d.library.get(child.path))
+    tree(definition)
+    return places - numbers
+
+
+# operators that set a control point's position or value: (class, (key, default) per control point)
+POINT_WRITERS = {
+    'C_OP_SetSingleControlPointPosition': (('m_nCP1', 1),),
+    'C_OP_SetControlPointPositions': (('m_nCP1', 1), ('m_nCP2', 2), ('m_nCP3', 3), ('m_nCP4', 4)),
+    'C_OP_SetControlPointFieldToScalarExpression': (('m_nOutputCP', 2),),
+    'C_OP_SetControlPointToVectorExpression': (('m_nOutputCP', 2),),
+    'C_OP_RemapSpeedtoCP': (('m_nOutControlPointNumber', -1),),
+    'C_OP_RemapVectortoCP': (('m_nOutControlPointNumber', -1),),
+    'C_OP_SetControlPointToCenter': (('m_nCP1', 1),),
+    'C_OP_SetRandomControlPointPosition': (('m_nCP1', 1),),
+    'C_OP_SetControlPointToImpactPoint': (('m_nCPOut', 1),),
+}
+RANGE_WRITERS = ('C_OP_SetControlPointsToModelParticles', 'C_OP_SetControlPointsToParticle')
+
+
+def written_points(definition):
+    """Control points the root system's own operators place every step."""
+    out = set()
+    if definition is None:
+        return out
+    for key in ('m_PreEmissionOperators', 'm_Operators'):
+        for f in definition.params.functions(key):
+            cls = f.str('_class')
+            if f.bool('m_bDisableOperator'):
+                continue
+            for name, default in POINT_WRITERS.get(cls, ()):
+                out.add(f.int(name, default))
+            if cls in RANGE_WRITERS:
+                first = f.int('m_nFirstControlPoint', 0)
+                out |= set(range(first, first + f.int('m_nNumControlPoints', 1)))
+    return {cp for cp in out if cp > 0}
 
 
 MODEL_FUNCTIONS = ('C_INIT_CreateOnModel', 'C_INIT_CreateOnModelAtHeight', 'C_OP_LockToBone',
