@@ -324,6 +324,8 @@ class Session:
         for path in self._user_cfgs():
             if path not in index:
                 os.remove(path)
+            elif os.path.basename(path) == 'machine_convars.vcfg':
+                unstick_camera(path)
         shutil.rmtree(self.cfg_backup, ignore_errors=True)
 
     def _session_video(self):
@@ -540,6 +542,42 @@ class Session:
         if not game_running(self.game):
             self.restore_cfgs()
             self.remove_bridge()
+
+
+def camera_stuck(enabled, pivot_z):
+    """The console camera's overrides (on, pivot at the feet), left in the user's settings by a session that
+    didn't restore them, or snapshotted after an older add-on had. No player wants a camera at the feet."""
+    try:
+        at_feet = float(pivot_z) == 0
+    except (TypeError, ValueError):
+        return False
+    return str(enabled).strip().lower() in ('1', 'true') and at_feet
+
+
+def unstick_camera(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines(keepends=True)
+    except OSError:
+        return
+    values, at = {}, {}
+    for i, line in enumerate(lines):
+        parts = line.split('"')
+        if len(parts) >= 5:
+            values[parts[1]] = parts[3]
+            at[parts[1]] = i
+    key = 'citadel_camera_overrides_enabled'
+    if key not in at or not camera_stuck(values[key], values.get('citadel_camera_override_pivot_z_offset')):
+        return
+    parts = lines[at[key]].split('"')
+    parts[3] = 'false'
+    lines[at[key]] = '"'.join(parts)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.writelines(lines)
+        log(f'camera overrides left on in {path}: turned off')
+    except OSError:
+        pass
 
 
 def watch(game, token):

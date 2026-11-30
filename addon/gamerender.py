@@ -2223,8 +2223,14 @@ class Link:
     def restore_cvars(self):
         if not (self.saved_cvars and self.con and self.con.alive):
             return
+        saved = self.saved_cvars
+        # Noted after an earlier session had already left the console camera on: put the hero's camera back.
+        if gamelaunch.camera_stuck(saved.get('citadel_camera_overrides_enabled'),
+                                   saved.get('citadel_camera_override_pivot_z_offset')):
+            saved['citadel_camera_overrides_enabled'] = '0'
+            gamelaunch.log('camera overrides were already on (pivot at the feet) before connecting: turned off')
         try:
-            self.con.send(*(f'{name} {value}' for name, value in self.saved_cvars.items()))
+            self.con.send(*(f'{name} {value}' for name, value in saved.items()))
         except OSError:
             return
         self.saved_cvars = {}
