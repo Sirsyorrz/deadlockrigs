@@ -299,6 +299,7 @@ class Netcon:
         self.alive = True
         self.ready = threading.Event()
         self.lines = []
+        self.received = 0  # lines ever appended; mark()/since() count from it
         self.lines_lock = threading.Lock()
         self.send_lock = threading.Lock()
         threading.Thread(target=self._drain, daemon=True).start()
@@ -328,37 +329,47 @@ class Netcon:
                     if self.HANDSHAKE_END in text:
                         self.ready.set()
                     with self.lines_lock:
-                        self.lines.extend(text.splitlines())
+                        new = text.splitlines()
+                        self.lines.extend(new)
+                        self.received += len(new)
                         # Midtown can print hundreds of lines a second (shadow atlas, prediction): keep enough that a
                         # reply isn't pushed out before it is read.
                         del self.lines[:-4000]
         self.alive = False
         self.ready.set()
 
+    def mark(self):
+        """A place in the console output: since(mark) is every line printed after it."""
+        with self.lines_lock:
+            return self.received
+
+    def since(self, mark):
+        # Callers on other threads (the stream thread's r_nearz, the main thread's ent_find) wait at once: nobody
+        # clears the shared lines, or one waiter throws away another's reply.
+        with self.lines_lock:
+            count = min(self.received - mark, len(self.lines))
+            return self.lines[len(self.lines) - count:] if count > 0 else []
+
     def request(self, command, starts_with, timeout=3.0):
         """Send command and return the first console line after it that starts with starts_with, or None."""
-        with self.lines_lock:
-            self.lines.clear()
+        mark = self.mark()
         self.send(command)
         end = time.time() + timeout
         while time.time() < end:
-            with self.lines_lock:
-                for line in self.lines:
-                    if line.strip().startswith(starts_with):
-                        return line.strip()
+            for line in self.since(mark):
+                if line.strip().startswith(starts_with):
+                    return line.strip()
             time.sleep(0.02)
         return None
 
     def printed(self, *commands, timeout=3.0):
         """Run commands and return the console lines up to an echo sent after them (the game has run them all)."""
         marker = f'dlr_done_{random.getrandbits(32):08x}'
-        with self.lines_lock:
-            self.lines.clear()
+        mark = self.mark()
         self.send(*commands, f'echo {marker}')
         end = time.time() + timeout
         while time.time() < end:
-            with self.lines_lock:
-                lines = [line.strip() for line in self.lines]
+            lines = [line.strip() for line in self.since(mark)]
             if marker in lines:
                 return lines[:lines.index(marker)]
             time.sleep(0.01)
@@ -366,16 +377,13 @@ class Netcon:
 
     def read_cvars(self, names, timeout=2.0):
         """{name: value} of the cvars the game answers for ('name = value'); unknown or hidden ones are left out."""
-        with self.lines_lock:
-            self.lines.clear()
+        mark = self.mark()
         self.send(*names)
         values = {}
         end = time.time() + timeout
         while time.time() < end and len(values) < len(names):
             time.sleep(0.05)
-            with self.lines_lock:
-                lines = list(self.lines)
-            for line in lines:
+            for line in self.since(mark):
                 name, sep, value = line.strip().partition(' = ')
                 if sep and name in names:
                     values[name] = value.strip()
@@ -2478,18 +2486,15 @@ class Link:
 
     def find_entities(self, text, wait=0.4):
         """ent_find: [(entity index, classname, targetname)] of entities whose class or name holds text."""
-        with self.con.lines_lock:
-            self.con.lines.clear()
+        mark = self.con.mark()
         self.con.send(f'ent_find {text}')
         time.sleep(wait)
-        return self._found_entities()
+        return self._found_entities(mark)
 
-    def _found_entities(self):
-        """The ent_find replies among the console lines kept since they were last cleared."""
-        with self.con.lines_lock:
-            lines = list(self.con.lines)
+    def _found_entities(self, mark):
+        """The ent_find replies among the console lines printed since mark."""
         found = []
-        for line in lines:
+        for line in self.con.since(mark):
             # '   'light_barn' : 'dlrlight3' (entindex 412)'
             parts = line.strip().split("'")
             if len(parts) >= 5 and '(entindex ' in parts[4]:
@@ -2509,8 +2514,7 @@ class Link:
         if self.client_side:
             entity = self.poses.client_spawn(classname, values)
             return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
-        with self.con.lines_lock:
-            self.con.lines.clear()
+        mark = self.con.mark()
         self.con.send(f'ent_create {classname} {{' + ' '.join(f'"{k}" "{v}"' for k, v in values.items()) + '}')
         end = time.time() + 5.0
         asked = 0.0
@@ -2523,7 +2527,7 @@ class Link:
                 self.con.send(f'ent_find {name}')
                 asked = time.time()
             time.sleep(0.1)
-            found = [e for e, _, n in self._found_entities() if n == name]
+            found = [e for e, _, n in self._found_entities(mark) if n == name]
             if found:
                 return self._bind_light(obj, found[0], name, (classname, keys), origin, angles)
         self.late[obj.name] = LateSpawn('light', name, (classname, keys))
@@ -2581,8 +2585,6 @@ class Link:
                     if late.entity is not None:
                         late.until = float('inf')
             else:
-                with self.con.lines_lock:
-                    self.con.lines.clear()
                 new = [e for e, _, n in self.find_entities(late.what, 0.3) if n == late.what]
             if not new:
                 if now > late.until or not keep:
