@@ -71,10 +71,15 @@ def game_path(path):
 class Replay:
     """The demo the connected game plays, and how timeline frames map onto it."""
 
+    seek_slack = 0.0  # seconds a demo_gototick may land before its tick on top of REPLAY_STEP_MAX
+    overshoot = 0.0  # seconds a seek may end past its time and still count as there
+    settle_views = 0  # game frames after a seek before the entities show its time
+
     def __init__(self, path, info):
         self.path = path
         self.info = info
         self.start_tick = info['server_start_tick']
+        self.name = os.path.basename(path)
 
     def tick(self, frame, fps):
         return frame * TICK_RATE / fps
@@ -94,6 +99,56 @@ class Replay:
         its end."""
         lo = (self.start_tick + SEEK_MIN_TICK + 40) / TICK_RATE
         hi = (self.start_tick + self.info['ticks'] - TICK_RATE) / TICK_RATE
+        return min(max(target, lo), hi)
+
+
+class LiveReplay(Replay):
+    """A live match the game plays from the relay (livecast.Relay). Broadcast ticks are the match's own (no start
+    offset), so frame f is f / fps seconds into the match; the range grows as the relay downloads."""
+
+    def __init__(self, relay, match_id):
+        self.path = None  # no demo file: Mark Events can't read one
+        self.relay = relay
+        self.start_tick = 0
+        self.name = f'Live match {match_id}'
+        # A broadcast's gototick lands on a keyframe (fragment start): the one before the tick going forward, the
+        # one after it going back. seek_tick asks a fragment earlier, so it lands up to 2 fragments before.
+        self.seek_slack = 2 * relay.fragment_ticks / TICK_RATE
+        # stepping the clock in a broadcast can end on the next tick (curtime snaps to it); trying again lands the
+        # same way
+        self.overshoot = 1.5 / TICK_RATE
+        self.settle_views = 3
+
+    def seek_tick(self, target):
+        return max(SEEK_MIN_TICK, int(target * TICK_RATE) - 40 - self.relay.fragment_ticks)
+
+    def ticks(self, playing=False):
+        """(first, last) tick a seek may go to, or None. Back: the second cached fragment (a gototick into the first
+        lands at the start of the second). Ahead: the game's live edge, LIVE_BACK fragments behind the relay's
+        newest. playing: up to the newest, as the game plays on into what the relay fetches meanwhile (a playing
+        timeline that reaches the end loops back to the start)."""
+        found = self.relay.tick_range()
+        if found is None:
+            return None
+        first, last = found
+        first += self.relay.fragment_ticks
+        if self.relay.state not in ('ended', 'stopped') and not playing:
+            last -= livecast.LIVE_BACK * self.relay.fragment_ticks
+        return first, max(first, last)
+
+    def frames(self, fps, playing=False):
+        found = self.ticks(playing)
+        if found is None:
+            return None
+        lo = math.ceil(self.frame(self.clamp(found[0] / TICK_RATE), fps))
+        return lo, max(lo, int(self.frame((found[1] - TICK_RATE) / TICK_RATE, fps)))
+
+    def clamp(self, target):
+        found = self.ticks()
+        if found is None:
+            return target
+        lo = (found[0] + SEEK_MIN_TICK + 40) / TICK_RATE
+        hi = max(lo, (found[1] - TICK_RATE) / TICK_RATE)
         return min(max(target, lo), hi)
 
 
@@ -192,6 +247,8 @@ def _playback_started(scene, _depsgraph=None):
     lk = _live(scene)
     if lk is not None:
         lk.replay_playing = True
+        if isinstance(lk.replay, LiveReplay):
+            _live_range(scene, lk.replay, playing=True)
         request_seek(scene.frame_current, fps(scene), play=True)
 
 
@@ -228,25 +285,15 @@ def _playback_stopped(scene, _depsgraph=None):
 
 def _attach(lk, path, info):
     """The game plays the demo: the timeline drives it from now on."""
-    lk.replay = Replay(path, info)
-    lk.paused = True
-    lk.replay_playing = False
-    lk.replay_stale.clear()
-    lk.demo_paused = None
-    lk.demo_hold(True)
-    lk._hold_clock()
+    _hold(lk, Replay(path, info))
     scene = bpy.context.scene
     rate = fps(scene)
     # the timeline spans the match
     scene.frame_start = 0
     scene.frame_end = max(1, int((info['ticks'] - TICK_RATE) * rate / TICK_RATE))
+    models = _pawn_models(lk)
     players = scene.dlr_replay_players
     players.clear()
-    try:
-        models = {p['entity']: p['model'] for p in lk.poses.pawns()['pawns']}
-    except OSError:
-        models = {}
-    lk.replay_models = set(models.values())
     for p in sorted(info['players'], key=lambda p: (p['team'], p['name'] or '')):
         if not p.get('pawn') or not p.get('hero_id'):
             continue  # spectators, casters
@@ -260,6 +307,62 @@ def _attach(lk, path, info):
     if not scene.frame_start <= scene.frame_current <= scene.frame_end:
         scene.frame_current = scene.frame_start
     request_seek(scene.frame_current, rate)
+
+
+def _hold(lk, replay):
+    lk.replay = replay
+    lk.paused = True
+    lk.replay_playing = False
+    lk.replay_stale.clear()
+    lk.demo_paused = None
+    lk.demo_hold(True)
+    lk._hold_clock()
+
+
+def _pawn_models(lk):
+    try:
+        models = {p['entity']: p['model'] for p in lk.poses.pawns()['pawns']}
+    except OSError:
+        models = {}
+    lk.replay_models = set(models.values())
+    return models
+
+
+def _attach_live(lk, watch):
+    """The game plays the live match: the timeline drives it from the moment it shows now. A broadcast has no
+    player list: the heroes come from the pawns (no names or teams)."""
+    replay = LiveReplay(watch.relay, watch.match_id)
+    try:
+        now = lk.poses.time(False, lk.time_step)['game_time']
+    except OSError:
+        now = -1.0
+    _hold(lk, replay)
+    scene = bpy.context.scene
+    rate = fps(scene)
+    _live_range(scene, replay)
+    models = _pawn_models(lk)
+    players = scene.dlr_replay_players
+    players.clear()
+    found = [(hero_for_model(model), entity) for entity, model in models.items()]
+    for hero, entity in sorted(found, key=lambda f: (f[0]['name'] if f[0] else '', f[1])):
+        item = players.add()
+        item.entity = entity
+        item.slug = hero['slug'] if hero else ''
+        item.hero = hero['name'] if hero else models[entity].rsplit('/', 1)[-1]
+    frame = math.ceil(replay.frame(replay.clamp(now), rate)) if now > 0 else scene.frame_end
+    scene.frame_current = min(max(frame, scene.frame_start), scene.frame_end)
+    request_seek(scene.frame_current, rate)
+
+
+def _live_range(scene, replay, playing=False):
+    """The timeline spans what the relay has cached, up to the game's live edge."""
+    frames = replay.frames(fps(scene), playing)
+    if frames is None:
+        return
+    if scene.frame_start != frames[0]:
+        scene.frame_start = frames[0]
+    if scene.frame_end != frames[1]:
+        scene.frame_end = frames[1]
 
 
 _loading = {}
@@ -538,6 +641,9 @@ def _watch_poll():
         if loaded:
             w.state = 'watching'
             gamerender.replay_loading = False
+            _attach_live(lk, w)
+    elif w.state == 'watching' and lk is not None and isinstance(lk.replay, LiveReplay) and lk.replay.relay is w.relay:
+        _live_range(bpy.context.scene, lk.replay, lk.replay_playing)
     return 0.5 if w.busy else 2.0
 
 
@@ -583,6 +689,9 @@ class DLR_OT_replay_watch_stop(bpy.types.Operator):
         if _watch[0].state == 'loading':
             gamerender.replay_loading = False
         _watch[0].stop()
+        lk = gamerender._link
+        if lk is not None and isinstance(lk.replay, LiveReplay):
+            lk.replay = None  # nothing past the cached end to seek to, and the game may stall there
         gamerender._redraw_properties()
         return {'FINISHED'}
 
@@ -666,7 +775,7 @@ class DLR_OT_replay_markers(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         lk = gamerender._link
-        return lk is not None and lk.replay is not None
+        return lk is not None and lk.replay is not None and lk.replay.path is not None
 
     def execute(self, context):
         scene = context.scene
@@ -735,7 +844,7 @@ class DLR_PT_game_replay(bpy.types.Panel):
         replay = lk.replay
         tick = replay.tick(scene.frame_current, fps(scene))
         seconds = tick / TICK_RATE
-        uitext.label(context, col, f'{os.path.basename(replay.path)}: frame {scene.frame_current} is '
+        uitext.label(context, col, f'{replay.name}: frame {scene.frame_current} is '
                                    f'{int(seconds // 60)}:{int(seconds % 60):02d} (tick {tick:.0f})')
         col.prop(scene, 'dlr_replay_live')
         if _seek['busy']:
@@ -743,7 +852,7 @@ class DLR_PT_game_replay(bpy.types.Panel):
         box = col.box()
         for p in scene.dlr_replay_players:
             row = box.row(align=True)
-            name = f'{p.hero} ({p.player})'
+            name = f'{p.hero} ({p.player})' if p.player else p.hero
             if uitext.fits(context, name, boxed=1, buttons=1):
                 left = row.row(align=True)
                 left.alignment = 'LEFT'
@@ -755,7 +864,8 @@ class DLR_PT_game_replay(bpy.types.Panel):
             right = row.row(align=True)
             right.alignment = 'RIGHT'
             right.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
-        col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
+        if replay.path is not None:
+            col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
 
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,

@@ -3640,7 +3640,17 @@ class Link:
                 return self._replay_seek(target, timeout, exact)
             finally:
                 self.demo_hold(hold)
+                if hold:
+                    # a paused broadcast moves its entities once more a frame or two after demo_pause
+                    self._wait_views(self.replay.settle_views, time.time() + 1.0)
                 self.frames_after = self._views_now()
+
+    def _wait_views(self, count, end):
+        if not count:
+            return
+        until = self._views_now() + count
+        while self._views_now() < until and time.time() < end:
+            time.sleep(0.01)
 
     def _views_now(self):
         try:
@@ -3671,14 +3681,14 @@ class Link:
         state = clock()
         ragdolls = None
         for _attempt in range(3):
-            if not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX):
+            if not (0.0 <= target - state['game_time'] <= REPLAY_STEP_MAX + self.replay.seek_slack):
                 if ragdolls is None:
                     ragdolls = self._ragdolls()
                 state = self._replay_goto(target - REPLAY_PREROLL, clock, end)
             if state['game_time'] < target - REPLAY_TOLERANCE:
                 self.demo_hold(False)
             state = self._replay_march(target, state, clock, end)
-            if abs(state['game_time'] - target) < REPLAY_TOLERANCE:
+            if -REPLAY_TOLERANCE < state['game_time'] - target < max(REPLAY_TOLERANCE, self.replay.overshoot):
                 if ragdolls is not None:
                     self._fold_stale(ragdolls)
                 self.replay_rebind()
@@ -3693,12 +3703,13 @@ class Link:
         """demo_gototick to a little before target; the clock state once it holds still there."""
         state = clock()
         self.con.send(f'demo_gototick {self.replay.seek_tick(target)}')
+        self.demo_paused = None  # a broadcast's gototick unpauses it, so the next hold must send its command
         # it replays from the full packet before the tick, then holds near it (0.1 to 5 s)
         last, still, sent = state['game_time'], 0, time.time()
         while time.time() < end and still < 3:
             time.sleep(0.05)
             now = clock()['game_time']
-            near = 0.0 <= target - now <= REPLAY_STEP_MAX
+            near = 0.0 <= target - now <= REPLAY_STEP_MAX + self.replay.seek_slack
             still = still + 1 if abs(now - last) < 0.01 and (near or time.time() - sent > 6.0) else 0
             last = now
         return clock()
