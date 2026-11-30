@@ -47,6 +47,13 @@ def log_files(context):
                   # Mod managers and Hyperline edit its search paths too: the bridge's line can lose to theirs.
                   ('game/gameinfo.gi', os.path.join(game, 'citadel', 'gameinfo.gi'))]
     # A session's untouched copy, and copies kept aside when another tool rewrote the file mid-session.
+    # The game's saved cvars: a session that didn't restore them leaves its camera and HUD settings in normal games.
+    root = gamelaunch.steam_root()
+    if root:
+        for path in sorted(glob.glob(os.path.join(root, 'userdata', '*', gamelaunch.APPID, 'local', 'cfg',
+                                                  'machine_convars.vcfg'))):
+            user = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(path)))))
+            files.append((f'game/cfg/{user}/machine_convars.vcfg', path))
     for path in sorted(glob.glob(os.path.join(gamelaunch.state_dir(), 'gameinfo.gi.orig*'))):
         files.append(('game/session/' + os.path.basename(path), path))
     work = work_dir(context)
