@@ -1349,6 +1349,11 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
                           // as it becomes)
 #define SPAWN_OP_TRACK_LIGHT 5  // a light the add-on made with ent_create: its shadows switch decal shadows off too
 #define SPAWN_OP_EFFECT_AGE 6  // an info_particle_system's effect age in seconds, a float in the message
+#define SPAWN_OP_BODYGROUP 7  // a model entity's bodygroup: the choice (i32) then the group name where the keyvalues go
+// C_BaseModelEntity::SetBodygroup(entity, group name, choice) finds the group by the murmur2 hash of its lowercased
+// name: its second call (FindBodygroupByName) loads the hash seed, checked so a lookalike is never called.
+#define BODYGROUP_FIND_CALL 40
+#define BODYGROUP_SEED_SEARCH 0x40
 // C_ParticleSystem -> its effect's particle collection (client 6883): CParticleProperty at +0x570, its effect list
 // (size, memory), the first entry's effect, the effect's collection, the collection's own clock (what
 // dumpparticlelist prints as Age: pre_sim_time included, runs with the client's real frame time, also while a
@@ -1384,6 +1389,7 @@ struct LightKeys {
 };
 typedef void(__fastcall *LightUpdateFn)(uptr, u8);
 typedef void(__fastcall *ParticleStopFn)(uptr, i32);
+typedef void(__fastcall *SetBodygroupFn)(uptr, const char *, i32);
 #define JOB_FREE 0
 #define JOB_QUEUED 1
 #define JOB_DONE 2
@@ -1457,6 +1463,7 @@ static struct {
     LightUpdateFn light_update;
     ParticleStopFn particle_stop;
     uptr particle_vtable;
+    SetBodygroupFn set_bodygroup;
     void *mem;
     AllocFn alloc;
 } gSpawnFns;
@@ -1484,6 +1491,20 @@ static int resolve_spawn(void) {
     if (stop && bytes_equal((const u8 *)stop + PARTICLE_STOP_CHECK, active_read, 7)) {
         gSpawnFns.particle_stop = (ParticleStopFn)stop;
         gSpawnFns.particle_vtable = rtti_vtable(gClient, ".?AVC_ParticleSystem@@");
+    }
+    uptr bodygroup = SIGNATURE(gClient, SET_BODYGROUP);
+    i32 rel = 0;
+    if (bodygroup && *(const u8 *)(bodygroup + BODYGROUP_FIND_CALL) == 0xe8 &&
+        safe_read(bodygroup + BODYGROUP_FIND_CALL + 1, &rel, 4)) {
+        static const u8 seed[6] = {0x41, 0xb8, 0x26, 0x59, 0x41, 0x31};  // mov r8d, 0x31415926
+        const u8 *find = (const u8 *)(bodygroup + BODYGROUP_FIND_CALL + 5 + rel);
+        u8 head[BODYGROUP_SEED_SEARCH];
+        if (safe_read((uptr)find, head, sizeof(head)))
+            for (u32 i = 0; i + 6 <= sizeof(head); i++)
+                if (bytes_equal(head + i, seed, 6)) {
+                    gSpawnFns.set_bodygroup = (SetBodygroupFn)bodygroup;
+                    break;
+                }
     }
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
@@ -1793,6 +1814,21 @@ static void run_job(struct SpawnJob *job, uptr system) {
     }
     if (job->op == SPAWN_OP_EFFECT_AGE) {
         effect_age(job, instance);
+        return;
+    }
+    if (job->op == SPAWN_OP_BODYGROUP) {
+        i32 choice;
+        if (!gSpawnFns.set_bodygroup) {
+            job_note(job, "no bodygroup function (game update?)");
+            return;
+        }
+        if (job->text_size < 6 || job->text_size > SPAWN_TEXT || job->text[job->text_size - 1]) {
+            job_note(job, "bad request");
+            return;
+        }
+        memcpy(&choice, job->text, 4);
+        gSpawnFns.set_bodygroup(instance, job->text + 4, choice);
+        job->result = (i32)job->index;
         return;
     }
     if (job->op == SPAWN_OP_REMOVE) {

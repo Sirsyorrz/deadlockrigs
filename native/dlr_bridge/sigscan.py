@@ -75,6 +75,9 @@ TARGETS = [
     # C_ParticleSystem's stop (entity, type: 0 stop emitting, 1 destroy now, 2 end cap; client-only entities only).
     # Added from client 6883, so its rva is that build's: gen on 6868 would not find it
     ('PARTICLE_STOP', 'client', 'func', 0x185c9e0),
+    # C_BaseModelEntity::SetBodygroup(entity, group name, choice), the by-name wrapper of the one logging
+    # "CBaseModelEntity::SetBodygroup(%d,%d) failed". Added from client 6890: its rva is that build's
+    ('SET_BODYGROUP', 'client', 'func', 0x1772420),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 
