@@ -12,7 +12,7 @@ import time
 
 import bpy
 
-from . import gamerender, uitext
+from . import gamerender, matches, uitext
 
 TICK_RATE = 64
 INTERP_TICKS = 2
@@ -356,6 +356,97 @@ class DLR_OT_replay_browse(bpy.types.Operator):
         return {'FINISHED'}
 
 
+LIMIT_WARNING = ('Downloads and live watching are rate limited (about 3 downloads and 6 live matches an hour). For '
+                 'past matches download the replay in Deadlock (match history) and pick it with the folder button; '
+                 'use the match ID here to watch a live game.')
+_download = [None]  # the last matches.Download, kept after it ends for its message
+
+
+def _download_poll():
+    """Redraws the progress; once the download ends, points the replay field at the file."""
+    gamerender._redraw_properties()
+    job = _download[0]
+    if job is None:
+        return None
+    if job.busy:
+        return 0.5
+    if job.state == 'done':
+        scene = bpy.data.scenes.get(job.scene) or bpy.context.scene
+        scene.dlr_replay_path = job.path
+    return None
+
+
+class DLR_OT_replay_download(bpy.types.Operator):
+    bl_idname = 'dlr.replay_download'
+    bl_label = 'Download Replay'
+    bl_description = ('Download this match\'s replay into the game\'s replay folder. Limited to about 3 an hour for '
+                      'matches nobody has looked up before: past matches download faster in Deadlock\'s match history')
+
+    @classmethod
+    def poll(cls, context):
+        return bpy.app.online_access and not (_download[0] and _download[0].busy)
+
+    def execute(self, context):
+        scene = context.scene
+        match_id = matches.parse_match_id(scene.dlr_match_id)
+        if match_id is None:
+            self.report({'ERROR'}, 'Type a match ID (the number in the game\'s match history)')
+            return {'CANCELLED'}
+        game = gamerender.game_dir()
+        if not game or not os.path.isdir(os.path.join(game, 'citadel')):
+            self.report({'ERROR'}, 'Deadlock was not found: set its folder in the add-on preferences')
+            return {'CANCELLED'}
+        folder = os.path.join(game, 'citadel', 'replays')
+        path = os.path.join(folder, f'{match_id}.dem')
+        if os.path.isfile(path):
+            scene.dlr_replay_path = path
+            _download[0] = None
+            self.report({'INFO'}, f'Match {match_id} is downloaded already')
+            return {'FINISHED'}
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as error:
+            self.report({'ERROR'}, f'Could not make the replay folder: {error}')
+            return {'CANCELLED'}
+        job = matches.Download(match_id, folder, tool_path())
+        job.scene = scene.name
+        _download[0] = job.start()
+        if not bpy.app.timers.is_registered(_download_poll):
+            bpy.app.timers.register(_download_poll, first_interval=0.5)
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_download_cancel(bpy.types.Operator):
+    bl_idname = 'dlr.replay_download_cancel'
+    bl_label = 'Cancel Download'
+    bl_description = 'Stop downloading the replay'
+
+    @classmethod
+    def poll(cls, context):
+        return _download[0] is not None and _download[0].busy
+
+    def execute(self, context):
+        _download[0].cancel = True
+        return {'FINISHED'}
+
+
+def draw_download(context, col):
+    scene = context.scene
+    job = _download[0]
+    row = col.row(align=True)
+    row.prop(scene, 'dlr_match_id', text='Match')
+    if job is not None and job.busy:
+        row.operator(DLR_OT_replay_download_cancel.bl_idname, text='', icon='CANCEL')
+        uitext.label(context, col, job.status(), icon='TIME')
+    else:
+        row.operator(DLR_OT_replay_download.bl_idname, text='', icon='IMPORT')
+        if job is not None and job.state == 'failed':
+            uitext.label(context, col, job.message, icon='ERROR')
+    if not bpy.app.online_access:
+        uitext.label(context, col, 'Downloads need Allow Online Access (Preferences > System)', icon='INFO')
+    uitext.label(context, col, LIMIT_WARNING, icon='INFO')
+
+
 class DLR_OT_replay_focus(bpy.types.Operator):
     bl_idname = 'dlr.replay_focus'
     bl_label = 'Go to Hero'
@@ -463,6 +554,7 @@ class DLR_PT_game_replay(bpy.types.Panel):
         row = uitext.label(context, col, os.path.basename(path) if path else 'Choose a replay', icon='FILE_MOVIE',
                            buttons=1)
         row.operator(DLR_OT_replay_browse.bl_idname, text='', icon='FILEBROWSER')
+        draw_download(context, col)
         if _loading:
             uitext.label(context, col, f'Loading the replay ({time.time() - _loading["since"]:.0f} s)', icon='TIME')
             return
@@ -500,8 +592,8 @@ class DLR_PT_game_replay(bpy.types.Panel):
         col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
 
 
-CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_focus, DLR_OT_replay_markers,
-           DLR_PT_game_replay)
+CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,
+           DLR_OT_replay_download_cancel, DLR_OT_replay_focus, DLR_OT_replay_markers, DLR_PT_game_replay)
 
 
 def register():
@@ -509,6 +601,8 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.dlr_replay_path = bpy.props.StringProperty(
         name='Replay', description='A Deadlock replay (.dem), e.g. from the game\'s citadel/replays folder')
+    bpy.types.Scene.dlr_match_id = bpy.props.StringProperty(
+        name='Match ID', description='A match ID from the game\'s match history (a link with one works too)')
     bpy.types.Scene.dlr_replay_live = bpy.props.BoolProperty(
         name='Timeline Moves the Replay', default=True,
         description='Changing the frame shows that moment of the replay in the game')
@@ -524,8 +618,12 @@ def unregister():
                               (bpy.app.handlers.animation_playback_post, _playback_stopped)):
         if handler in handlers:
             handlers.remove(handler)
-    if bpy.app.timers.is_registered(_load_poll):
-        bpy.app.timers.unregister(_load_poll)
+    for timer in (_load_poll, _download_poll):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+    if _download[0] is not None:
+        _download[0].cancel = True
+    del bpy.types.Scene.dlr_match_id
     del bpy.types.Scene.dlr_replay_players
     del bpy.types.Scene.dlr_replay_live
     del bpy.types.Scene.dlr_replay_path

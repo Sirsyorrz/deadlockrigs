@@ -16,4 +16,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Read the Deadlock install and write rigs to the output folder"
-network = "Download Source2Viewer-CLI on first use"
+network = "Download Source2Viewer-CLI and the match replays you ask for"
