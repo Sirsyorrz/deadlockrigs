@@ -119,11 +119,8 @@ def hero_for_model(model):
     return _HEROES.get(model)
 
 
-# Seeking for the viewport runs on its own thread, newest frame wins: a gototick takes seconds. Frames asked for
-# while one is being seeked (scrubbing) are seeked quickly; once it rests SCRUB_SETTLE, the last is seeked again
-# properly.
-_seek = {'want': None, 'thread': None, 'busy': False, 'scrub': False}
-SCRUB_SETTLE = 0.3
+# Seeking for the viewport runs on its own thread, newest frame wins: a gototick takes seconds.
+_seek = {'want': None, 'thread': None, 'busy': False}
 _seek_lock = threading.Lock()
 
 
@@ -133,7 +130,6 @@ def request_seek(frame, rate, play=False):
         if _seek['busy'] and _seek.get('asked') == (frame, rate, play):
             return  # the same frame twice is no scrubbing
         _seek['asked'] = (frame, rate, play)
-        _seek['scrub'] |= _seek['busy'] and not play
         _seek['want'] = (frame, rate, play)
         _seek['busy'] = True
         if _seek['thread'] is None or not _seek['thread'].is_alive():
@@ -142,32 +138,19 @@ def request_seek(frame, rate, play=False):
 
 
 def _seek_loop():
-    last = None
     while True:
         with _seek_lock:
             want = _seek['want']
             _seek['want'] = None
-            quick = _seek['scrub']
-            if want is None and quick:
-                _seek['scrub'] = False
-            elif want is None:
+            if want is None:
                 _seek['busy'] = False
                 return
-        if want is None:
-            # scrubbing stopped (or paused): the last frame again, with the preroll
-            time.sleep(SCRUB_SETTLE)
-            with _seek_lock:
-                if _seek['want'] is not None:
-                    _seek['scrub'] = True
-                    continue
-            want, quick = last, False
-        last = want
         lk = gamerender._link
-        if lk is None or lk.replay is None or not lk.running or not lk.poses or want is None:
+        if lk is None or lk.replay is None or not lk.running or not lk.poses:
             continue
         frame, rate, play = want
         try:
-            lk.replay_seek(lk.replay.game_time(frame, rate), exact=False, hold=not play, quick=quick and not play)
+            lk.replay_seek(lk.replay.game_time(frame, rate), exact=False, hold=not play)
             if play and lk.replay_playing:
                 lk.poses.time(False, lk.time_step)
         except OSError as error:
