@@ -648,6 +648,155 @@ def insert_on_rig(context, rig, clip):
     return act
 
 
+# a foot counts as standing within this height over the floor and below this speed, both in leg lengths (per second)
+PLANT_HEIGHT = 0.06
+PLANT_SPEED = 0.5
+# frames a planted foot's correction fades in and out over
+PLANT_FADE = 4
+
+
+def foot_points(rig, s, pose=True):
+    """Ankle, ball and toe tip of one leg in armature space (pose or rest)."""
+    from . import rig_ui
+    ui = rig_ui()
+    end = ui['limb_names']('leg', s)[2]
+    feet = ui['foot_names'](rig, 'leg', s)
+    bones = rig.pose.bones if pose else rig.data.bones
+    head, tail = ('head', 'tail') if pose else ('head_local', 'tail_local')
+    if feet:
+        ball = bones[feet[3]]
+        return getattr(bones[end], head).copy(), getattr(ball, head).copy(), getattr(ball, tail).copy()
+    b = bones[end]
+    return getattr(b, head).copy(), (getattr(b, head) + getattr(b, tail)) / 2, getattr(b, tail).copy()
+
+
+def plant_offsets(pts, floor, size, fps):
+    """Per-frame armature-space moves for one foot (pts: its foot_points per frame) that pin it in place while it
+    stands (ball held at its mean spot, lowest point on the floor), fade over PLANT_FADE frames either side, and
+    keep it out of the floor everywhere."""
+    n = len(pts)
+    low = [min(p.z for p in fr) for fr in pts]
+    ball = [fr[1] for fr in pts]
+    speed = []
+    for i in range(n):
+        a, b = ball[max(i - 1, 0)], ball[min(i + 1, n - 1)]
+        speed.append((b - a).xy.length / max(min(i + 1, n - 1) - max(i - 1, 0), 1) * fps)
+    stand = [low[i] - floor < PLANT_HEIGHT * size and speed[i] < PLANT_SPEED * size for i in range(n)]
+    runs = []
+    i = 0
+    while i < n:
+        if stand[i]:
+            j = i
+            while j + 1 < n and stand[j + 1]:
+                j += 1
+            if j > i:
+                runs.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    offs = [Vector() for _ in range(n)]
+    for i0, i1 in runs:
+        anchor = sum((ball[i].xy for i in range(i0, i1 + 1)), Vector((0, 0))) / (i1 - i0 + 1)
+        for i in range(i0, i1 + 1):
+            offs[i] = Vector((anchor.x - ball[i].x, anchor.y - ball[i].y, floor - low[i]))
+    for i in range(n):
+        if stand[i] and any(i0 <= i <= i1 for i0, i1 in runs):
+            continue
+        near = None
+        for i0, i1 in runs:
+            for edge in (i0, i1):
+                d = abs(i - edge)
+                if d <= PLANT_FADE and (near is None or d < near[0]):
+                    near = (d, edge)
+        if near:
+            d, edge = near
+            offs[i] = offs[edge] * (0.5 + 0.5 * math.cos(math.pi * d / (PLANT_FADE + 1)))
+    for i in range(n):
+        under = floor - (low[i] + offs[i].z)
+        if under > 0:
+            offs[i].z += under
+    return offs, runs
+
+
+def legs_to_ik(context, rig, first, last, plant=False):
+    """Keys the leg IK controls on frames first..last where the (FK) retarget has the feet and switches the legs to
+    IK there, like Animation to IK. plant: the feet also stay out of the floor and don't slide while they stand.
+    Returns the standing runs per side."""
+    from . import rig_ui
+    ui = rig_ui()
+    legs = [s for s in 'LR' if f'ik_leg_{s}' in rig]
+    props = [f'ik_leg_{s}' for s in legs]
+    if not legs:
+        return {}
+    pb = rig.pose.bones
+    sc = context.scene
+    cb = ui['channelbag'](rig)
+    was = {p: rig[p] for p in props}
+    # IK switches the action keys would undo the FK/IK flips each frame needs
+    muted = [f for f in cb.fcurves if f.data_path in [f'["{p}"]' for p in props] and not f.mute]
+    for f in muted:
+        f.mute = True
+
+    def switch(v):
+        for p in props:
+            rig[p] = v
+        ui['update'](context)
+    keep = sc.frame_current
+    frames = range(first, last + 1)
+    pts = {s: [] for s in legs}
+    runs = {}
+    try:
+        with ui['FastEval'](rig):
+            for f in frames:
+                sc.frame_set(f)
+                switch(0.0)
+                fk = {}
+                for s in legs:
+                    fk[s] = {n: pb[n].matrix.copy() for n in ui['limb_names']('leg', s)[:2]}
+                    pts[s].append(foot_points(rig, s))
+                    ui['ik_from_fk'](context, rig, 'leg', s, key=True)
+                switch(1.0)
+                for s in legs:
+                    ui['match_twist'](context, rig, 'leg', s, fk[s], key=True)
+            if plant:
+                fps = sc.render.fps / sc.render.fps_base
+                offs = {}
+                for s in legs:
+                    rest = foot_points(rig, s, pose=False)
+                    up = ui['limb_names']('leg', s)[0]
+                    size = (rig.data.bones[up].head_local - rest[0]).length
+                    offs[s], runs[s] = plant_offsets(pts[s], min(p.z for p in rest), size, fps)
+                for i, f in enumerate(frames):
+                    moved = [s for s in legs if offs[s][i].length > 1e-6]
+                    if not moved:
+                        continue
+                    sc.frame_set(f)
+                    switch(1.0)
+                    for s in moved:
+                        ctrl = pb[ui['limb_names']('leg', s)[3]]
+                        want = pts[s][i][1] + offs[s][i]
+                        # the IK end doesn't follow the control one to one (the chain bends, limb lengths differ
+                        # from the clip's), so the control steps until the ball is where it should be
+                        for _ in range(6):
+                            err = want - foot_points(rig, s)[1]
+                            if err.length < 2e-4:
+                                break
+                            m = ctrl.matrix.copy()
+                            m.translation += err
+                            ctrl.matrix = m
+                            ui['update'](context)
+                        ui['key_bone'](ctrl, rot=False)
+    finally:
+        for f in muted:
+            f.mute = False
+        for p, v in was.items():
+            rig[p] = v
+    ui['key_switches'](rig, {p: 1.0 for p in props}, first, last)
+    sc.frame_set(keep)
+    ui['update'](context)
+    return runs
+
+
 def hero_target(context):
     s = context.scene.dlr_retarget
     if is_hero(s.target):
@@ -693,11 +842,16 @@ class DLR_OT_retarget(bpy.types.Operator):
             clip = act
             act = insert_on_rig(context, rig, clip)
             bpy.data.actions.remove(clip)
-            self.report({'INFO'}, f'{name}: {bones} bones, inserted at frames {at}-{at + n:.0f} of {act.name}')
+            first, last = at, at + round(n)
+            msg = f'{name}: {bones} bones, inserted at frames {at}-{at + n:.0f} of {act.name}'
         else:
             use_on_rig(context, rig, act)
-            self.report({'INFO'}, f'{act.name}: {bones} bones, frames {act.frame_range[0]:.0f}-'
-                                  f'{act.frame_range[1]:.0f}')
+            first, last = (round(x) for x in act.frame_range)
+            msg = f'{act.name}: {bones} bones, frames {first}-{last}'
+        if s.legs != 'FK':
+            legs_to_ik(context, rig, first, last, plant=s.legs == 'PLANT')
+            msg += ', legs in IK'
+        self.report({'INFO'}, msg)
         if getattr(context.scene, 'dlrig_phys_auto', False) and hasattr(bpy.ops.dlrig, 'bake_physics'):
             bpy.ops.dlrig.bake_physics()
         return {'FINISHED'}
@@ -853,6 +1007,13 @@ class DLR_retarget_settings(bpy.types.PropertyGroup):
                                             'current frame on (the keys before and after it stay)')])
     fingers: bpy.props.BoolProperty(name='Fingers', default=True,
                                     description="Copy the source's finger motion (off: the hero's hands stay open)")
+    legs: bpy.props.EnumProperty(
+        name='Legs', default='FK',
+        items=[('FK', 'FK', 'Legs in FK, like a game animation'),
+               ('IK', 'IK', 'Key the foot IK controls along the animation and switch the legs to IK, to edit the '
+                            'steps'),
+               ('PLANT', 'Plant', 'Legs in IK, and the feet stay put while they stand (no sliding) and never go '
+                                  'into the floor')])
     joints: bpy.props.CollectionProperty(type=DLR_retarget_joint)
     map_owner: bpy.props.StringProperty()
 
@@ -900,6 +1061,9 @@ class DLR_PT_retarget(bpy.types.Panel):
                 uitext.label(context, layout, f'{count} joints found', icon='CHECKMARK')
         layout.row().prop(s, 'root', expand=True)
         layout.prop(s, 'fingers')
+        col = layout.column(align=True)
+        col.label(text='Legs')
+        col.row(align=True).prop(s, 'legs', expand=True)
         layout.column(align=True).prop(s, 'mode', expand=True)
         layout.operator('dlr.retarget', icon='ARMATURE_DATA')
 
