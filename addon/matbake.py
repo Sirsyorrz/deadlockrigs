@@ -147,7 +147,11 @@ def pump():
                 f.write(f'exit {proc.returncode}')
         error = os.path.join(_dir(key), 'error')
         if os.path.exists(error):
-            print(f'Deadlock Rigs: baking {name} failed:', open(error).read())
+            from . import gamelaunch
+            with open(error) as f:
+                text = f.read().strip()
+            print(f'Deadlock Rigs: baking {name} failed:', text)
+            gamelaunch.log(f'material bake: {name} failed: {text.splitlines()[-1] if text else "?"}')
     while _queue and _job is None:
         key = next(iter(_queue))
         mesh_name, mat_name, size = _queue.pop(key)

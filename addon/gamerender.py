@@ -2615,6 +2615,10 @@ class Link:
                                                 and prop_model(obj) == late.what):
                 self.con.send(f'ent_remove {late.entity}')
                 del self.late[obj_name]
+                if keep and obj is not None:
+                    # changed while waiting (a re-export, a bake that landed): left declined it never came back
+                    self.declined.discard(obj_name)
+                    obj.update_tag()
                 continue
             if late.kind == 'prop' and late.entity is not None:
                 present = late.entity in self.poses.entities(late.what)
@@ -3019,6 +3023,7 @@ class Link:
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
+                _log_once(f'mesh export: {self.error}')
                 continue
             old = self.meshes.get(orig.name)
             mesh = GameMesh(model, scale, mod.object.name if mod else None, layout, _slot_materials(orig))
@@ -3278,9 +3283,12 @@ class Link:
                 self.add_prop(obj)
             except NotNearYet:
                 self.declined.add(obj.name)
+                _log_once(f'{obj.name}: {os.path.basename(prop_model(obj))} made by the server, waiting for the '
+                          'client')
             except (OSError, ValueError, TimeoutError) as error:
                 self.declined.add(obj.name)
                 self.error = f'{obj.name}: {error}'
+                _log_once(self.error)
 
     def remove_puppet(self, puppet):
         self.puppets.pop(puppet.arm_name, None)
