@@ -5641,7 +5641,7 @@ class DLR_OT_game_unpose_rig(bpy.types.Operator):
             else:
                 _link.remove_light(light)
             arm = bpy.data.objects.get(self.armature)
-            if arm and prop and arm.type == 'EMPTY':
+            if arm and prop and arm.type == 'EMPTY' and not arm.children:
                 _link.declined.discard(arm.name)
                 bpy.data.objects.remove(arm)
             elif arm:
@@ -5652,15 +5652,19 @@ class DLR_OT_game_unpose_rig(bpy.types.Operator):
 class DLR_OT_game_add_model(bpy.types.Operator):
     bl_idname = 'dlr.game_add_model'
     bl_label = 'Add Game Model'
-    bl_description = ('Add an empty at the 3D cursor that the game draws a model at (any vmdl in the game files, '
-                      'e.g. props/barrel_03). Move, turn and scale the empty; posing rigs isn\'t needed. Any object with a dlr_game_model property works '
-                      'the same way')
+    bl_description = ('Add a game model at the 3D cursor (any vmdl in the game files, e.g. props/barrel_03): an empty '
+                      'that the game draws the model at. Outside the Deadlock render engine its meshes and materials '
+                      'are imported under the empty too, for Cycles and EEVEE. Move, turn and scale the empty. Any '
+                      'object with a dlr_game_model property works the same way')
     bl_options = {'REGISTER', 'UNDO'}
 
     model: bpy.props.StringProperty(name='Model', description='Game model path, e.g. props/barrel_03 or '
                                     'models/props/barrel_03.vmdl. Type words of the name to search the game\'s '
                                     'models',
                                     search=lambda self, context, text: search_game_models(text))
+    meshes: bpy.props.BoolProperty(name='Import Meshes', description='Import the model\'s meshes and materials '
+                                   'under the empty (on by default outside the Deadlock render engine). The game '
+                                   'draws its own model, so they stay out of the game', options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=600)
@@ -5670,12 +5674,34 @@ class DLR_OT_game_add_model(bpy.types.Operator):
         if not path:
             self.report({'ERROR'}, 'no model path given')
             return {'CANCELLED'}
+        if not self.properties.is_property_set('meshes'):
+            self.meshes = context.scene.render.engine != ENGINE_ID
+        # made first so it gets the model's name, not an imported armature
         obj = bpy.data.objects.new(os.path.splitext(os.path.basename(path))[0], None)
         obj.empty_display_type = 'ARROWS'
         obj.empty_display_size = 0.5
         obj[PROP_KEY] = path
         obj.location = context.scene.cursor.location
         context.collection.objects.link(obj)
+        imported = []
+        if self.meshes:
+            from . import modelimport
+            if context.window:
+                context.window.cursor_set('WAIT')
+            try:
+                imported = modelimport.import_model(modelgeo.short_path(path), game_dir())
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                bpy.data.objects.remove(obj)
+                self.report({'ERROR'}, f'import failed: {error}')
+                return {'CANCELLED'}
+            finally:
+                if context.window:
+                    context.window.cursor_set('DEFAULT')
+        for child in imported:
+            if child.parent is None:
+                child.parent = obj
+            if child.type in MESH_TYPES:
+                setattr(child, MESH_KEY, False)
         for other in context.selected_objects:
             other.select_set(False)
         obj.select_set(True)

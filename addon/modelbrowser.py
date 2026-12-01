@@ -703,8 +703,9 @@ def _hide_text_panels(hide):
 class DLR_OT_game_model_browser(bpy.types.Operator):
     bl_idname = 'dlr.game_model_browser'
     bl_label = 'Add Game Model'
-    bl_description = ('Open a window with a grid of thumbnails of the game\'s models to add one: an empty at the 3D '
-                      'cursor that the game draws the model at. Thumbnails are made for the models in view the first '
+    bl_description = ('Open a window with a grid of thumbnails of the game\'s models to add one at the 3D cursor: '
+                      'an empty the game draws the model at, with the model\'s meshes and materials imported under '
+                      'it outside the Deadlock render engine. Thumbnails are made for the models in view the first '
                       'time they are shown (grey first, textured a few seconds later) and kept')
 
     def execute(self, context):
