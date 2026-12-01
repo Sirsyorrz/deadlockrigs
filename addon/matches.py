@@ -3,7 +3,10 @@ is downloaded and unpacked into the game's replay folder on a thread.
 
 Limits without an API key (openapi at https://api.deadlock-api.com/openapi.json): salts the API already has cost
 nothing (100/s), salts it has to ask Steam for are 3 an hour per IP. Every lookup asks with disable_steam first, so
-only matches the API has never seen spend one."""
+only matches the API has never seen spend one.
+
+With a game connected the salts come from the game itself first (its match details lookup through the bridge): no
+API limit, and it has them for matches the API never got a replay salt for."""
 import bz2
 import json
 import math
@@ -22,6 +25,11 @@ CHUNK = 1 << 20
 TIMEOUT = 30
 WAIT_POLL = 60.0  # the API caches a match's salts for 60 s
 STEAM_AFTER = 600.0
+VALVE_DEMO = 'http://replay{cluster}.valve.net/1422450/{match}_{salt}.dem.bz2'
+GAME_TIMEOUT = 20.0
+# CMsgClientToGCGetMatchMetaDataResponse: field numbers, and its EResult (enum order in client.dll's descriptor)
+GAME_RESULT, GAME_REPLAY_SALT, GAME_VALID_THROUGH, GAME_CLUSTER = 1, 2, 4, 5
+GAME_SUCCESS, GAME_INVALID_MATCH, GAME_IN_FLIGHT = 1, 6, 7
 
 
 class MatchError(Exception):
@@ -75,8 +83,8 @@ class NoReplay(MatchError):
         # The API has the match's metadata but no replay salt. Measured 2026-12-01: that stays so (still none a
         # day later), though Valve has the file minutes after the match.
         self.known = known
-        super().__init__(f'The match server has no replay link for match {match_id}: download it in Deadlock\'s '
-                         'match history' if known else
+        super().__init__(f'The match server has no replay link for match {match_id}: connect to the game and '
+                         'download again (the game has it)' if known else
                          f'No replay found for match {match_id}. Check the ID; matches still being played have '
                          'no replay yet')
 
@@ -95,6 +103,34 @@ def demo_url(match_id, steam=True):
     if not salts or not salts.get('demo_url'):
         raise NoReplay(match_id, known=bool(salts))
     return salts['demo_url']
+
+
+class NotYet(MatchError):
+    def __init__(self, match_id):
+        super().__init__(f'Match {match_id} has no replay yet: Valve puts it up a few minutes after the match ends')
+
+
+def game_demo_url(match_id, ask, timeout=GAME_TIMEOUT):
+    """The replay's URL from the connected game's own lookup, or None to ask the API instead (the game can't answer,
+    or answered with an error). ask(match_id) -> {field number: value}, or None while the game is still asking."""
+    end = time.monotonic() + timeout
+    try:
+        while (meta := ask(match_id)) is None:
+            if time.monotonic() > end:
+                return None
+            time.sleep(0.25)
+    except (OSError, ValueError, ConnectionError):
+        return None
+    result = meta.get(GAME_RESULT)
+    if result == GAME_INVALID_MATCH:
+        raise NoReplay(match_id)
+    if result == GAME_IN_FLIGHT:
+        raise NotYet(match_id)
+    if result != GAME_SUCCESS or not meta.get(GAME_REPLAY_SALT) or not meta.get(GAME_CLUSTER):
+        return None
+    if 0 < meta.get(GAME_VALID_THROUGH, 0) < time.time():
+        raise ValveMissing(match_id)
+    return VALVE_DEMO.format(cluster=meta[GAME_CLUSTER], match=match_id, salt=meta[GAME_REPLAY_SALT])
 
 
 def _broadcast_up(url):
@@ -124,9 +160,10 @@ def live_url(match_id):
 class Download:
     """One match download on its own thread. The panel reads state/got/size/message; done or failed at the end."""
 
-    def __init__(self, match_id, folder, tool, wait=0.0):
+    def __init__(self, match_id, folder, tool, wait=0.0, game=None):
         self.match_id = match_id
         self.tool = tool  # dlr_demo, which unpacks zstd
+        self.game = game  # the connected game's metadata lookup (game_demo_url's ask), asked before the API
         self.path = os.path.join(folder, f'{match_id}.dem')
         # a match that has just ended: keep looking this many seconds for its replay to appear
         self.wait = wait
@@ -189,10 +226,11 @@ class Download:
         steam = not self.wait
         while True:
             try:
-                url = demo_url(self.match_id, steam=steam)
+                url = self.game and game_demo_url(self.match_id, self.game)
+                url = url or demo_url(self.match_id, steam=steam)
                 self.state = 'downloading'
                 return self._fetch(url, part)
-            except (NoReplay, ValveMissing) as error:
+            except (NoReplay, ValveMissing, NotYet) as error:
                 waited = time.monotonic() - self.since
                 if not self.wait or getattr(error, 'known', False):
                     raise

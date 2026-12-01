@@ -477,9 +477,8 @@ class DLR_OT_replay_browse(bpy.types.Operator):
 
 
 REPLAY_WAIT = 900.0  # seconds Download Full Replay keeps looking for the replay of a live match that ended
-LIMIT_WARNING = ('Downloads and live watching are rate limited (about 3 downloads and 6 live matches an hour). For '
-                 'past matches download the replay in Deadlock (match history) and pick it with the folder button; '
-                 'use the match ID here to watch a live game.')
+LIMIT_WARNING = ('Live watching is rate limited (about 6 matches an hour), and so are downloads while the game is not '
+                 'connected (about 3 an hour). Connected, downloads ask the game and have no limit.')
 _download = [None]  # the last matches.Download, kept after it ends for its message
 
 
@@ -522,8 +521,9 @@ def _live_to_demo(scene, match_id, path):
 class DLR_OT_replay_download(bpy.types.Operator):
     bl_idname = 'dlr.replay_download'
     bl_label = 'Download Replay'
-    bl_description = ('Download this match\'s replay into the game\'s replay folder. Limited to about 3 an hour for '
-                      'matches nobody has looked up before: past matches download faster in Deadlock\'s match history')
+    bl_description = ('Download this match\'s replay into the game\'s replay folder. With the game connected it asks '
+                      'the game for the replay (no limit); otherwise a public match server, limited to about 3 an '
+                      'hour for matches nobody has looked up before')
 
     live: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
@@ -566,7 +566,8 @@ class DLR_OT_replay_download(bpy.types.Operator):
         except OSError as error:
             self.report({'ERROR'}, f'Could not make the replay folder: {error}')
             return {'CANCELLED'}
-        job = matches.Download(match_id, folder, tool_path(), wait=REPLAY_WAIT if self.live else 0.0)
+        job = matches.Download(match_id, folder, tool_path(), wait=REPLAY_WAIT if self.live else 0.0,
+                               game=_game_lookup())
         job.scene = scene.name
         job.play = self.live
         _download[0] = job.start()
@@ -605,6 +606,14 @@ class DLR_OT_replay_play_recorded(bpy.types.Operator):
                 self.report({'ERROR'}, f'Could not play the recorded match: {error}')
                 return {'CANCELLED'}
         return {'FINISHED'}
+
+
+def _game_lookup():
+    """The connected game's match lookup for a download thread (its own bridge socket), or None."""
+    lk = gamerender._link
+    if lk is None or not lk.running or lk.poses is None:
+        return None
+    return gamerender.PoseChannel().match_metadata
 
 
 def recorded_relay(watch):

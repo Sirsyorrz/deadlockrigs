@@ -640,6 +640,18 @@ class PoseChannel:
         "bad request" (ValueError)."""
         self._client(7, entity, body=struct.pack('<i', choice) + group.encode()[:200] + b'\0', timeout=2.0)
 
+    def match_metadata(self, match_id):
+        """The game coordinator's metadata answer for a match as {field number: value} (1 result, ...), or None while
+        the game is still asking. Bridges before it refuse it (ValueError)."""
+        try:
+            raw = self._client(8, body=struct.pack('<Q', match_id), timeout=2.0, message=True)
+        except ValueError as e:
+            if str(e) == 'waiting':
+                return None
+            raise
+        has, _size, *fields = struct.unpack_from('<II6I', raw)
+        return {n + 1: v for n, v in enumerate(fields) if has >> n & 1}
+
     def hide_models(self, prefixes):
         """Have the game draw no model whose path starts with one of `prefixes` (except ones a slot binds); an empty
         list shows them again. Bridges without it don't answer (TimeoutError)."""
