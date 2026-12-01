@@ -466,15 +466,25 @@ def has_rigs():
     return any('dlrig' in o for o in bpy.data.objects if o.type == 'ARMATURE')
 
 
+_rig_ui = None
+
+
 def register_rig_ui():
     """Registers the add-on's own copy of the rig panel. It serves every rig in the file and replaces the copy saved
     in a rig's text block, which in older rigs only knows its own hero. Returns its namespace."""
+    global _rig_ui
     path = os.path.join(tools_dir(), 'rig_ui.py')
     ns = {'__name__': 'dlrig_ui'}
     with open(path) as f:
         exec(compile(f.read(), path, 'exec'), ns)
     effects.attach_panel()
+    _rig_ui = ns
     return ns
+
+
+def rig_ui():
+    """The registered rig panel's namespace (its helpers: insert_clip, clips_in, ...)."""
+    return _rig_ui or register_rig_ui()
 
 
 def idle_pose(ui, objects):

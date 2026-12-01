@@ -603,6 +603,9 @@ def use_on_rig(context, rig, act):
         if b.name in hold:
             v = list(hold[b.name])
             b.location, b.rotation_quaternion, b.scale = v[0:3], v[3:7], v[7:10]
+    for p in rig.get('clip_off', ['weapon_hold']):
+        if p in rig:
+            rig[p] = 1.0
     for limb in rig.get('limbs', ('arm', 'leg')):
         for s in 'LR':
             if f'ik_{limb}_{s}' in rig:
@@ -615,6 +618,34 @@ def use_on_rig(context, rig, act):
     sc.frame_start = int(act.frame_range[0])
     sc.frame_end = max(int(math.ceil(act.frame_range[1])), sc.frame_start + 1)
     sc.frame_set(sc.frame_start)
+
+
+def insert_on_rig(context, rig, clip):
+    """Splices the retargeted clip into the rig's current action from the current frame on, the way Game
+    Animation's Insert at Current Frame does (old keys before and after it stay). The weapon stays in hand there
+    (keyed, so game clips around it still place it themselves)."""
+    from . import rig_ui
+    ui = rig_ui()
+    sc = context.scene
+    start, end = clip.frame_range
+    at = sc.frame_current
+    cb_src = channelbag(clip, clip.slots[0])
+    ad = rig.animation_data
+    recorded = ui['clips_in'](ad.action if ad else None)
+    ui['insert_clip'](rig, ui['channelbag'](rig), cb_src, at, start, end)
+    first, last = float(at), at + end - start
+    ui['key_switches'](rig, {p: 1.0 for p in rig.get('clip_off', ['weapon_hold'])}, first, last)
+    act = rig.animation_data.action
+    # game clips it overwrote lose their effects; the retargeted motion has none
+    act['dlrig_clips'] = sorted((c for c in recorded if c['last'] <= first or c['first'] >= last),
+                                key=lambda c: c['first'])
+    sc.frame_end = max(sc.frame_end, math.ceil(last - 1e-3))
+    if act.use_frame_range:
+        act.frame_end = max(act.frame_end, sc.frame_end)
+    for p in ui['ik_props'](rig):
+        rig[p] = 0.0
+    ui['update'](context)
+    return act
 
 
 def hero_target(context):
@@ -632,8 +663,8 @@ def hero_target(context):
 class DLR_OT_retarget(bpy.types.Operator):
     bl_idname = 'dlr.retarget'
     bl_label = 'Retarget Animation'
-    bl_description = ("Put the source skeleton's animation on the hero as a new action (arms and legs in FK), "
-                      'the way a game animation loads')
+    bl_description = ("Put the source skeleton's animation on the hero as a new action or into its current one "
+                      '(arms and legs in FK), the way a game animation loads')
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -654,11 +685,21 @@ class DLR_OT_retarget(bpy.types.Operator):
         except ValueError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
-        use_on_rig(context, rig, act)
+        bones = len(job.pairs()) + len(job.dmap.spine) + len(job.dmap.neck) + 1
+        if s.mode == 'INSERT':
+            at = context.scene.frame_current
+            n = act.frame_range[1] - act.frame_range[0]
+            name = act.name
+            clip = act
+            act = insert_on_rig(context, rig, clip)
+            bpy.data.actions.remove(clip)
+            self.report({'INFO'}, f'{name}: {bones} bones, inserted at frames {at}-{at + n:.0f} of {act.name}')
+        else:
+            use_on_rig(context, rig, act)
+            self.report({'INFO'}, f'{act.name}: {bones} bones, frames {act.frame_range[0]:.0f}-'
+                                  f'{act.frame_range[1]:.0f}')
         if getattr(context.scene, 'dlrig_phys_auto', False) and hasattr(bpy.ops.dlrig, 'bake_physics'):
             bpy.ops.dlrig.bake_physics()
-        self.report({'INFO'}, f'{act.name}: {len(job.pairs()) + len(job.dmap.spine) + len(job.dmap.neck) + 1} '
-                              f'bones, frames {act.frame_range[0]:.0f}-{act.frame_range[1]:.0f}')
         return {'FINISHED'}
 
 
@@ -805,6 +846,11 @@ class DLR_retarget_settings(bpy.types.PropertyGroup):
         items=[('TRAVEL', 'Travel', 'Keep the hips travel, starting where the hero stands'),
                ('IN_PLACE', 'In Place', 'Take out the straight-line travel from the first frame to the last, keep '
                                         'the sway (dances, walk cycles)')])
+    mode: bpy.props.EnumProperty(
+        name='Mode', default='NEW',
+        items=[('NEW', 'New Action', 'Put the animation on the hero as a new action'),
+               ('INSERT', 'Insert at Frame', "Splice the animation into the hero's current action from the "
+                                            'current frame on (the keys before and after it stay)')])
     fingers: bpy.props.BoolProperty(name='Fingers', default=True,
                                     description="Copy the source's finger motion (off: the hero's hands stay open)")
     joints: bpy.props.CollectionProperty(type=DLR_retarget_joint)
@@ -854,6 +900,7 @@ class DLR_PT_retarget(bpy.types.Panel):
                 uitext.label(context, layout, f'{count} joints found', icon='CHECKMARK')
         layout.row().prop(s, 'root', expand=True)
         layout.prop(s, 'fingers')
+        layout.column(align=True).prop(s, 'mode', expand=True)
         layout.operator('dlr.retarget', icon='ARMATURE_DATA')
 
 
