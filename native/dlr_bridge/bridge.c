@@ -40,6 +40,7 @@ IMPORT BOOL WINAPI CloseHandle(HANDLE);
 IMPORT void WINAPI Sleep(DWORD);
 IMPORT BOOL WINAPI VirtualProtect(void *, u64, DWORD, DWORD *);
 IMPORT void *WINAPI VirtualAlloc(void *, u64, DWORD, DWORD);
+IMPORT BOOL WINAPI VirtualFree(void *, u64, DWORD);
 IMPORT BOOL WINAPI FlushInstructionCache(HANDLE, const void *, u64);
 IMPORT HANDLE WINAPI GetCurrentProcess(void);
 IMPORT WCHAR *WINAPI GetCommandLineW(void);

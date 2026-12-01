@@ -344,6 +344,15 @@ static void install_verts(uptr data, u64 size, HANDLE loader) {
     log_line("verts: buffer hooks installed");
 }
 
+// A request that timed out stays pending and still runs on a later present, reading copies[] and the staging
+// bytes then: nothing may rewrite them before it has (2026-12-01: torn copy lists wrote one mesh's bytes into
+// another's buffer, huge triangles across animation renders).
+static int verts_settle(void) {
+    for (int t = 0; t < 1000 && __atomic_load_n(&gVerts.done, __ATOMIC_ACQUIRE) != gVerts.pending; t++)
+        Sleep(1);
+    return __atomic_load_n(&gVerts.done, __ATOMIC_ACQUIRE) == gVerts.pending;
+}
+
 static int verts_run(u32 op) {
     u32 request = gVerts.pending + 1;
     gVerts.op = op;
@@ -389,8 +398,9 @@ static u32 dx_verts_hooked(void);
 // 4 hook VMA's copies -> "DLRV", swapped now, swapped in total
 // 5 vertex file (size u64, path UTF-8 [256]): the add-on's shared file, mapped read-only
 // 6 upload (count u32, count x (handle u64, offset u32, length u32, file offset u64)): file ranges into buffers
-// 2, 3, 5, 6 -> "DLRV", state (0 done, 1 timed out, 2 refused), length or skipped copies, then the bytes read or a
-// message[64]. Writes and reads wait for the GPU (one present, <= 1 s).
+// 2, 3, 5, 6 -> "DLRV", state (0 done, 1 timed out: a write still lands on a later present, 2 refused, 3 busy: an
+// earlier request is still waiting for a present, nothing was taken), length or skipped copies, then the bytes
+// read or a message[64]. Writes and reads wait for the GPU (one present, <= 1 s).
 static int verts_request(const u8 *packet, u32 n, u8 *reply) {
     u32 op = *(const u32 *)(packet + 4);
     memcpy(reply, "DLRV", 4);
@@ -430,6 +440,11 @@ static int verts_request(const u8 *packet, u32 n, u8 *reply) {
             *state = 0;
         else
             memcpy(message, "could not map the vertex file", 30);
+        return 12 + 64;
+    }
+    if ((op == 2 || op == 3 || op == 6) && !verts_settle()) {
+        *state = 3;
+        memcpy(message, "busy", 5);
         return 12 + 64;
     }
     if (gCap.backend == 2)

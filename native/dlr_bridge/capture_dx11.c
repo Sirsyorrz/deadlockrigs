@@ -105,6 +105,10 @@ static struct {
     volatile u32 owner;  // thread holding gVerts.lock inside a Release (it may release more buffers)
     void *staging;       // 4 KB readback buffer
     u8 small[4096];
+    // op 6's bytes, copied out of the add-on's file when asked: a write that times out lands later, by when the
+    // add-on may have rewritten or remade the file
+    u8 *held;
+    u64 held_size;
 } gDxV;
 
 static struct {
@@ -492,7 +496,7 @@ static void dx_verts_present(void *swapchain) {
         }
         struct Box box = {offset, 0, 0, offset + length, 1, 1};
         if (gVerts.op == 1) {
-            const u8 *from = gVerts.copies[i].staging == ~0ull ? gDxV.small : gVerts.view + gVerts.copies[i].staging;
+            const u8 *from = gVerts.copies[i].staging == ~0ull ? gDxV.small : gDxV.held + gVerts.copies[i].staging;
             ((void(__stdcall *)(void *, void *, u32, const struct Box *, const void *, u32, u32))VT(
                 context, CONTEXT_UPDATE_SUBRESOURCE))(context, buffer, 0, &box, from, 0, 0);
             written++;
@@ -554,6 +558,7 @@ static int dx_verts_request(u32 op, const u8 *packet, u32 n, u8 *reply) {
             memcpy(message, "bad copy list", 14);
             return 12 + 64;
         }
+        u64 total = 0;
         for (u32 i = 0; i < count; i++) {
             const u8 *c = packet + 12 + 24 * i;
             u64 from = *(const u64 *)(c + 16);
@@ -562,10 +567,29 @@ static int dx_verts_request(u32 op, const u8 *packet, u32 n, u8 *reply) {
                 memcpy(message, "copy outside the vertex file", 29);
                 return 12 + 64;
             }
+            total += (len + 15) & ~15u;
+        }
+        if (total > gDxV.held_size) {
+            u64 size = total > 2 * gDxV.held_size ? total : 2 * gDxV.held_size;
+            if (gDxV.held)
+                VirtualFree(gDxV.held, 0, 0x8000);  // MEM_RELEASE
+            gDxV.held = VirtualAlloc(0, size, 0x3000, 0x04);  // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+            gDxV.held_size = gDxV.held ? size : 0;
+            if (!gDxV.held) {
+                memcpy(message, "out of memory for the vertices", 31);
+                return 12 + 64;
+            }
+        }
+        u64 at = 0;
+        for (u32 i = 0; i < count; i++) {
+            const u8 *c = packet + 12 + 24 * i;
+            u32 len = *(const u32 *)(c + 12);
+            fast_copy(gDxV.held + at, gVerts.view + *(const u64 *)(c + 16), len);
             gVerts.copies[i].target = *(const u64 *)c;
             gVerts.copies[i].offset = *(const u32 *)(c + 8);
             gVerts.copies[i].length = len;
-            gVerts.copies[i].staging = from;
+            gVerts.copies[i].staging = at;
+            at += (len + 15) & ~15u;
         }
     } else {
         memcpy(message, "refused", 8);

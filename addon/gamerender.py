@@ -1572,6 +1572,12 @@ def verts_path(port=BRIDGE_PORT):
     return f'/dev/shm/dlr-verts-{port}'
 
 
+class VerticesBusy(OSError):
+    def __init__(self, taken):
+        super().__init__('vertices: the game is busy')
+        self.taken = taken  # writes before this index were done
+
+
 class VertexChannel:
     """New vertices for models the game already loaded (live_vertices): the bridge knows every vertex buffer the
     renderer's allocator made since hook(), finds a model's by its exact size, and copies ranges of a shared file
@@ -1579,6 +1585,7 @@ class VertexChannel:
 
     HOOK_TIMEOUT = 30.0  # the bridge scans the game's memory once
     COPIES = 64
+    WAIT = 4.0  # the bridge waits up to 1 s for an earlier request's present, then 1 s for this one's
 
     def __init__(self, port=BRIDGE_PORT):
         self.addr = ('127.0.0.1', port)
@@ -1631,7 +1638,7 @@ class VertexChannel:
 
     def read(self, handle, at, length):
         """Bytes of a buffer as the GPU has them (after earlier writes), or None."""
-        reply = self._ask(struct.pack('<IQII', 3, handle, at, length))
+        reply = self._ask(struct.pack('<IQII', 3, handle, at, length), self.WAIT)
         state, got = struct.unpack_from('<II', reply, 4)
         return reply[12:12 + got] if state == 0 else None
 
@@ -1651,7 +1658,8 @@ class VertexChannel:
             raise OSError('vertices: ' + reply[12:76].split(b'\0')[0].decode(errors='replace'))
 
     def upload(self, writes):
-        """writes: [(handle, bytes)], each the whole buffer. Returns the handles the game no longer has."""
+        """writes: [(handle, bytes)], each the whole buffer. Returns the handles the game no longer has.
+        VerticesBusy: the game hasn't drawn since an earlier write, nothing of this batch or later ones was taken."""
         gone = []
         for start in range(0, len(writes), self.COPIES):
             batch = writes[start:start + self.COPIES]
@@ -1661,8 +1669,14 @@ class VertexChannel:
                 self.map[at:at + len(data)] = data
                 ranges.append(struct.pack('<QIIQ', handle, 0, len(data), at))
                 at += len(data)
-            reply = self._ask(struct.pack('<II', 6, len(batch)) + b''.join(ranges))
+            reply = self._ask(struct.pack('<II', 6, len(batch)) + b''.join(ranges), self.WAIT)
             state, skipped = struct.unpack_from('<II', reply, 4)
+            if state == 3:
+                raise VerticesBusy(start)
+            if state == 1:
+                # the bridge kept the bytes and copies them on the game's next present
+                _log_once('vertices: the game took over a second to draw a frame, a write landed late')
+                continue
             if state != 0 or skipped:
                 # which ones: each that doesn't read back is gone (a model unloaded, or the allocator moved it)
                 for handle, data in batch:
@@ -3081,9 +3095,19 @@ class Link:
         pending, self.pending_verts = self.pending_verts, []
         if not pending:
             return
+        writes = [(mesh, handle, data) for mesh, data in pending for handle in (mesh.handle,) + mesh.twins]
         try:
-            gone = set(self.verts.upload([(handle, data) for mesh, data in pending
-                                          for handle in (mesh.handle,) + mesh.twins]))
+            gone = set(self.verts.upload([(handle, data) for _, handle, data in writes]))
+        except VerticesBusy as busy:
+            # the meshes not taken (or only some of their twins) are written again on the next sync
+            _log_once(str(busy))
+            gone = set()
+            unsure = {id(mesh) for mesh, _, _ in writes[busy.taken:]}
+            for mesh, data in pending:
+                if id(mesh) in unsure:
+                    mesh.keys = None
+                    mesh.changed_at = mesh.changed_at or time.time()
+            pending = [(mesh, data) for mesh, data in pending if id(mesh) not in unsure]
         except OSError as error:
             self.error = f'vertices: {error}'
             _log_once(self.error)
