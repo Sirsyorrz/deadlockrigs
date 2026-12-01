@@ -78,6 +78,10 @@ TARGETS = [
     # C_BaseModelEntity::SetBodygroup(entity, group name, choice), the by-name wrapper of the one logging
     # "CBaseModelEntity::SetBodygroup(%d,%d) failed". Added from client 6890: its rva is that build's
     ('SET_BODYGROUP', 'client', 'func', 0x1772420),
+    # The match metadata lookup (match id by value): CAsyncDataCache<MatchID_t, CMsgClientToGCGetMatchMetaDataResponse>
+    # ::RequestCurrentData on the game's cache, what citadel_match_details asks the GC through. Added from the client
+    # of 2026-12-01: its rva is that build's
+    ('MATCH_METADATA', 'client', 'func', 0x1d04420),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 

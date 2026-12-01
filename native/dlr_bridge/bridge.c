@@ -1350,6 +1350,13 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 #define SPAWN_OP_TRACK_LIGHT 5  // a light the add-on made with ent_create: its shadows switch decal shadows off too
 #define SPAWN_OP_EFFECT_AGE 6  // an info_particle_system's effect age in seconds, a float in the message
 #define SPAWN_OP_BODYGROUP 7  // a model entity's bodygroup: the choice (i32) then the group name where the keyvalues go
+#define SPAWN_OP_MATCH_METADATA 8  // a match's replay salts from the game coordinator: the match id (u64) where the
+                                  // keyvalues go; the reply message holds the response's has-bits + fields
+// The match metadata lookup's lea of its cache (rel32 at +17), checked against the cache class's vtable. The response
+// (protobuf) keeps has-bits at +0x10 and its six u32 fields from +0x18.
+#define METADATA_CACHE_LEA 14
+#define METADATA_FIELDS 0x10
+#define METADATA_FIELDS_SIZE 0x20
 // C_BaseModelEntity::SetBodygroup(entity, group name, choice) finds the group by the murmur2 hash of its lowercased
 // name: its second call (FindBodygroupByName) loads the hash seed, checked so a lookalike is never called.
 #define BODYGROUP_FIND_CALL 40
@@ -1390,6 +1397,7 @@ struct LightKeys {
 typedef void(__fastcall *LightUpdateFn)(uptr, u8);
 typedef void(__fastcall *ParticleStopFn)(uptr, i32);
 typedef void(__fastcall *SetBodygroupFn)(uptr, const char *, i32);
+typedef uptr(__fastcall *MatchMetadataFn)(uptr, u64);
 #define JOB_FREE 0
 #define JOB_QUEUED 1
 #define JOB_DONE 2
@@ -1464,6 +1472,7 @@ static struct {
     ParticleStopFn particle_stop;
     uptr particle_vtable;
     SetBodygroupFn set_bodygroup;
+    MatchMetadataFn match_metadata;
     void *mem;
     AllocFn alloc;
 } gSpawnFns;
@@ -1506,6 +1515,13 @@ static int resolve_spawn(void) {
                     break;
                 }
     }
+    uptr metadata = SIGNATURE(gClient, MATCH_METADATA), cache_vtable = 0;
+    static const u8 cache_lea[3] = {0x48, 0x8d, 0x0d};
+    if (metadata && bytes_equal((const u8 *)metadata + METADATA_CACHE_LEA, cache_lea, 3) &&
+        safe_read(metadata + METADATA_CACHE_LEA + 3, &rel, 4) &&
+        safe_read(metadata + METADATA_CACHE_LEA + 7 + rel, &cache_vtable, 8) && cache_vtable &&
+        cache_vtable == rtti_vtable(gClient, ".?AVCMatchMetadataAccessCache@@"))
+        gSpawnFns.match_metadata = (MatchMetadataFn)metadata;
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
         safe_read((uptr)gSpawnFns.mem, &vtable, 8))
@@ -1786,6 +1802,30 @@ static void effect_age(struct SpawnJob *job, uptr instance) {
     job->result = (i32)job->index;
 }
 
+// The game's cached answer for a match, or none yet: the lookup asks the GC once and the caller asks again later.
+static void match_metadata(struct SpawnJob *job) {
+    u64 match_id;
+    if (!gSpawnFns.match_metadata) {
+        job_note(job, "no match metadata function (game update?)");
+        return;
+    }
+    if (job->text_size < 8) {
+        job_note(job, "bad request");
+        return;
+    }
+    memcpy(&match_id, job->text, 8);
+    uptr response = gSpawnFns.match_metadata(0, match_id);
+    if (!response) {
+        job_note(job, "waiting");
+        return;
+    }
+    if (!safe_read(response + METADATA_FIELDS, job->message, METADATA_FIELDS_SIZE)) {
+        job_note(job, "unreadable answer");
+        return;
+    }
+    job->result = 0;
+}
+
 static void run_job(struct SpawnJob *job, uptr system) {
     job->result = -1;
     job->message[0] = 0;
@@ -1798,6 +1838,10 @@ static void run_job(struct SpawnJob *job, uptr system) {
     if (job->op == SPAWN_OP_TRACK_LIGHT) {
         track_light(job->index);
         job->result = (i32)job->index;
+        return;
+    }
+    if (job->op == SPAWN_OP_MATCH_METADATA) {
+        match_metadata(job);
         return;
     }
     uptr instance = client_entity(job->index), node;
