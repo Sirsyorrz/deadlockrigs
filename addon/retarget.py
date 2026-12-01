@@ -197,6 +197,23 @@ class Skeleton:
             return self.p(a[1][0]) - self.p(b[1][0])
         return None
 
+    def sole(self, pose=None):
+        """Height of the lowest foot point (ankle and ball joints, toe tips) at rest or in `pose` (bone -> world
+        matrix, facing not yet turned)."""
+        j, bones = self.map.joints, self.ob.data.bones
+        mw = self.ob.matrix_world
+        out = []
+        for s in 'LR':
+            for k in (f'foot.{s}', f'toe.{s}'):
+                n = j.get(k)
+                if n is None:
+                    continue
+                m = pose[n] if pose is not None else mw @ bones[n].matrix_local
+                out.append((self.turn @ m.translation).z)
+                if k.startswith('toe') or f'toe.{s}' not in j:
+                    out.append((self.turn @ (m @ Vector((0, bones[n].length, 0)))).z)
+        return min(out)
+
     def hand_tip(self, s):
         fs = self.map.fingers
         f = fs.get(f'middle.{s}') or fs.get(f'index.{s}') or fs.get(f'ring.{s}')
@@ -386,6 +403,15 @@ def needs_eval(ob):
     return bool(ad and ad.drivers)
 
 
+def posed(pose, bone):
+    """Armature-space matrix of `bone` with the bones missing from `pose` at rest."""
+    if bone.name not in pose:
+        p = bone.parent
+        pose[bone.name] = (posed(pose, p) @ p.matrix_local.inverted() @ bone.matrix_local) if p else \
+            bone.matrix_local.copy()
+    return pose[bone.name]
+
+
 def chain_delta(deltas, x):
     """Rotation at fractional position x along a list of rotations (slerped between neighbours)."""
     x = min(max(x, 0.0), len(deltas) - 1)
@@ -464,12 +490,14 @@ class Retarget:
         feet = [sj[k] for k in ('foot.L', 'foot.R', 'toe.L', 'toe.R') if k in sj]
         frames_out = []
         self.ground = math.inf
+        self.src_sole = []
         try:
             for i in range(n_frames):
                 pose = sampler.pose(start + i * self.fps_scale)
                 rot = {n: (turn @ pose[n].to_3x3()).normalized() @ rest_inv[n] for n in rest_inv}
                 frames_out.append((rot, turn @ pose[hips_s].translation))
                 self.ground = min([self.ground] + [(turn @ pose[n].translation).z for n in feet])
+                self.src_sole.append(src_sk.sole(pose))
         finally:
             if hasattr(sampler, 'finish'):
                 sampler.finish()
@@ -498,12 +526,7 @@ class Retarget:
         return out
 
     def write(self, frames_out, pairs, src_sk, dst_sk, start):
-        dst = self.dst
-        bones = dst.data.bones
-        dj = self.dmap.joints
-        mw3 = dst.matrix_world.to_3x3().normalized()
-        mw3_inv = mw3.inverted()
-        mw_inv = dst.matrix_world.inverted()
+        bones = self.dst.data.bones
         first = self.target_rotations(frames_out[0][0], pairs, src_sk)
         keyed = set()
         for n in first:
@@ -514,8 +537,6 @@ class Retarget:
         order = sorted(keyed, key=lambda n: depth(bones[n]))
         local = {n: (bones[n].parent.matrix_local.inverted() @ bones[n].matrix_local) if bones[n].parent
                  else bones[n].matrix_local.copy() for n in order}
-        rest_world = {n: dst_sk.rest[n] for n in order}
-        hips_t = dj['hips']
         scale = dst_sk.legs / src_sk.legs
         src_hips_rest = src_sk.p(self.smap.joints['hips']).copy()
         # BVH roots rest at the origin and stand up through their keys: heights count from the lowest the feet
@@ -532,11 +553,36 @@ class Retarget:
                 drift = first_xy + (last_xy - first_xy) * (i / n) if self.root == 'IN_PLACE' else first_xy
                 o.x -= drift.x
                 o.y -= drift.y
-        hips_rest = dst_sk.p(hips_t)
+        values, soles = self.bake(frames_out, pairs, src_sk, dst_sk, order, local, first, offsets)
+        # joints line up the hips, but the hero's feet aren't the source's (ankle height, foot length, toe tips):
+        # lift the clip so the hero's lowest foot point is never under the source's (scaled) where the source
+        # stands, else FK feet sink a few cm into the floor
+        if soles:
+            src_floor = src_sk.sole() + self.ground - rest_ground
+            src_rel = [(z - src_floor) * scale for z in self.src_sole]
+            hero_rel = [z - dst_sk.sole() for z in soles]
+            near = [i for i, z in enumerate(src_rel) if z < PLANT_HEIGHT * dst_sk.legs] or range(len(src_rel))
+            lift = max(src_rel[i] - hero_rel[i] for i in near)
+            if abs(lift) > 1e-5:
+                for o in offsets:
+                    o.z += lift
+                values, soles = self.bake(frames_out, pairs, src_sk, dst_sk, order, local, first, offsets)
+        return values, start, order
 
-        curves = {}
+    def bake(self, frames_out, pairs, src_sk, dst_sk, order, local, first, offsets):
+        """Basis (location, rotation) per keyed bone per frame, and the hero's lowest foot point per frame."""
+        dst = self.dst
+        bones = dst.data.bones
+        mw = dst.matrix_world
+        mw3_inv = mw.to_3x3().normalized().inverted()
+        mw_inv = mw.inverted()
+        hips_t = self.dmap.joints['hips']
+        hips_rest = dst_sk.p(hips_t)
+        rest_world = dst_sk.rest
+        feet = [n for k, n in self.dmap.joints.items() if k.split('.')[0] in ('foot', 'toe')]
         prev = {}
         values = {}
+        soles = []
         for i, (rot, _pos) in enumerate(frames_out):
             deltas = self.target_rotations(rot, pairs, src_sk) if i else first
             pose = {}
@@ -558,7 +604,8 @@ class Retarget:
                     b_rot, b_loc, basis = Quaternion(), Vector(), Matrix.Identity(4)
                 pose[n] = base @ basis
                 values.setdefault(n, []).append((b_loc, b_rot))
-        return values, start, order
+            soles.append(dst_sk.sole({n: mw @ posed(pose, bones[n]) for n in feet}))
+        return values, soles
 
     def apply(self, name):
         values, start, order = self.run()
@@ -777,7 +824,7 @@ def legs_to_ik(context, rig, first, last, plant=False):
                         want = pts[s][i][1] + offs[s][i]
                         # the IK end doesn't follow the control one to one (the chain bends, limb lengths differ
                         # from the clip's), so the control steps until the ball is where it should be
-                        for _ in range(6):
+                        for _ in range(12):
                             err = want - foot_points(rig, s)[1]
                             if err.length < 2e-4:
                                 break
