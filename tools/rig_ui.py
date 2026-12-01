@@ -794,9 +794,11 @@ class DLRIG_OT_game_anim(bpy.types.Operator):
         if sc.dlrig_in_place:
             stay_in_place(ob, cb_src)
         mech_on = ob.get('mech_ik', 0.0) > 0.5
-        for p in ob.get('clip_off', ['weapon_hold']):
-            if p in ob:
-                ob[p] = 0.0
+        clip_off = ob.get('clip_off', ['weapon_hold'])
+        if self.mode != 'INSERT':
+            for p in clip_off:
+                if p in ob:
+                    ob[p] = 0.0
         if ob.get('stages'):
             # a stage's clips move its own bones only (the patrons' weakened core): show that stage
             stage = next((i for key, i in ob.get('stage_models', {}).items()
@@ -835,7 +837,10 @@ class DLRIG_OT_game_anim(bpy.types.Operator):
         else:
             recorded = clips_in(ob.animation_data.action if ob.animation_data else None)
             insert_clip(ob, channelbag(ob), cb_src, sc.frame_current, start, clip.frame_range[1])
-            sc.frame_end = max(sc.frame_end, int(sc.frame_current + clip.frame_range[1] - start))
+            key_switches(ob, {p: 0.0 for p in clip_off}, sc.frame_current,
+                         sc.frame_current + clip.frame_range[1] - start)
+            # clip ends sit a hair under a whole frame (32.99999)
+            sc.frame_end = max(sc.frame_end, math.ceil(sc.frame_current + clip.frame_range[1] - start - 1e-3))
             act = ob.animation_data.action
             first = float(sc.frame_current)
             last = first + clip.frame_range[1] - start
@@ -964,9 +969,9 @@ def insert_clip(ob, cb, cb_src, at, start, end):
         f = src.get(key)
         rest = rest_value(ob, *key)
         if dst:
-            lo, hi = dst.range()
-            outside = [(c0 - 1, dst.evaluate(c0 - 1)) if lo < c0 else None,
-                       (c1 + 1, dst.evaluate(c1 + 1)) if hi > c1 else None]
+            # a channel keyed once holds that value over the whole old action, not just up to its key
+            outside = [(c0 - 1, dst.evaluate(c0 - 1)) if before else None,
+                       (c1 + 1, dst.evaluate(c1 + 1)) if after else None]
         else:
             if rest is None and f is None:
                 continue
@@ -974,6 +979,9 @@ def insert_clip(ob, cb, cb_src, at, start, end):
             outside = [(c0 - 1, rest) if before and rest is not None else None,
                        (c1 + 1, rest) if after and rest is not None else None]
         pts = dst.keyframe_points
+        # the old keys under the inserted clip would show through wherever the clip keys a channel only once
+        for i in reversed([i for i, k in enumerate(pts) if c0 - 1 < k.co[0] < c1 + 1]):
+            pts.remove(pts[i], fast=True)
         for fr_val in outside:
             if fr_val:
                 pts.insert(fr_val[0], fr_val[1], options={'FAST'})
@@ -986,6 +994,39 @@ def insert_clip(ob, cb, cb_src, at, start, end):
         for fr, v in ends:
             pts.insert(fr, v, options={'FAST'})
         dst.update()
+
+
+def key_switches(ob, values, c0, c1):
+    """Holds rig switches ({prop: value}, e.g. weapon_hold) at value over frames c0..c1 of the current action and
+    keeps what the rest of the action had: a game clip places the weapon itself, a retargeted one leaves it in hand,
+    and one action can hold both. Call before ob's props are changed; an action with nothing outside c0..c1 just
+    gets the props set."""
+    cb = channelbag(ob)
+    ranges = [f.range() for f in cb.fcurves if f.keyframe_points]
+    before = any(r[0] < c0 for r in ranges)
+    after = any(r[1] > c1 for r in ranges)
+    for p, v in values.items():
+        if p not in ob:
+            continue
+        path = f'["{p}"]'
+        fc = cb.fcurves.find(path)
+        if fc is None and (ob[p] == v or not (before or after)):
+            ob[p] = v
+            continue
+        old = fc.evaluate if fc else (lambda _f, x=float(ob[p]): x)
+        outside = [(c0 - 1, old(c0 - 1)) if before else None, (c1 + 1, old(c1 + 1)) if after else None]
+        if fc is None:
+            fc = new_fcurve(cb, path, 0, 'Parts')
+        pts = fc.keyframe_points
+        for i in reversed([i for i, k in enumerate(pts) if c0 - 1 < k.co[0] < c1 + 1]):
+            pts.remove(pts[i], fast=True)
+        for fr_val in outside + [(c0, v), (c1, v)]:
+            if fr_val:
+                pts.insert(fr_val[0], fr_val[1], options={'FAST'})
+        for k in pts:
+            k.interpolation = 'CONSTANT'
+        fc.update()
+        ob[p] = v
 
 
 IDLE_TRACK = 'Idle motion'
