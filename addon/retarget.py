@@ -43,6 +43,12 @@ FINGER_ORDER = ('thumb', 'index', 'middle', 'ring', 'pinky')
 REQUIRED = ('hips', 'head', 'upperarm.L', 'forearm.L', 'hand.L', 'upperarm.R', 'forearm.R', 'hand.R',
             'thigh.L', 'shin.L', 'foot.L', 'thigh.R', 'shin.R', 'foot.R')
 IMPORT_COLLECTION = 'Retarget Sources'
+# joints the Bone Map panel lets the user pick by hand; spine/neck follow from hips and head, fingers from the hands
+BODY_JOINTS = ('hips', 'head') + tuple(f'{j}.{s}' for s in 'LR' for j in ARM + LEG)
+JOINT_LABELS = {'hips': 'Hips', 'head': 'Head', 'clavicle': 'Clavicle', 'upperarm': 'Upper Arm', 'forearm': 'Forearm',
+                'hand': 'Hand', 'thigh': 'Thigh', 'shin': 'Shin', 'foot': 'Foot', 'toe': 'Toe'}
+# per-armature joint -> bone overrides from the Bone Map panel ('' = no bone for that joint)
+MAP_PROP = 'dlr_retarget_map'
 
 
 def tokens(name):
@@ -93,6 +99,7 @@ class BoneMap:
         pool = deform or list(bones)
         self.joints = {}
         fingers = {}
+        best = {}
         for b in sorted(pool, key=lambda b: (depth(b), len(b.name))):
             c = classify(b.name)
             if c is None:
@@ -102,7 +109,17 @@ class BoneMap:
                 fingers.setdefault(f'{finger}.{side}', []).append((b, meta))
                 continue
             key = f'{joint}.{side}' if side else joint
-            self.joints.setdefault(key, b.name)
+            # same depth: the more usual name wins (UE's calf_l over a sibling knee_l)
+            alias = ''.join(t for t in tokens(b.name) if t not in SIDES)
+            rank = (depth(b), JOINT_NAMES[joint].index(alias), len(b.name))
+            if key not in best or rank < best[key]:
+                best[key] = rank
+                self.joints[key] = b.name
+        for key, name in (arm.get(MAP_PROP) or {}).items():
+            if key in BODY_JOINTS and name in bones:
+                self.joints[key] = name
+            elif key in BODY_JOINTS and not name:
+                self.joints.pop(key, None)
         self.spine, self.neck = [], []
         hips, head = self.joints.get('hips'), self.joints.get('head')
         if hips and head:
@@ -730,6 +747,48 @@ def source_changed(self, context):
     a = src.animation_data.action if src is not None and src.animation_data else None
     if a is not None:
         self.action = a
+    fill_map(self)
+
+
+_filling = False
+
+
+def fill_map(s):
+    """Loads the source's joints (found by name, or picked by hand) into the Bone Map rows."""
+    global _filling
+    _filling = True
+    try:
+        s.joints.clear()
+        s.map_owner = ''
+        if s.source is None:
+            return
+        found = BoneMap(s.source).joints
+        for key in BODY_JOINTS:
+            row = s.joints.add()
+            row.joint = key
+            row.bone = found.get(key, '')
+        s.map_owner = s.source.name
+    finally:
+        _filling = False
+
+
+def map_synced(s):
+    return s.source is not None and s.map_owner == s.source.name and len(s.joints) == len(BODY_JOINTS)
+
+
+def joint_bone_changed(self, context):
+    s = context.scene.dlr_retarget
+    if _filling or not map_synced(s):
+        return
+    m = dict(s.source.get(MAP_PROP) or {})
+    m[self.joint] = self.bone
+    s.source[MAP_PROP] = m
+
+
+class DLR_retarget_joint(bpy.types.PropertyGroup):
+    joint: bpy.props.StringProperty()
+    bone: bpy.props.StringProperty(name='Bone', update=joint_bone_changed,
+                                   description="The source bone for this joint (empty: the source doesn't have it)")
 
 
 class DLR_retarget_settings(bpy.types.PropertyGroup):
@@ -748,16 +807,18 @@ class DLR_retarget_settings(bpy.types.PropertyGroup):
                                         'the sway (dances, walk cycles)')])
     fingers: bpy.props.BoolProperty(name='Fingers', default=True,
                                     description="Copy the source's finger motion (off: the hero's hands stay open)")
+    joints: bpy.props.CollectionProperty(type=DLR_retarget_joint)
+    map_owner: bpy.props.StringProperty()
 
 
 _map_cache = {}
 
 
 def map_summary(src):
-    key = (src.name, len(src.data.bones))
+    key = (src.name, len(src.data.bones), tuple(sorted((src.get(MAP_PROP) or {}).items())))
     if key not in _map_cache:
         bm = BoneMap(src)
-        _map_cache[key] = (bm.count(), bm.missing())
+        _map_cache[key] = (bm.count(), bm.missing(), len(bm.spine), len(bm.neck), len(bm.fingers))
     return _map_cache[key]
 
 
@@ -777,12 +838,16 @@ class DLR_PT_retarget(bpy.types.Panel):
         layout = self.layout
         s = context.scene.dlr_retarget
         layout.operator('dlr.retarget_import', icon='IMPORT')
+        # labels above the fields: imported actions have long names ("Armature|mixamo.com|Layer0")
         col = layout.column(align=True)
-        col.prop(s, 'source')
-        col.prop(s, 'action')
-        col.prop(s, 'target')
+        col.label(text='Source')
+        col.prop(s, 'source', text='')
+        col.label(text='Action')
+        col.prop(s, 'action', text='')
+        col.label(text='Hero')
+        col.prop(s, 'target', text='')
         if s.source is not None:
-            count, miss = map_summary(s.source)
+            count, miss = map_summary(s.source)[:2]
             if miss:
                 uitext.label(context, layout, f"Missing joints: {', '.join(miss)}", icon='ERROR')
             else:
@@ -792,7 +857,76 @@ class DLR_PT_retarget(bpy.types.Panel):
         layout.operator('dlr.retarget', icon='ARMATURE_DATA')
 
 
-CLASSES = (DLR_retarget_settings, DLR_OT_retarget, DLR_OT_retarget_import, DLR_PT_retarget)
+class DLR_OT_retarget_map_read(bpy.types.Operator):
+    bl_idname = 'dlr.retarget_map_read'
+    bl_label = 'Show Bone Map'
+    bl_description = "List the source's joints so you can change them"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.dlr_retarget.source is not None
+
+    def execute(self, context):
+        fill_map(context.scene.dlr_retarget)
+        return {'FINISHED'}
+
+
+class DLR_OT_retarget_map_reset(bpy.types.Operator):
+    bl_idname = 'dlr.retarget_map_reset'
+    bl_label = 'Find by Name'
+    bl_description = 'Forget the bones picked by hand and find every joint by its name again'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.dlr_retarget.source is not None
+
+    def execute(self, context):
+        s = context.scene.dlr_retarget
+        if MAP_PROP in s.source:
+            del s.source[MAP_PROP]
+        fill_map(s)
+        return {'FINISHED'}
+
+
+def joint_label(key):
+    joint, _, side = key.partition('.')
+    return f'{JOINT_LABELS[joint]} {side}'.strip()
+
+
+class DLR_PT_retarget_map(bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Deadlock Rigs'
+    bl_label = 'Bone Map'
+    bl_parent_id = 'DLR_PT_retarget'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.dlr_retarget.source is not None
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.dlr_retarget
+        src = s.source
+        if not map_synced(s):
+            layout.operator('dlr.retarget_map_read', icon='BONE_DATA')
+            return
+        _count, _miss, spine, neck, fingers = map_summary(src)
+        uitext.label(context, layout, f'Spine {spine} bones, neck {neck}, {fingers} fingers (from hips, head and '
+                                      'hands)')
+        # label above each field: source bone names are long ("mixamorig:RightShoulder")
+        col = layout.column(align=True)
+        for row in s.joints:
+            uitext.label(context, col, joint_label(row.joint))
+            col.prop_search(row, 'bone', src.data, 'bones', text='')
+        layout.operator('dlr.retarget_map_reset', icon='FILE_REFRESH')
+
+
+CLASSES = (DLR_retarget_joint, DLR_retarget_settings, DLR_OT_retarget, DLR_OT_retarget_import,
+           DLR_OT_retarget_map_read, DLR_OT_retarget_map_reset, DLR_PT_retarget, DLR_PT_retarget_map)
 
 
 def register():
