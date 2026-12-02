@@ -155,6 +155,25 @@ struct FrameHeader {
     u64 present, data_offset, capacity, time;
 };
 
+struct CaptureSlot {
+    void *commands;
+    u64 fence, semaphore, buffer, memory;
+    u8 *mapped;
+    u32 pitch;           // bytes per row in `mapped`, 0 = width x bytes per pixel
+    void *staging;       // D3D11 readback texture
+    volatile u32 state;  // Vulkan: 0 free, 1 submitted, 2 publishing. D3D11: see capture_dx11.c
+    u64 present;
+    u32 width, height, format, applied_seq, step_done, views;
+};
+
+// A shared frame file: the main view's, or view B's (<main file>-b).
+struct FrameFile {
+    HANDLE file, mapping;
+    u8 *view;
+    u64 file_size, frame_capacity;
+    volatile u64 published;
+};
+
 static struct {
     void *device;
     struct {
@@ -169,24 +188,13 @@ static struct {
     u32 memory_type;
     u64 pool;
     u64 buffer_size;
-    struct {
-        void *commands;
-        u64 fence, semaphore, buffer, memory;
-        u8 *mapped;
-        u32 pitch;           // bytes per row in `mapped`, 0 = width x bytes per pixel
-        void *staging;       // D3D11 readback texture
-        volatile u32 state;  // Vulkan: 0 free, 1 submitted, 2 publishing. D3D11: see capture_dx11.c
-        u64 present;
-        u32 width, height, format, applied_seq, step_done, views;
-    } ring[RING];
+    struct CaptureSlot ring[RING];
     u32 backend;  // 0 none, 1 Vulkan, 2 D3D11
     volatile u32 wanted;  // Blender asked for frames (and is still talking)
     WCHAR path[300];
     volatile u32 path_set;
-    HANDLE file, mapping;
-    u8 *view;
-    u64 file_size, frame_capacity;
-    volatile u64 presents, copied, published;
+    struct FrameFile out;
+    volatile u64 presents, copied;
     u32 unknown_presents, kicks;
     volatile u32 kick;
     char message[64];
@@ -862,6 +870,32 @@ static void tag_slot(int slot) {
     gCap.ring[slot].views = gTagHistory[earlier].views;
 }
 
+// View B's frames (twoview.c), read back by capture_dx11.c.
+static struct {
+    struct CaptureSlot ring[RING];
+    struct FrameFile out;
+    WCHAR path[304];
+    int path_ready;
+} gTwoCap;
+
+static int two_path(void) {
+    if (gTwoCap.path_ready || !gCap.path_set)
+        return gTwoCap.path_ready;
+    u32 n = 0;
+    for (; gCap.path[n] && n < 300; n++)
+        gTwoCap.path[n] = gCap.path[n];
+    gTwoCap.path[n++] = '-';
+    gTwoCap.path[n++] = 'b';
+    gTwoCap.path[n] = 0;
+    return gTwoCap.path_ready = 1;
+}
+
+static void two_tag_slot(struct CaptureSlot *slot) {
+    slot->applied_seq = gTwo.drawing.seq;
+    slot->step_done = gTime.step_done;
+    slot->views = gStatus.views;
+}
+
 static i32 present_hook(void *queue, const struct VkPresentInfo *info) {
     count_present();
     if (gClear.enabled && !gClear.state && gRendererData && vk.get_device_proc)
@@ -944,72 +978,76 @@ static void fast_copy(void *dst, const void *src, u64 n) {
 }
 
 // The shared file only grows (a shrinking file would fault Blender's mapping).
-static int map_file(u64 capacity) {
+static int map_file(struct FrameFile *f, const WCHAR *path, u64 capacity) {
     u64 size = FILE_HEADER + 2 * capacity;
-    if (gCap.view && size <= gCap.file_size)
+    if (f->view && size <= f->file_size)
         return 1;
-    if (gCap.view)
-        UnmapViewOfFile(gCap.view);
-    if (gCap.mapping)
-        CloseHandle(gCap.mapping);
-    gCap.view = 0;
-    gCap.mapping = 0;
-    if (!gCap.file) {
+    if (f->view)
+        UnmapViewOfFile(f->view);
+    if (f->mapping)
+        CloseHandle(f->mapping);
+    f->view = 0;
+    f->mapping = 0;
+    if (!f->file) {
         // GENERIC_READ|WRITE, share read/write/delete, OPEN_ALWAYS
-        gCap.file = CreateFileW(gCap.path, 0xC0000000, 7, 0, 4, 0x80, 0);
-        if (gCap.file == (HANDLE)-1) {
-            gCap.file = 0;
+        f->file = CreateFileW(path, 0xC0000000, 7, 0, 4, 0x80, 0);
+        if (f->file == (HANDLE)-1) {
+            f->file = 0;
             cap_fail("could not open the shared frame file");
             return 0;
         }
     }
-    gCap.mapping = CreateFileMappingW(gCap.file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);  // PAGE_READWRITE
-    gCap.view = gCap.mapping ? MapViewOfFile(gCap.mapping, 2, 0, 0, size) : 0;      // FILE_MAP_WRITE
-    if (!gCap.view) {
+    f->mapping = CreateFileMappingW(f->file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);  // PAGE_READWRITE
+    f->view = f->mapping ? MapViewOfFile(f->mapping, 2, 0, 0, size) : 0;              // FILE_MAP_WRITE
+    if (!f->view) {
         cap_fail("could not map the shared frame file");
         return 0;
     }
-    gCap.file_size = size;
-    gCap.frame_capacity = capacity;
-    memcpy(gCap.view, "DLRF", 4);
-    *(u32 *)(gCap.view + 4) = 1;
-    *(volatile u32 *)(gCap.view + 8) = ~0u;
-    *(u64 *)(gCap.view + 16) = size;
+    f->file_size = size;
+    f->frame_capacity = capacity;
+    memcpy(f->view, "DLRF", 4);
+    *(u32 *)(f->view + 4) = 1;
+    *(volatile u32 *)(f->view + 8) = ~0u;
+    *(u64 *)(f->view + 16) = size;
     for (int i = 0; i < 2; i++) {
-        struct FrameHeader *h = (struct FrameHeader *)(gCap.view + 64 + FRAME_HEADER * i);
+        struct FrameHeader *h = (struct FrameHeader *)(f->view + 64 + FRAME_HEADER * i);
         h->data_offset = FILE_HEADER + capacity * i;
         h->capacity = capacity;
     }
     return 1;
 }
 
-static void publish(int slot) {
-    u32 bpp = (u32)bytes_per_pixel(gCap.ring[slot].format);
-    u64 bytes = (u64)gCap.ring[slot].width * gCap.ring[slot].height * bpp;
-    if (!map_file(bytes > gCap.frame_capacity ? bytes : gCap.frame_capacity))
+static void publish_to(struct FrameFile *f, const WCHAR *path, const struct CaptureSlot *slot) {
+    u32 bpp = (u32)bytes_per_pixel(slot->format);
+    u64 bytes = (u64)slot->width * slot->height * bpp;
+    if (!map_file(f, path, bytes > f->frame_capacity ? bytes : f->frame_capacity))
         return;
-    u32 latest = *(volatile u32 *)(gCap.view + 8);
+    u32 latest = *(volatile u32 *)(f->view + 8);
     u32 target = latest == 0 ? 1 : 0;
-    struct FrameHeader *h = (struct FrameHeader *)(gCap.view + 64 + FRAME_HEADER * target);
+    struct FrameHeader *h = (struct FrameHeader *)(f->view + 64 + FRAME_HEADER * target);
     __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
-    u32 row = gCap.ring[slot].width * bpp, pitch = gCap.ring[slot].pitch;
+    u32 row = slot->width * bpp, pitch = slot->pitch;
     if (!pitch || pitch == row)
-        fast_copy(gCap.view + h->data_offset, gCap.ring[slot].mapped, bytes);
+        fast_copy(f->view + h->data_offset, slot->mapped, bytes);
     else
-        for (u32 y = 0; y < gCap.ring[slot].height; y++)
-            fast_copy(gCap.view + h->data_offset + (u64)y * row, gCap.ring[slot].mapped + (u64)y * pitch, row);
-    h->width = gCap.ring[slot].width;
-    h->height = gCap.ring[slot].height;
-    h->format = gCap.ring[slot].format;
-    h->stride = gCap.ring[slot].width * bpp;
-    h->applied_seq = gCap.ring[slot].applied_seq;
-    h->step_done = gCap.ring[slot].step_done;
-    h->views = gCap.ring[slot].views;
-    h->present = gCap.ring[slot].present;
+        for (u32 y = 0; y < slot->height; y++)
+            fast_copy(f->view + h->data_offset + (u64)y * row, slot->mapped + (u64)y * pitch, row);
+    h->width = slot->width;
+    h->height = slot->height;
+    h->format = slot->format;
+    h->stride = slot->width * bpp;
+    h->applied_seq = slot->applied_seq;
+    h->step_done = slot->step_done;
+    h->views = slot->views;
+    h->present = slot->present;
     QueryPerformanceCounter((i64 *)&h->time);
     __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n((volatile u32 *)(gCap.view + 8), target, __ATOMIC_RELEASE);
-    gCap.published++;
+    __atomic_store_n((volatile u32 *)(f->view + 8), target, __ATOMIC_RELEASE);
+    f->published++;
+}
+
+static void publish(int slot) {
+    publish_to(&gCap.out, gCap.path, &gCap.ring[slot]);
 }
 
 // Waits for each submitted copy in present order and publishes it.
@@ -1156,14 +1194,14 @@ static void install_capture(void) {
 static void capture_status(void) {
     int known = gCap.swapchain != 0;
     if (gCap.backend == 2)
-        gCapStatus.state = gCap.published ? 1 : gDx.failed ? 3 : 2;
+        gCapStatus.state = gCap.out.published ? 1 : gDx.failed ? 3 : 2;
     else
-        gCapStatus.state = !vk.present ? 3 : gCap.device_ready < 0 ? 3 : gCap.published ? 1 : known ? 1 : 2;
+        gCapStatus.state = !vk.present ? 3 : gCap.device_ready < 0 ? 3 : gCap.out.published ? 1 : known ? 1 : 2;
     gCapStatus.width = gCap.width;
     gCapStatus.height = gCap.height;
     gCapStatus.format = gCap.format;
     gCapStatus.presents = gCap.presents;
     gCapStatus.copied = gCap.copied;
-    gCapStatus.published = gCap.published;
+    gCapStatus.published = gCap.out.published;
     memcpy(gCapStatus.message, gCap.message, sizeof(gCapStatus.message));
 }

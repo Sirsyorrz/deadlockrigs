@@ -115,7 +115,6 @@ static struct {
     DxPresent present;
     DxPresent1 present1;
     void *device, *context;
-    u32 width, height, dxgi_format;
     volatile u32 inside;  // the original Present may call Present1 through the same vtable
     volatile u32 failed;
 } gDx;
@@ -144,58 +143,70 @@ static u32 vk_format(u32 dxgi) {
     return 0;
 }
 
+// A readback ring: the main view's (gCap.ring) or view B's (twoview.c).
+struct DxRing {
+    struct CaptureSlot *slots;
+    u32 width, height, dxgi_format;
+};
+static struct DxRing gDxMain = {gCap.ring};
+static struct DxRing gDxB = {gTwoCap.ring};
+static struct DxRing *const kDxRings[] = {&gDxMain, &gDxB};
+
 // Ring slot states (render thread unless noted): 0 free, 1 copy issued, 2 mapped (the reader thread takes it),
 // 3 reader publishing, 4 published (unmap).
-static void dx_drop_staging(void) {
+static void dx_drop_staging(struct DxRing *r) {
     for (int i = 0; i < RING; i++) {
-        if (gCap.ring[i].state == 2 || gCap.ring[i].state == 4)
-            ((void(__stdcall *)(void *, void *, u32))VT(gDx.context, CONTEXT_UNMAP))(gDx.context, gCap.ring[i].staging, 0);
-        if (gCap.ring[i].staging)
-            RELEASE(gCap.ring[i].staging);
-        gCap.ring[i].staging = 0;
-        gCap.ring[i].state = 0;
+        struct CaptureSlot *slot = &r->slots[i];
+        if (slot->state == 2 || slot->state == 4)
+            ((void(__stdcall *)(void *, void *, u32))VT(gDx.context, CONTEXT_UNMAP))(gDx.context, slot->staging, 0);
+        if (slot->staging)
+            RELEASE(slot->staging);
+        slot->staging = 0;
+        slot->state = 0;
     }
 }
 
-static int dx_busy(void) {
+static int dx_busy(const struct DxRing *r) {
     for (int i = 0; i < RING; i++)
-        if (__atomic_load_n(&gCap.ring[i].state, __ATOMIC_ACQUIRE) == 3)
+        if (__atomic_load_n(&r->slots[i].state, __ATOMIC_ACQUIRE) == 3)
             return 1;
     return 0;
 }
 
 static void dx_reset(void) {
-    while (dx_busy())
+    while (dx_busy(&gDxMain) || dx_busy(&gDxB))
         Sleep(1);
     if (gDxV.staging)
         RELEASE(gDxV.staging);
     gDxV.staging = 0;
     if (gDx.context) {
-        dx_drop_staging();
+        dx_drop_staging(&gDxMain);
+        dx_drop_staging(&gDxB);
         RELEASE(gDx.context);
     }
     if (gDx.device)
         RELEASE(gDx.device);
     gDx.context = gDx.device = 0;
-    gDx.width = gDx.height = gDx.dxgi_format = 0;
+    gDxMain.width = gDxMain.height = gDxMain.dxgi_format = 0;
+    gDxB.width = gDxB.height = gDxB.dxgi_format = 0;
 }
 
-static void dx_advance(void) {
+static void dx_advance(struct DxRing *r) {
     void *context = gDx.context;
     for (int i = 0; i < RING; i++) {
-        u32 state = __atomic_load_n(&gCap.ring[i].state, __ATOMIC_ACQUIRE);
+        struct CaptureSlot *slot = &r->slots[i];
+        u32 state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
         if (state == 4) {
-            ((void(__stdcall *)(void *, void *, u32))VT(context, CONTEXT_UNMAP))(context, gCap.ring[i].staging, 0);
-            __atomic_store_n(&gCap.ring[i].state, 0, __ATOMIC_RELEASE);
-        } else if (state == 1 && gCap.ring[i].present < gCap.presents) {
+            ((void(__stdcall *)(void *, void *, u32))VT(context, CONTEXT_UNMAP))(context, slot->staging, 0);
+            __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+        } else if (state == 1 && slot->present < gCap.presents) {
             struct MappedSubresource mapped;
             HRESULT hr = ((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
-                context, CONTEXT_MAP))(context, gCap.ring[i].staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT,
-                                       &mapped);
+                context, CONTEXT_MAP))(context, slot->staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
             if (hr >= 0) {
-                gCap.ring[i].mapped = mapped.data;
-                gCap.ring[i].pitch = mapped.row_pitch;
-                __atomic_store_n(&gCap.ring[i].state, 2, __ATOMIC_RELEASE);
+                slot->mapped = mapped.data;
+                slot->pitch = mapped.row_pitch;
+                __atomic_store_n(&slot->state, 2, __ATOMIC_RELEASE);
             }
         }
     }
@@ -228,15 +239,16 @@ static int dx_bind(void *swapchain) {
     return gDx.context != 0;
 }
 
-static void dx_capture(void *swapchain) {
+// Copies the swapchain's back buffer into a free slot of the ring; the slot index, or -1.
+static int dx_capture(struct DxRing *r, void *swapchain) {
     if (!dx_bind(swapchain))
-        return;
-    dx_advance();
+        return -1;
+    dx_advance(r);
     void *back = 0;
     if (((HRESULT(__stdcall *)(void *, u32, const GUID *, void **))VT(swapchain, SWAPCHAIN_GET_BUFFER))(
             swapchain, 0, &kIID_ID3D11Texture2D, &back) < 0 || !back) {
         cap_fail("could not get the back buffer");
-        return;
+        return -1;
     }
     struct TextureDesc desc;
     ((void(__stdcall *)(void *, struct TextureDesc *))VT(back, TEXTURE2D_GET_DESC))(back, &desc);
@@ -244,27 +256,28 @@ static void dx_capture(void *swapchain) {
     if (!format || desc.samples != 1) {
         cap_fail(desc.samples != 1 ? "multisampled back buffer" : "unsupported back buffer format");
         RELEASE(back);
-        return;
+        return -1;
     }
-    if (desc.width != gDx.width || desc.height != gDx.height || desc.format != gDx.dxgi_format) {
-        if (dx_busy()) {
+    if (desc.width != r->width || desc.height != r->height || desc.format != r->dxgi_format) {
+        if (dx_busy(r)) {
             RELEASE(back);
-            return;
+            return -1;
         }
-        dx_drop_staging();
-        gDx.width = desc.width;
-        gDx.height = desc.height;
-        gDx.dxgi_format = desc.format;
+        dx_drop_staging(r);
+        r->width = desc.width;
+        r->height = desc.height;
+        r->dxgi_format = desc.format;
     }
-    int slot = -1;
-    for (int i = 0; i < RING && slot < 0; i++)
-        if (__atomic_load_n(&gCap.ring[i].state, __ATOMIC_ACQUIRE) == 0)
-            slot = i;
-    if (slot < 0) {
+    int index = -1;
+    for (int i = 0; i < RING && index < 0; i++)
+        if (__atomic_load_n(&r->slots[i].state, __ATOMIC_ACQUIRE) == 0)
+            index = i;
+    if (index < 0) {
         RELEASE(back);
-        return;  // Blender's side is behind: skip this frame
+        return -1;  // Blender's side is behind: skip this frame
     }
-    if (!gCap.ring[slot].staging) {
+    struct CaptureSlot *slot = &r->slots[index];
+    if (!slot->staging) {
         struct TextureDesc staging = desc;
         staging.mips = staging.array = 1;
         staging.quality = 0;
@@ -272,26 +285,42 @@ static void dx_capture(void *swapchain) {
         staging.bind = staging.misc = 0;
         staging.cpu_access = D3D11_CPU_ACCESS_READ;
         if (((HRESULT(__stdcall *)(void *, const struct TextureDesc *, const void *, void **))VT(
-                gDx.device, DEVICE_CREATE_TEXTURE2D))(gDx.device, &staging, 0, &gCap.ring[slot].staging) < 0) {
-            gCap.ring[slot].staging = 0;
+                gDx.device, DEVICE_CREATE_TEXTURE2D))(gDx.device, &staging, 0, &slot->staging) < 0) {
+            slot->staging = 0;
             cap_fail("could not create the D3D11 readback texture");
             RELEASE(back);
-            return;
+            return -1;
         }
     }
-    ((void(__stdcall *)(void *, void *, void *))VT(gDx.context, CONTEXT_COPY_RESOURCE))(gDx.context,
-                                                                                        gCap.ring[slot].staging, back);
+    ((void(__stdcall *)(void *, void *, void *))VT(gDx.context, CONTEXT_COPY_RESOURCE))(gDx.context, slot->staging,
+                                                                                        back);
     RELEASE(back);
-    tag_slot(slot);
-    gCap.ring[slot].width = desc.width;
-    gCap.ring[slot].height = desc.height;
-    gCap.ring[slot].format = format;
-    gCap.width = desc.width;
-    gCap.height = desc.height;
-    gCap.format = format;
-    __atomic_store_n(&gCap.ring[slot].state, 1, __ATOMIC_RELEASE);
+    slot->present = gCap.presents;
+    slot->width = desc.width;
+    slot->height = desc.height;
+    slot->format = format;
+    return index;
+}
+
+static void dx_capture_main(void *swapchain) {
+    int index = dx_capture(&gDxMain, swapchain);
+    if (index < 0)
+        return;
+    tag_slot(index);
+    gCap.width = gCap.ring[index].width;
+    gCap.height = gCap.ring[index].height;
+    gCap.format = gCap.ring[index].format;
+    __atomic_store_n(&gCap.ring[index].state, 1, __ATOMIC_RELEASE);
     if (!gCap.copied++)
         gCap.message[0] = 0;
+}
+
+static void dx_capture_b(void *swapchain) {
+    int index = dx_capture(&gDxB, swapchain);
+    if (index < 0)
+        return;
+    two_tag_slot(&gTwoCap.ring[index]);
+    __atomic_store_n(&gTwoCap.ring[index].state, 1, __ATOMIC_RELEASE);
 }
 
 static void dx_verts_present(void *swapchain);
@@ -301,6 +330,11 @@ static void dx_keep_routed(void);
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
         return;
+    if (swapchain && swapchain == gTwo.dxgi) {  // view B's, presented by twoview.c: not a frame
+        if (!(flags & DXGI_PRESENT_TEST) && gCap.wanted && two_path())
+            dx_capture_b(swapchain);
+        return;
+    }
     count_present();
     dx_keep_routed();
     if ((gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done) &&
@@ -309,7 +343,15 @@ static void dx_present_common(void *swapchain, u32 flags) {
     if (__atomic_load_n(&gVerts.pending, __ATOMIC_ACQUIRE) != gVerts.done)
         dx_verts_present(swapchain);
     if (!(flags & DXGI_PRESENT_TEST) && gCap.wanted && gCap.path_set)
-        dx_capture(swapchain);
+        dx_capture_main(swapchain);
+}
+
+static HRESULT __stdcall dx_present_hook(void *swapchain, u32 sync, u32 flags);
+
+static int dx_is_swapchain(void *object) {
+    uptr vtable = 0, present = 0;
+    return gDx.present && safe_read((uptr)object, &vtable, 8) && safe_read(vtable + 8 * SWAPCHAIN_PRESENT, &present, 8) &&
+           present == (uptr)&dx_present_hook;
 }
 
 static HRESULT __stdcall dx_present_hook(void *swapchain, u32 sync, u32 flags) {
@@ -331,18 +373,26 @@ static HRESULT __stdcall dx_present1_hook(void *swapchain, u32 sync, u32 flags, 
 static DWORD WINAPI dx_reader_thread(void *arg) {
     (void)arg;
     for (;;) {
-        int slot = -1;
-        for (int i = 0; i < RING; i++)
-            if (__atomic_load_n(&gCap.ring[i].state, __ATOMIC_ACQUIRE) == 2 &&
-                (slot < 0 || gCap.ring[i].present < gCap.ring[slot].present))
-                slot = i;
-        if (slot < 0) {
+        struct CaptureSlot *slot = 0;
+        int b = 0;
+        for (int r = 0; r < 2; r++)
+            for (int i = 0; i < RING; i++) {
+                struct CaptureSlot *s = &kDxRings[r]->slots[i];
+                if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == 2 && (!slot || s->present < slot->present)) {
+                    slot = s;
+                    b = r;
+                }
+            }
+        if (!slot) {
             Sleep(1);
             continue;
         }
-        __atomic_store_n(&gCap.ring[slot].state, 3, __ATOMIC_RELEASE);
-        publish(slot);
-        __atomic_store_n(&gCap.ring[slot].state, 4, __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->state, 3, __ATOMIC_RELEASE);
+        if (b)
+            publish_to(&gTwoCap.out, gTwoCap.path, slot);
+        else
+            publish_to(&gCap.out, gCap.path, slot);
+        __atomic_store_n(&slot->state, 4, __ATOMIC_RELEASE);
     }
 }
 

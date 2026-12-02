@@ -2012,12 +2012,32 @@ static u64 __fastcall scene_view_hook(uptr view, u64 a2, u64 a3, u64 a4) {
     return gSceneViewOriginal(view, a2, a3, a4);
 }
 
+static struct Command main_command(void) {
+    struct Command c;
+    u32 before, after;
+    do {
+        before = gLock;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        c = gCommand;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        after = gLock;
+    } while (before != after || (before & 1));
+    return c;
+}
+
+#include "twoview.c"
+
 static void __fastcall setup_hook(void *self, uptr opaque) {
     uptr caller = (uptr)__builtin_return_address(0);
     gOriginal(self, opaque);
     if (caller != gCaller || *(uptr *)self != gViewVtable)
         return;
     uptr view = (uptr)self + 0x10;
+    gTwo.view_render = self;
+    if (gTwo.pass != PASS_MAIN) {
+        second_setup(view);
+        return;
+    }
     gStatus.views++;
     gStatus.width = *(i32 *)(view + VIEW_WIDTH);
     gStatus.height = *(i32 *)(view + VIEW_HEIGHT);
@@ -2034,15 +2054,7 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     if (time_now - gLastPacket <= RELEASE_AFTER * gFrequency)
         place_transforms();
 
-    struct Command c;
-    u32 before, after;
-    do {
-        before = gLock;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        c = gCommand;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        after = gLock;
-    } while (before != after || (before & 1));
+    struct Command c = main_command();
     i64 now;
     QueryPerformanceCounter(&now);
     if (!(c.flags & FLAG_OVERRIDE) || now - gLastPacket > RELEASE_AFTER * gFrequency)
@@ -2416,6 +2428,15 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)reply, size, 0, &from, from_len);
             continue;
         }
+        if (n == sizeof(struct SecondView) && bytes_equal(packet, (const u8 *)"DLR2", 4)) {
+            // struct SecondView -> struct SecondStatus (twoview.c)
+            __atomic_fetch_add(&gSecondLock, 1, __ATOMIC_ACQ_REL);
+            memcpy(&gSecond, packet, sizeof(struct SecondView));
+            __atomic_fetch_add(&gSecondLock, 1, __ATOMIC_ACQ_REL);
+            gSecondStatus.published = gTwoCap.out.published;
+            sendto(s, (const char *)&gSecondStatus, sizeof(gSecondStatus), 0, &from, from_len);
+            continue;
+        }
         if (n == sizeof(struct Command) && bytes_equal(packet, (const u8 *)"DLRC", 4)) {
             __atomic_fetch_add(&gLock, 1, __ATOMIC_ACQ_REL);
             memcpy(&gCommand, packet, sizeof(struct Command));
@@ -2458,6 +2479,8 @@ static DWORD WINAPI worker(void *arg) {
         return 0;
     }
     gStatus.state = 1;
+    if (!install_add_views_hook())
+        second_fail("view B: the add-views routine differs (game update?)");
     uptr scenesystem = (uptr)GetModuleHandleW(L"scenesystem.dll");
     uptr scene_view = scenesystem ? SIGNATURE(scenesystem, SCENE_VIEW) : 0;
     if (scene_view)
