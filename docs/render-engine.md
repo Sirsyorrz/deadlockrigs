@@ -41,6 +41,10 @@ to a normal game launch.
   seconds).
 - **Pause Game**: stops the game clock so effects, animation and NPCs hold still. F12 and animation renders still
   step it by the frame time.
+- **Two viewports**: two 3D views in Rendered shading are both live, for example the camera view and a free view
+  while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
+  view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
+  depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
 
 ## Memory
 

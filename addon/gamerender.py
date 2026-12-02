@@ -64,6 +64,9 @@ BRIDGE_PORT = 29001
 LIVE_FIND_FOR = 5.0  # s after an export to find its model's vertex buffer before giving up on live vertices
 _BRIDGE_COMMAND = struct.Struct('<4sII3f3fff')
 _BRIDGE_STATUS = struct.Struct('<4sIIIIii3f3fff96s')
+# View B, the second live view (native/dlr_bridge/twoview.c): seq, flags (1: draw it), origin, angles, fov, aspect
+_SECOND_VIEW = struct.Struct('<4sII3f3fff')
+_SECOND_STATUS = struct.Struct('<4sIIiiIQ64s')  # state (0 off, 1 drawing, 2 unavailable), applied seq, size, frames
 _POSE_HEAD = struct.Struct('<4sIIII64s')  # slot, entity index (0 = newest unclaimed by model), flags, count, model
 _POSE_REPLY = struct.Struct('<4sIII3f96s')
 _BIND_HEAD = struct.Struct('<4sIII')
@@ -495,14 +498,34 @@ class Bridge:
     def status(self):
         return self._exchange(b'ping')
 
+    def _hfov(self, view):
+        w, h = self.size
+        return math.degrees(2 * math.atan(math.tan(math.radians(view.vfov) / 2) * w / h))
+
     def place(self, view):
         """Hand the main view to this camera; returns the sequence number the bridge acknowledges once applied."""
-        w, h = self.size
-        hfov = math.degrees(2 * math.atan(math.tan(math.radians(view.vfov) / 2) * w / h))
         self.seq += 1
-        self._exchange(_BRIDGE_COMMAND.pack(b'DLRC', self.seq, 1, *view.pos, view.pitch, view.yaw, view.roll, hfov,
-                                               0.0))
+        self._exchange(_BRIDGE_COMMAND.pack(b'DLRC', self.seq, 1, *view.pos, view.pitch, view.yaw, view.roll,
+                                               self._hfov(view), 0.0))
         return self.seq
+
+    def place_second(self, view):
+        """View B, drawn in the same frames as the main view (None: stop drawing it). Returns (sequence number,
+        status); a bridge without view B answers with its main status, read as unavailable."""
+        self.seq += 1
+        if view is None:
+            packet = _SECOND_VIEW.pack(b'DLR2', self.seq, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        else:
+            packet = _SECOND_VIEW.pack(b'DLR2', self.seq, 1, *view.pos, view.pitch, view.yaw, view.roll,
+                                       self._hfov(view), 0.0)
+        with self.lock:
+            self.sock.sendto(packet, self.addr)
+            data, _ = self.sock.recvfrom(4096)
+        if data[:4] != b'DLR2' or len(data) < _SECOND_STATUS.size:
+            return self.seq, {'state': 2, 'message': 'the camera bridge is older than two live views'}
+        f = _SECOND_STATUS.unpack_from(data)
+        return self.seq, {'state': f[1], 'applied': f[2], 'size': (f[3], f[4]), 'published': f[6],
+                          'message': f[7].split(b'\0')[0].decode(errors='replace')}
 
     def wait_applied(self, seq, frames=3, timeout=2.0):
         """Until the game has drawn a few main views with the camera of this sequence number."""
@@ -1886,6 +1909,46 @@ class BridgeFrames:
         self.sock.close()
 
 
+class SecondFrames(BridgeFrames):
+    """View B's frames (<frame file>-b). The main BridgeFrames keeps the capture on: this one only reads."""
+
+    def __init__(self, port=BRIDGE_PORT):
+        super().__init__(port)
+        self.path += '-b'
+        self.stopped = False
+
+    def request(self, want=True):
+        return self.last_status
+
+    def _ping(self):
+        pass
+
+    def read(self):
+        with self.map_lock:
+            if self.stopped:
+                return None
+            if self.map is None:
+                try:
+                    self._open()  # the bridge makes the file with view B's first frame
+                except (OSError, ValueError):
+                    return None
+            return self._read()
+
+    @property
+    def latest(self):
+        return self.read()
+
+    @property
+    def seq(self):
+        frame = self.read()
+        return frame[2] if frame else 0
+
+    def stop(self):
+        with self.map_lock:
+            self.stopped = True
+        super().stop()
+
+
 class Stream:
     """The game window as a live stream: ffmpeg x11grab writes raw RGBX frames to a pipe, a thread keeps the
     latest. Frames stay bytes: the shader unpacks them, so no per-frame conversion on the CPU."""
@@ -2034,6 +2097,15 @@ class Link:
         self.light_in_place = True  # True: untried, 'checked', False: the bridge can't (respawn instead)
         self.settle_nudges = 0
         self.frames_error = ''  # why the bridge's frame capture didn't start
+        # Two Rendered viewports: region A (the one through the camera) drives the main view, region B a second
+        # game view drawn in the same frames (bridge frames only). Region pointers, set by the frame timer.
+        self.region_a = None
+        self.region_b = None
+        self.wanted_b = None
+        self.sent_b = None  # the View the bridge draws as B, or None
+        self.second = None  # SecondFrames
+        self.second_error = ''
+        self.history_b = deque(maxlen=120)  # (time sent, View, sequence) of view B
         self.pawn_at = None
         self.pawn_moved = 0.0
         self.world_off = set(WORLD_DEFAULT_OFF)  # WORLD_GROUPS kept out of the game
@@ -2298,8 +2370,12 @@ class Link:
             pass
 
     def stop(self):
-        self.running = False
+        with self.lock:
+            self.running = False
+            second, self.second = self.second, None
         self.event.set()
+        if second:
+            second.stop()
         if self.stream:
             self.stream.stop()
             self.stream = None
@@ -2332,6 +2408,12 @@ class Link:
             self.verts.close()
             self.verts = None
         if self.bridge:
+            if self.sent_b is not None:
+                try:
+                    self.bridge.place_second(None)
+                except OSError:
+                    pass
+                self.sent_b = None
             self.bridge.release()
             self.bridge.close()
             self.bridge = None
@@ -3505,6 +3587,64 @@ class Link:
             self.wanted_layer = name
         self.event.set()
 
+    def want_second(self, view):
+        """View B, or None for none; sent by the view thread."""
+        with self.lock:
+            if view is None and self.wanted_b is None or view is not None and view.close_to(self.wanted_b):
+                return
+            self.wanted_b = view
+        self.event.set()
+
+    def set_regions(self, a, b):
+        """The Rendered regions showing the main view and view B (pointers; None for none)."""
+        self.region_a, self.region_b = a, b
+        if b is None:
+            self.want_second(None)
+
+    def region_role(self, region):
+        """'A', 'B', or None for a third Rendered viewport (only two are live)."""
+        key = region.as_pointer()
+        if key == self.region_b:
+            return 'B'
+        if self.region_b is not None and key != self.region_a:
+            return None
+        return 'A'
+
+    def _sync_second(self):
+        """Hands view B to the bridge. Off while a render holds the viewport: its depth and layer copies are taken
+        mid-frame, where the second pass would add its own."""
+        if not (self.bridge and isinstance(self.stream, BridgeFrames)):
+            return
+        with self.lock:
+            view = None if self.dof_hold else self.wanted_b
+        if view is None and self.sent_b is None or view is not None and view.close_to(self.sent_b):
+            return
+        with self.lock:
+            if not self.running:
+                return
+            if view is not None and self.second is None:
+                self.second = SecondFrames()
+        try:
+            with self.shot_lock:
+                seq, status = self.bridge.place_second(view)
+        except OSError as error:
+            self.second_error = str(error)
+            return
+        self.second_error = status['message'] if status['state'] == 2 else ''
+        if view is not None:
+            self.history_b.append((time.time(), view, seq))
+        self.sent_b = view
+
+    def tagged_view_b(self, camera_seq):
+        chosen = None
+        for _, view, seq in list(self.history_b):
+            if seq > camera_seq:
+                break
+            chosen = view
+        if chosen is None and self.history_b:
+            chosen = self.history_b[0][1]
+        return chosen
+
     def want_near(self, units):
         with self.lock:
             if units == self.wanted_near:
@@ -3543,6 +3683,7 @@ class Link:
         if hold:
             self._sync_dof()
             self._sync_layer()
+            self._sync_second()
         else:
             self.event.set()
 
@@ -4008,6 +4149,7 @@ class Link:
             self._sync_dof()
             self._sync_layer()
             self._sync_near()
+            self._sync_second()
             with self.lock:
                 view = self.wanted
             if view is None or view.close_to(self.sent):
@@ -4063,6 +4205,8 @@ _link = None
 _shown = None  # (View, sequence) of the frame loaded into the image; set by the timer, read by view_draw
 _stream_tex = None  # (stream sequence, GPUTexture, View) of the stream frame on the GPU
 _stream_drawn = 0
+_second_tex = None  # the same for view B
+_second_drawn = 0
 
 
 def link():
@@ -4142,27 +4286,46 @@ def packed_shader(bgr=False):
     return _packed_shaders[bgr]
 
 
+def _frame_texture(frames, latest, region_width):
+    """A bridge or stream frame's bytes as a texture. Bilinear is done in the shader: the texels are packed bytes,
+    hardware filtering would blend their bit patterns. A frame twice the region's width goes up as every other
+    pixel (the upload is the cost: ~16 ms for a 4K frame)."""
+    w, h = frames.size
+    texels = np.frombuffer(latest[0], np.float32)
+    if w >= 2 * region_width:
+        texels = np.ascontiguousarray(texels.reshape(h, w)[::2, ::2])
+        h, w = texels.shape
+    return gpu.types.GPUTexture((w, h), format='R32F', data=gpu.types.Buffer('FLOAT', w * h, texels))
+
+
 def _stream_texture(lk, region_width):
-    """The latest stream frame as a texture, uploaded once per new frame. Bilinear is done in the shader: the
-    texels are packed bytes, hardware filtering would blend their bit patterns. A frame twice the region's width
-    goes up as every other pixel (the upload is the cost: ~16 ms for a 4K frame)."""
+    """The latest stream frame as a texture, uploaded once per new frame."""
     global _stream_tex
     latest = lk.stream.latest
     if latest is None:
         return None
-    buf, arrived, seq = latest[:3]
+    seq = latest[2]
     if _stream_tex is not None and not lk.shows_frame(latest[3] if len(latest) > 3 else None):
         return _stream_tex
     if _stream_tex is None or _stream_tex[0] != seq:
-        w, h = lk.stream.size
-        texels = np.frombuffer(buf, np.float32)
-        if w >= 2 * region_width:
-            texels = np.ascontiguousarray(texels.reshape(h, w)[::2, ::2])
-            h, w = texels.shape
-        data = gpu.types.Buffer('FLOAT', w * h, texels)
-        view = lk.tagged_view(latest[3]['camera']) if len(latest) > 3 else lk.stream_view(arrived)
-        _stream_tex = (seq, gpu.types.GPUTexture((w, h), format='R32F', data=data), view, lk.stream.bgr)
+        view = lk.tagged_view(latest[3]['camera']) if len(latest) > 3 else lk.stream_view(latest[1])
+        _stream_tex = (seq, _frame_texture(lk.stream, latest, region_width), view, lk.stream.bgr)
     return _stream_tex
+
+
+def _second_texture(lk, region_width):
+    """View B's latest frame as a texture, like _stream_texture."""
+    global _second_tex
+    second = lk.second
+    latest = second.latest if second else None
+    if latest is None:
+        return None
+    if _second_tex is not None and not lk.shows_frame(latest[3]):
+        return _second_tex
+    if _second_tex is None or _second_tex[0] != latest[2]:
+        view = lk.tagged_view_b(latest[3]['camera'])
+        _second_tex = (latest[2], _frame_texture(second, latest, region_width), view, second.bgr)
+    return _second_tex
 
 
 def _is_map_object(obj):
@@ -4252,8 +4415,20 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if not rv3d.is_perspective:
             _draw_message(region, 'Deadlock (game) needs a perspective view')
             return
+        role = lk.region_role(region) if lk else 'A'
         if lk is None or not lk.running:
             _draw_message(region, 'Not connected: Render Properties > Deadlock Game > Connect')
+        elif role is None:
+            _draw_message(region, 'Two Rendered viewports are live at most: switch one of the others to Solid')
+        elif role == 'B':
+            w, h = lk.stream.size
+            view = game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov, True)
+            lk.want_second(view)
+            frame = _second_tex if _second_tex is not None else _second_texture(lk, region.width)
+            if lk.second_error:
+                _draw_message(region, f'Second view: {lk.second_error}')
+            elif frame is not None and frame[2] is not None:
+                self._draw_frame(rv3d.window_matrix, frame[1], w / h, frame[2], packed_shader(frame[3]))
         elif lk.stream:
             w, h = lk.stream.size
             view = game_view(rv3d.view_matrix.inverted(), rv3d.window_matrix, w / h, lk.min_vfov, bool(lk.bridge))
@@ -5191,8 +5366,31 @@ def _poll_frames():
         return 0.25
 
 
+def _assign_regions(lk, areas):
+    """Which Rendered viewport drives the main view (A) and which the second one (B): A looks through the camera
+    when exactly one does, else keeps its region; B is the biggest other. Bridge frames only: otherwise every
+    viewport shows the main view, the latest drawn one placing it."""
+    regions = [] if not (lk.bridge and isinstance(lk.stream, BridgeFrames)) else [
+        (r.as_pointer(), r.data, r.width * r.height) for area in areas for r in area.regions
+        if r.type == 'WINDOW' and r.data is not None and r.data.is_perspective]
+    if len(regions) < 2:
+        lk.set_regions(None, None)
+        return
+    keys = [key for key, _, _ in regions]
+    cameras = [key for key, rv3d, _ in regions if rv3d.view_perspective == 'CAMERA']
+    if len(cameras) == 1:
+        a = cameras[0]
+    elif lk.region_a in keys:
+        a = lk.region_a
+    else:
+        a = max(regions, key=lambda r: r[2])[0]
+    b = lk.region_b if lk.region_b in keys and lk.region_b != a else \
+        max((r for r in regions if r[0] != a), key=lambda r: r[2])[0]
+    lk.set_regions(a, b)
+
+
 def _poll_frames_once():
-    global _shown, _outside_shown, _stream_drawn
+    global _shown, _outside_shown, _stream_drawn, _second_drawn, _second_tex
     lk = _link
     baked = matbake.pump()
     if lk and baked:
@@ -5215,6 +5413,8 @@ def _poll_frames_once():
              if area.type == 'VIEW_3D' and area.spaces.active.shading.type == 'RENDERED']
     if lk and not areas:
         lk.want_layer(None)  # no Rendered viewport asks for one any more
+    if lk:
+        _assign_regions(lk, areas)
     if stream and areas and stream.seq != _stream_drawn:
         # Uploaded here, not in view_draw: a texture made while drawing costs ~5x (a 4K frame 15 ms, here 3).
         width = max((r.width for area in areas for r in area.regions if r.type == 'WINDOW'), default=0)
@@ -5224,6 +5424,18 @@ def _poll_frames_once():
             # No GPU context in this tick (Blender's render job around an F12 render): next tick
             return 1 / 60
         _stream_drawn = stream.seq
+        changed = True
+    second = lk.second if lk and lk.region_b is not None else None
+    if second is None:
+        _second_tex = None  # a later view B starts from its own frames
+        _second_drawn = 0
+    if second and areas and second.seq != _second_drawn:
+        width = max((r.width for area in areas for r in area.regions if r.type == 'WINDOW'), default=0)
+        try:
+            _second_texture(lk, width)
+        except RuntimeError:
+            return 1 / 60
+        _second_drawn = second.seq
         changed = True
     if frame and (_shown is None or frame[2] != _shown[1]):
         _image(frame[0])
