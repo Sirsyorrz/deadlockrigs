@@ -5,13 +5,14 @@
 ## What you get
 
 - Every hero, their transformed forms (Silver's werewolf, Calico's cat, Baba's pigeon, Ivy's stone form) and the NPCs
-  (patrons, Guardians, Walkers, Mid-boss, troopers)
+  (patrons, Guardians, Walkers, Mid-boss, troopers, the neutral camps, the Rat King's rats)
 - IK/FK arms and legs, foot roll, torso and head controls, tails, hand poses
 - Face rigs with expressions and lip sync shapes for most heroes
 - Hair and cloth physics
 - Weapons and props, plus the hero's extra models (Bebop's hook, Grey Talon's owl, Paige's dragon...)
 - The game's animations: load any clip onto the rig, or insert it into your own animation
 - Ability and clip particle effects added straight from the animations you load
+- Retarget animations from other skeletons onto a hero
 
 | | |
 |---|---|
@@ -36,6 +37,9 @@ rebuild" under the hero list. Rebuild Rig keeps the previous one as `<hero>_rig.
 - **Export Animations** once per hero to get its game clips, then use **Game Animations** to load them.
 - **Clip Effects** adds the particle effects for the loaded clips: Add Clip Effects for what the animation itself
   plays, Add Ability Effects for the ability's buffs, domes and auras.
+- **Retarget Animation** (under Rigs) puts an animation from another skeleton onto the hero. Bones the name rules
+  miss go in the **Bone Map**. Insert at frame adds the clip into the current action; legs FK, IK and plant keep
+  the feet out of the floor.
 - Opening a rig file without the add-on: allow "Run Python Scripts" so the panel loads.
 
 ## Faces

@@ -19,7 +19,8 @@ Then open the sidebar in the 3D View (N) > Deadlock Rigs, pick a hero and press 
 ## Rigs
 
 Every hero, their transformed forms and the NPCs, with IK/FK limbs, hair and cloth physics, weapons and props. Load
-the game's animations onto them, with the particle effects the animations play.
+the game's animations onto them, with the particle effects the animations play, or retarget animations from other
+skeletons.
 
 Most heroes also get a face rig: on-face controls for the brows, eyelids, eyes, mouth and jaw, built on
 ARKit-style shape keys, with one-click expressions (smile, angry, surprised...) and lip sync mouth shapes to start
@@ -45,6 +46,13 @@ Midtown is big: it takes a while to build and uses a lot of memory, so crop it d
 A separate part of the add-on. Instead of rebuilding things in Blender, it starts Deadlock itself and uses the game
 as the renderer: Blender drives the game's camera, and your rigs, game models and lights are drawn and lit by the
 game. Runs as a local offline session (no matchmaking, no VAC).
+
+- F12 and animation renders from the game, with depth of field, motion blur, Z/Mist and Cryptomatte passes, and
+  separate World, Characters and Effects layers with alpha
+- Your own Blender meshes and materials drawn and lit in the game (Mesh in Game), plus game models and lights
+- Replays: play a `.dem`, download one by match ID or watch a live match, scrubbed from the Blender timeline, with
+  your rigs and props in it
+- Start the game with or without your installed mods
 
 **[Render engine guide](docs/render-engine.md)**
 

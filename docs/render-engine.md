@@ -11,8 +11,10 @@ rigs, game models and lights exactly as it would in a match.
 
 Everything is under **Deadlock Rigs > Game** in the 3D View sidebar.
 
-1. Press **Start Deadlock**, pick the map and the game resolution. 
-   The game starts through Steam and Blender connects when it's up (1 to 2 minutes).
+1. Press **Start Deadlock**, pick the map, the game resolution and the game files: **Default Game** leaves your
+   installed mods out for the session, **With Mods** keeps them on so modded heroes, maps and effects show as in
+   your game. The game starts through Steam (any Steam library) and Blender connects when it's up (1 to 2
+   minutes). Sessions run on the game's D3D11 renderer.
 2. Once connected, the render engine switches to **Deadlock (game)**: the viewport shows the game from your Blender
    view, and F12 renders come from the game.
 3. **Quit Deadlock** when you're done. Your game settings are put back.
@@ -33,9 +35,14 @@ to a normal game launch.
   Principled BSDF the game takes base colour, roughness, metallic, a tangent-space Normal Map, alpha (cut out when
   the alpha image is only on or off, see-through otherwise) and emission; each as a value or an Image Texture
   (directly or through Separate Color). An emission image glows in the base colour. Untick **Mesh in Game** on one
-  to keep it out. Edits are sent once the mesh has been still for a moment. No collision or rigging yet.
-- **Add Game Light**: a spot light the game draws, shadows included. Any spot or point light with **Light in Game**
-  on works the same way.
+  to keep it out. Edits are sent once the mesh has been still for a moment. No collision yet.
+  Full node trees are followed (Hue/Saturation, Mix and group nodes, Ambient Occlusion, UDIM tiles); materials
+  the export can't follow are baked with Cycles. **Hero Shading** lights the selected meshes like a hero (toon
+  light, rim light, dark outline) instead of like map props.
+- **Rig Meshes in Game** (on by default): the game draws a rig's own meshes with the hero's game materials, so the
+  face rig (shape keys, face bones, mouth) shows live. Off: the game's hero model, posed by the body bones only.
+- **Add Game Light**: a spot light the game draws, shadows included (also in match maps). Any spot or point light
+  with **Light in Game** on works the same way.
 - **Map**: choose what of the map is in the game (Patrons, Walkers, Guardians, Mid-boss, troopers, neutral camps and
   more), then **Reload Map** to apply it. Reloading brings everything back as at the start of a match (10 to 15
   seconds).
@@ -45,6 +52,40 @@ to a normal game launch.
   while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
   view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
   depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
+
+## Rendering
+
+F12 and animation renders come from the game. The camera's roll, Clip Start/End and the
+render region are followed. If the camera is wider than the game can draw (120 degrees vertical), the Game panel
+warns, since the edges would be stretched.
+
+- **Depth of field**: the camera's Depth of Field settings (focus, F-stop, blades, rotation, ratio) blur the game's
+  frame by its own depth, with a preview in the viewport.
+- **Motion Blur** (Render tab): position, shutter and shutter curve as in Eevee. Eevee's Steps field sets how many
+  game captures make up each frame (F12 only).
+- **Passes** (View Layer tab): Z and Mist from the game's depth, and Cryptomatte Object, Material and Asset. Blender
+  objects get their own IDs where they line up with the game's depth; the rest of the frame is one
+  "Deadlock world" ID.
+- **Layers** (View Layer tab): render only World, Characters or Effects, with soft edges and alpha, so they can be
+  composited separately. **Viewport** picks which layer the viewport shows.
+- Props, rigs, lights and effects disabled in renders are left out of F12 renders; objects hidden only in the
+  viewport still render.
+- Clip effects fire in the game at the clip's age, also in paused replays.
+
+## Replays
+
+**Game > Replay** plays Deadlock replays (`.dem`, e.g. from the game's `citadel/replays` folder) in the game, so
+they can be rendered like anything else.
+
+- The Blender timeline scrubs, pauses and plays the replay. **Mark Events** puts the kills on it as markers (who
+  died, who killed them). The player list jumps the view to a hero or hides one.
+- Rigs, lights and Mesh in Game props show up in replays as client-side models; rig bodygroups and clip effects
+  carry over.
+- **Match**: paste a match ID (or a link with one) and download its replay. Uses the connected game for the replay
+  salts.
+- **Watch Live** follows a live match through a local relay, with a timeline that seeks within what has been cached
+  so far. When the match ends you're offered the full replay, or **Play Recorded Match** plays the cached part
+  right away.
 
 ## Memory
 
