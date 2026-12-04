@@ -54,6 +54,8 @@ def log_files(context):
                                                   'machine_convars.vcfg'))):
             user = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(path)))))
             files.append((f'game/cfg/{user}/machine_convars.vcfg', path))
+            video = os.path.join(os.path.dirname(path), 'video.txt')
+            files.append((f'game/cfg/{user}/video.txt', video))
     for path in sorted(glob.glob(os.path.join(gamelaunch.state_dir(), 'gameinfo.gi.orig*'))):
         files.append(('game/session/' + os.path.basename(path), path))
     work = work_dir(context)
