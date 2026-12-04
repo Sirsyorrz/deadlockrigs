@@ -332,11 +332,14 @@ class Session:
         """The session's render size, put back with the other cfgs. A window is the render size but can't be
         bigger than the desktop's work area (a 4K window on a 4K screen loses the panel's height); borderless
         fullscreen renders at defaultres into a screen-sized swapchain, so it is used for screen-sized sessions
-        only (smaller ones would be upscaled into it: 4x the pixels to copy for nothing)."""
+        only (smaller ones would be upscaled into it: 4x the pixels to copy for nothing). Render scale 1: below it
+        the game draws into a corner of its depth buffer and upscales only the colour, so the depth the DOF, Mist and
+        Cryptomatte read no longer lines up with the frame."""
         w, h = self.size
         want = {'setting.fullscreen': '0', 'setting.coop_fullscreen': '1' if self.borderless else '0',
                 'setting.defaultres': str(w),
-                'setting.defaultresheight': str(h)}
+                'setting.defaultresheight': str(h),
+                'setting.mat_viewportscale': '1'}
         for path in self._user_cfgs():
             if os.path.basename(path) != 'video.txt':
                 continue
