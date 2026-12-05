@@ -52,6 +52,26 @@ for name in keys.files:
     off[:len(k)] = k
     kb.data.foreach_set('co', (base + off @ inv.T).astype(np.float32).ravel())
 
+# bonekeys.py heads: the other meshes the face bones move (eyes, teeth, tongue, Abrams' cigarette)
+others = []
+for f in sorted(os.listdir(hero.data)):
+    if not f.startswith('keysmesh_'):
+        continue
+    part = f[len('keysmesh_'):-len('.npz')]
+    ob = bpy.data.objects.get(hero.rename.get(part, part))
+    if ob is None:
+        continue
+    mk = np.load(os.path.join(hero.data, f))
+    ob_base = np.empty(len(ob.data.vertices) * 3, np.float32)
+    (ob.data.shape_keys.key_blocks[0].data if ob.data.shape_keys else ob.data.vertices).foreach_get('co', ob_base)
+    oinv = np.array(ob.matrix_world.inverted().to_3x3())
+    if not ob.data.shape_keys:
+        ob.shape_key_add(name='Basis', from_mix=False)
+    for name in mk.files:
+        kb = ob.data.shape_keys.key_blocks.get(name) or ob.shape_key_add(name=name, from_mix=False)
+        kb.data.foreach_set('co', (ob_base.reshape(-1, 3) + mk[name] @ oinv.T).astype(np.float32).ravel())
+    others.append(ob)
+
 # HIDE=cat_v2,body: objects in the way (Calico's cat on her shoulder, glasses on the body mesh)
 for name in filter(None, os.environ.get('HIDE', '').split(',')):
     bpy.data.objects[name].hide_render = True
@@ -130,8 +150,9 @@ def shoot(label, values=None, region=None):
         c = np.stack([w, 0.15 + 0 * w, 1 - w, np.ones_like(w)], 1).astype(np.float32)
         col.data.foreach_set('color', c.ravel())
         me.update()
-    for kb in (me.shape_keys.key_blocks[1:] if me.shape_keys else []):
-        kb.value = (values or {}).get(kb.name, 0.0)
+    for ob in [head] + others:
+        for kb in ob.data.shape_keys.key_blocks[1:]:
+            kb.value = (values or {}).get(kb.name, 0.0)
     for v in views:
         aim(v)
         f = os.path.join(out_dir, f'{label}_{v}.png'.replace('=', '-'))
