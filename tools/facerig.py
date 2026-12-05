@@ -9,8 +9,10 @@ import json
 import math
 import os
 
+import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.kdtree import KDTree
 
 UP = Vector((0, 0, 1))
 FWD = Vector((0, -1, 0))
@@ -197,6 +199,68 @@ def pose(rig, arm, head_ob, widget, scale):
     # for test_rig.py: what each face bone is and the vertex its control rides
     arm['face_bones'] = {b['name']: {'kind': b['kind'], 'main': b['main'], 'anchor': b.get('anchor', -1)}
                          for b in rig['bones']}
+
+
+def world_co(ob, n=None):
+    co = np.empty(len(ob.data.vertices) * 3, np.float32)
+    ob.data.vertices.foreach_get('co', co)
+    m = np.array(ob.matrix_world)
+    return co.reshape(-1, 3)[:n] @ m[:3, :3].T + m[:3, 3]
+
+
+def skin_followers(ob, bones, head_world, scale):
+    """A strap on the face (heroes.json face "follow": {mesh: [bones]}): its vertices on those bones that lie on the
+    skin, how much each follows (1 on the skin, 0 from 15 mm off it) and the 6 nearest head vertices."""
+    tree = KDTree(len(head_world))
+    for i, c in enumerate(head_world):
+        tree.insert(c, i)
+    tree.balance()
+    near_d, far_d = 0.006 * scale, 0.015 * scale
+    groups = {g.index for g in ob.vertex_groups if g.name in bones}
+    co = world_co(ob)
+    wts, nears = np.zeros(len(co)), np.zeros((len(co), 6), int)
+    for v in ob.data.vertices:
+        if sum(g.weight for g in v.groups if g.group in groups) < 0.5:
+            continue
+        found = tree.find_n(co[v.index], 6)
+        wts[v.index] = np.clip((far_d - found[0][2]) / (far_d - near_d), 0, 1)
+        nears[v.index] = [f[1] for f in found]
+    moving = np.where(wts > 0)[0]
+    return moving, wts, nears
+
+
+def carry_straps(hero, arm, head_ob, n_head):
+    """Straps following the face keys (build.py) take the skin's weights the same way, so face bones move them too."""
+    if not hero.face.get('follow'):
+        return
+    head_world = world_co(head_ob, n_head)
+    scale = arm.data.bones[hero.face.get('bone', 'head')].head_local.z / 2.094
+    deform = {b.name for b in arm.data.bones}
+    head_groups = {g.index: g.name for g in head_ob.vertex_groups if g.name in deform}
+    hv = head_ob.data.vertices
+    for part, bones in hero.face['follow'].items():
+        ob = bpy.data.objects.get(hero.rename.get(part, part))
+        if ob is None:
+            continue
+        moving, wts, nears = skin_followers(ob, bones, head_world, scale)
+        own_names = {g.index: g.name for g in ob.vertex_groups}
+        for i in moving:
+            t = wts[i]
+            new = {}
+            for e in ob.data.vertices[i].groups:
+                new[own_names[e.group]] = e.weight * (1 - t)
+            for j in nears[i]:
+                for e in hv[int(j)].groups:
+                    if e.group in head_groups:
+                        n = head_groups[e.group]
+                        new[n] = new.get(n, 0) + e.weight * t / len(nears[i])
+            for n, w in new.items():
+                g = ob.vertex_groups.get(n) or ob.vertex_groups.new(name=n)
+                if w > 1e-5:
+                    g.add([int(i)], w, 'REPLACE')
+                else:
+                    g.remove([int(i)])
+        print('face bones carry', ob.name, len(moving), 'vertices')
 
 
 def weights(rig, head_ob):

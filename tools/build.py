@@ -113,6 +113,8 @@ if hero.face:
         me.update(calc_edges=True)
         n_head = len(me.vertices)
         print('split the lips:', len(src), 'vertices')
+    # rig.py's facerig.carry_straps looks for the skin among these, not the generated bag and tongue after them
+    head['face_head_verts'] = n_head
     # generated parts after the head's own vertices, in the order keys.py's keys expect: mouth bag, then tongue
     extra = []
     for suffix, mat in (('_mouth.npz', interior_material), ('_tongue.npz', tongue_material)):
@@ -184,28 +186,15 @@ if hero.face:
     # straps on the face (The Doorman's chinstrap, heroes.json face "follow": {mesh: [bones]}) take the keys of the
     # skin under them, fading out where they lift off it
     if hero.face.get('follow'):
-        from mathutils.kdtree import KDTree
-        tree = KDTree(n_head)
-        for i, c in enumerate(head_world):
-            tree.insert(c, i)
-        tree.balance()
+        from facerig import skin_followers
         scale = arm.data.bones[hero.face.get('bone', 'head')].head_local.z / 2.094
-        near_d, far_d = 0.006 * scale, 0.015 * scale
     for part, bones in hero.face.get('follow', {}).items():
         ob = bpy.data.objects.get(hero.rename.get(part, part))
         if ob is None:
             print('WARNING: no mesh', part, 'to follow the face')
             continue
-        groups = {g.index for g in ob.vertex_groups if g.name in bones}
         nv = len(ob.data.vertices)
-        wts, nears = np.zeros(nv), np.zeros((nv, 6), int)
-        for v in ob.data.vertices:
-            if sum(g.weight for g in v.groups if g.group in groups) < 0.5:
-                continue
-            found = tree.find_n(ob.matrix_world @ v.co, 6)
-            wts[v.index] = np.clip((far_d - found[0][2]) / (far_d - near_d), 0, 1)
-            nears[v.index] = [f[1] for f in found]
-        moving = np.where(wts > 0)[0]
+        moving, wts, nears = skin_followers(ob, bones, head_world, scale)
         if not len(moving):
             print('WARNING:', part, 'does not touch the face')
             continue

@@ -142,18 +142,25 @@ class FaceBones:
     # tweaks
 
     def tweak(self, tmpl, c):
+        # ride pieces take the skin's weights afterwards (ride()): a tweak seeded on one (Silver's lower lash card
+        # inside lid_lo) would end up moving nothing
+        rides = [cfg['region'] for cfg in self.spec.get('ride', [])]
         for side in sided(tmpl):
             mirror = side == 'R'
             mask = self.f.region(c['mask'], side, mirror) if 'mask' in c else self.f.skin.astype(float)
+            seed_on = c.get('mask')
+            if rides and seed_on:
+                seed_on = {'all': [seed_on, {'not': {'any': rides}}]}
+            seed_mask = self.f.region(seed_on, side, mirror) if seed_on else mask
             q = self.f.point(c['at'], side, mirror)
-            j, p = self.snap(q, mask > 0.5) if c.get('snap', True) else (None, q)
+            j, p = self.snap(q, seed_mask > 0.5) if c.get('snap', True) else (None, q)
             if 'field' in c:
                 w = self.f.region(c['field'], side, mirror)
             else:
                 r = c.get('r', 20)
                 geo = {'geo': c['at'], 'r': r, 'soft': c.get('soft', r * 2)}
-                if 'mask' in c:
-                    geo['on'] = c['mask']
+                if seed_on:
+                    geo['on'] = seed_on
                 w = self.f.region(geo, side, mirror)
             w = w * mask
             name = sub(tmpl, side)
@@ -192,6 +199,21 @@ class FaceBones:
             done.update(members)
         return W
 
+    def ride(self, W, cfg):
+        """Pieces riding the skin in the keys (handkeys' "ride": beards, moustaches) take that skin's weights too, else
+        bone tweaks move the skin out from under them. Each vertex keeps its own weight total."""
+        weld, nw = self.h.weld, len(self.f.p)
+        count = np.maximum(np.bincount(weld, minlength=nw), 1)
+        names = list(W)
+        welded = {k: (np.bincount(weld, W[k], nw) / count)[:, None] for k in names}
+        before = {k: v.copy() for k, v in welded.items()}
+        self.f.ride(welded, cfg)
+        old = sum(before.values())
+        new = sum(welded.values())
+        scale = np.where(new > 1e-9, old / np.maximum(new, 1e-9), 1)
+        for k in names:
+            W[k] = W[k] + ((welded[k] * scale - before[k])[:, 0])[weld]
+
     def build(self):
         rig = self.spec['rig']
         chains = rig.get('chains', {})
@@ -205,6 +227,8 @@ class FaceBones:
             if 'pieces' in c:
                 self.pieces(tmpl, c)
         W = self.weights()
+        for cfg in self.spec.get('ride', []):
+            self.ride(W, cfg)
         if 'rigid' in rig:
             # separate pieces (teeth) take their mean weights and move whole instead of bending with the gum
             on = (self.f.region(rig['rigid']) > 0.5)[self.h.weld]

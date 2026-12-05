@@ -604,19 +604,23 @@ class Face:
 
     def ride(self, out, cfg):
         """Loose pieces in cfg's region take the mean offsets of the nearest skin in "on", smoothed over the piece:
-        a solid moustache with the upper lip inside it (Lash's) must move with that lip or the lip pokes through."""
+        a solid moustache with the upper lip inside it (Lash's) must move with that lip or the lip pokes through.
+        out holds (welded vertex, ...) arrays: key offsets here, bone weights in facebones.py."""
+        if not out:
+            return
         w = self.region(cfg['region'])
         idx = np.where((w > 0) & ~self.skin & ~self.balls)[0]
         on = np.where((self.region(cfg['on']) > 0.5) & self.skin)[0]
         _, j = cKDTree(self.p[on]).query(self.p[idx], k=cfg.get('near', 8))
         src = on[j]
         a = self.adj[idx][:, idx]
-        deg = np.maximum(np.asarray(a.sum(1)).ravel(), 1)[:, None]
+        deg = np.maximum(np.asarray(a.sum(1)).ravel(), 1)
+        deg = deg.reshape((-1,) + (1,) * (next(iter(out.values())).ndim - 1))
         for k in out:
             v = out[k][src].mean(1)
             for _ in range(cfg.get('smooth', 4)):
                 v = 0.5 * v + 0.5 * (a @ v) / deg
-            out[k][idx] += (v - out[k][idx]) * w[idx, None]
+            out[k][idx] += (v - out[k][idx]) * w[idx].reshape(deg.shape)
 
     def bag_cap(self, at):
         """The skin's hole nearest at (mm): a bag open at the back shows the body behind it through an open mouth.

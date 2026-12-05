@@ -1410,6 +1410,7 @@ if HAS_FACE:
     build_face()
     if FACERIG:
         facerig.pose(FACERIG, arm, head_ob, widget, SCALE)
+        facerig.carry_straps(hero, arm, head_ob, head_ob.get('face_head_verts', len(head_ob.data.vertices)))
     arm['face_scale'] = FS
     arm['face_mesh'] = head_ob.name
     arm['face_morphs'] = hero.face.get('builder') == 'morphs.py' or bool(FC.get('game_morphs'))
