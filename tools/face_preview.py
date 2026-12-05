@@ -150,9 +150,13 @@ def shoot(label, values=None, region=None):
         c = np.stack([w, 0.15 + 0 * w, 1 - w, np.ones_like(w)], 1).astype(np.float32)
         col.data.foreach_set('color', c.ravel())
         me.update()
+    values = dict(values or {})
+    # in-betweens peak at their key's 0.5, as the rig's drivers do
+    for k, t in list(values.items()):
+        values.setdefault(k + '_mid', max(0.0, 1 - abs(2 * t - 1)))
     for ob in [head] + others:
         for kb in ob.data.shape_keys.key_blocks[1:]:
-            kb.value = (values or {}).get(kb.name, 0.0)
+            kb.value = values.get(kb.name, 0.0)
     for v in views:
         aim(v)
         f = os.path.join(out_dir, f'{label}_{v}.png'.replace('=', '-'))
