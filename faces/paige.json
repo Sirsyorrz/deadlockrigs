@@ -51,7 +51,7 @@
  "tongue": {"tip": -86, "root": -50, "top": -30, "width": 26, "height": 9, "gap": 2, "lift": -14, "reach": 56, "droop": 8, "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0.0, -12.0, 22.0], "axis": [1, 0, 0], "deg": 13}, {"move": "lower_teeth", "by": [0, 5, -8]}],
-  "mouthClose": [{"turn": "jaw", "about": [0.0, -12.0, 22.0], "axis": [1, 0, 0], "deg": -4}],
+  "mouthClose": [{"turn": "jaw", "about": [0.0, -12.0, -22.0], "axis": [1, 0, 0], "deg": -3}],
   "jawForward": [{"move": "jaw", "by": [0.0, -5.1, 0.0]}],
   "jawLeft": [{"turn": "jaw", "about": [0.0, -12.0, 22.0], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0.0, -12.0, 22.0], "axis": [0, 0, 1], "deg": 4}],
   "jawRight": [{"turn": "jaw", "about": [0.0, -12.0, 22.0], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0.0, -12.0, 22.0], "axis": [0, 0, 1], "deg": -4}],
@@ -80,10 +80,10 @@
   "mouthShrugUpper": [{"move": "lip_up_mid", "by": [0.0, -1.7, 2.5]}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0.0, -2.5, 3.4]}],
   "tongueOut": [{"key": "jawOpen", "times": 0.6}, {"move": "tongue_lip_lo", "by": [0.0, -2.5, -5.1]}, {"move": "lip_up_mid", "by": [0.0, 0.0, 2.5]}],
-  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0.0, -12.0, 22.0], "axis": [1, 0, 0], "deg": -6}, {"move": "close_up", "by": [0.0, -0.8, -2.5]}],
+  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0.0, -12.0, 22.0], "axis": [1, 0, 0], "deg": -7}, {"move": "close_up", "by": [0.0, -0.8, -2.5]}],
   "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.6}]
  },
- "mid": ["jawOpen", "mouthClose", "tongueOut"],
+ "mid": ["jawOpen", "tongueOut"],
  "controls": {
   "scale": 0.95,
   "landmarks": {"lid": [44.2, -102.0, 76.4], "lidlow": [45.5, -98.8, 40.9], "brow": [50.1, -108.4, 93.0], "cheek": [52.6, -98.1, 16.3], "corner": [26.0, -112.1, -13.6], "lipup": [10.9, -126.1, -4.8], "liplow": [11.0, -123.4, -26.8], "nose": [17.5, -117.1, 10.0]},
