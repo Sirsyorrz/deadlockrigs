@@ -367,10 +367,12 @@ class Face:
     def op(self, o, side, mirror, t=1.0):
         p = self.p
         out = np.zeros((self.nw, 3))
+        # "mid": how far in the move is at half of the key (a jaw that opens ahead of the tongue; needs the key in
+        # the spec's "mid" list)
+        if t == 0.5 and 'mid' in o:
+            t = o['mid']
         if 'key' in o:
-            # "mid": how far in the borrowed key is at half of this one (a jaw that opens ahead of the tongue)
-            tt = o['mid'] if t == 0.5 and 'mid' in o else t
-            return self.key(sub(o['key'], side), tt) * o.get('times', 1.0)
+            return self.key(sub(o['key'], side), t) * o.get('times', 1.0)
         if 'morph' in o:
             return self.morph(o, side, mirror, t)
         kind = next(k for k in ('move', 'turn', 'scale', 'push', 'lid') if k in o)
