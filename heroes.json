@@ -1445,10 +1445,15 @@
   "hold_clip": "game_weapon_stand_idle",
   "hold_arm": "root",
   "hold_offhand": true,
+  "split": {
+   "Head": [
+    "frank_head"
+   ]
+  },
   "face": {
-   "part": "frank",
-   "mesh": "frank",
-   "builder": "morphs.py"
+   "part": "Head",
+   "mesh": "Head",
+   "builder": "handkeys.py"
   },
   "extra_models": {
    "Hover Death": {
