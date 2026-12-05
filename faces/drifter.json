@@ -104,7 +104,7 @@
   "mouth": [0, -190, -28],
   "jaw": [0, -158, -100],
   "eye_target": [0, -615, 61],
-  "eye_spacing": 86,
+  "eye_spacing": 43.2,
   "face_box": [0, -130, 330]
  },
  "rig": {
