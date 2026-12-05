@@ -293,10 +293,16 @@
     "bone": "bottle_attach"
    }
   ],
+  "split": {
+   "Head": [
+    "punkgoat_head",
+    "punkgoatv3_head"
+   ]
+  },
   "face": {
-   "part": "punkgoat_model",
-   "mesh": "punkgoat_model",
-   "builder": "morphs.py"
+   "part": "Head",
+   "mesh": "Head",
+   "builder": "handkeys.py"
   },
   "extra_models": {
    "Chain": {
