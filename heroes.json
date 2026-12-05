@@ -1140,7 +1140,8 @@
   "face": {
    "part": "head",
    "mesh": "head",
-   "builder": "morphs.py"
+   "eyes": "familiar_eyes",
+   "builder": "handkeys.py"
   },
   "extra_models": {
    "Helper": {
