@@ -31,7 +31,30 @@
    "builder": "bonekeys.py",
    "attach": [
     "cig_0"
-   ]
+   ],
+   "bone_gain": {
+    "browDown": 2.5,
+    "browInnerUp": 3,
+    "browOuterUp": 2.2,
+    "cheekSquint": 2.5,
+    "noseSneer": 2.5,
+    "mouthSmile": 1.6,
+    "mouthFrown": 2,
+    "mouthStretch": 2.2,
+    "mouthDimple": 1.6,
+    "mouthPress": 2,
+    "mouthUpperUp": 1.8,
+    "mouthLowerDown": 1.8,
+    "mouthRollUpper": 2,
+    "mouthRollLower": 1.8,
+    "mouthShrugUpper": 2,
+    "mouthShrugLower": 1.5,
+    "cheekPuff": 2.5,
+    "mouthPucker": 1.4,
+    "mouthFunnel": 1.3,
+    "mouthLeft": 1.4,
+    "mouthRight": 1.4
+   }
   }
  },
  {

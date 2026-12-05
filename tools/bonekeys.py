@@ -127,6 +127,10 @@ class Face:
         self.lips_for_tongue = None
         self.tongue_lift = None
         self.tongue_reach = None
+        # heroes.json face "bone_gain" {key: x}: per-hero size of a key's bone moves (turns, lids, close and tongue
+        # keep theirs). Abrams' FACS skin weights spread each bone's pull thin, so his keys came out half size
+        self.gains = hero.face.get('bone_gain', {})
+        self.gain = 1.0
 
     def head(self, b):
         return self.rest[b].translation.copy()
@@ -191,7 +195,7 @@ class Face:
 
 def apply(face, op, s, sx, half):
     kind = op[0]
-    mm = face.mm
+    mm = face.mm * face.gain
     if kind == 'loc':
         _, bone, (out, up, fwd) = op
         bone = bone.format(s=s, L='L', R='R')
@@ -214,7 +218,7 @@ def apply(face, op, s, sx, half):
             face.move(b, Vector((op[1], 0, 0)) * mm * k)
     elif kind in ('pucker', 'funnel'):
         # lips forward (most in the middle) and gathered towards it
-        fwd, gather = op[1], op[2]
+        fwd, gather = op[1], op[2] * face.gain
         for b in [f'{n}_{x}' for n in LIPS_UP + LIPS_LOW + ('lip_corner',) for x in 'LR'] + \
                  ['lip_upper_mid', 'lip_lower_mid']:
             if not face.has(b):
@@ -352,8 +356,9 @@ def tongue_lips(face):
 def build_keys(face):
     keys = {}
 
-    def bake(name, ops, sided):
+    def bake(name, ops, sided, base=None):
         face.reset()
+        face.gain = face.gains.get(name, face.gains.get(base, 1.0))
         for s, sx in (sided,) if sided else (('L', 1),):
             for op in ops:
                 apply(face, op, s, sx, half=bool(sided))
@@ -362,7 +367,7 @@ def build_keys(face):
 
     for name, ops in SIDED.items():
         for s, sx, side in (('L', 1, 'Left'), ('R', -1, 'Right')):
-            bake(name + side, ops, (s, sx))
+            bake(name + side, ops, (s, sx), name)
     for side, s in (('Left', 'L'), ('Right', 'R')):
         face.reset()
         face.blink(s)
