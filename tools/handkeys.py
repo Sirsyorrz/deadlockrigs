@@ -92,6 +92,8 @@ class Face:
                     self.eye_c[s] = (self.surface(x, painted[3]), painted[1])
         self.cache = {}
         self.lids = {}
+        # build.py adds this to the head's rest shape (eye_keys' rest_iris)
+        self.rest = np.zeros((self.nw, 3))
         a = h.wgraph.copy()
         a.data[:] = 1
         self.adj = a
@@ -510,6 +512,18 @@ class Face:
             q = self.p[ball]
             g = np.array(cfg.get('gaze', [0, -1, 0]), float)
             g = (mirror_point(g) if s == 'R' else g) / np.linalg.norm(g)
+            pole = g
+            # an iris painted off the ball's pole (Pocket's glance to his right): the rest turns it sideways onto the
+            # gaze, or the looks one way end where the rest already looks. Its downward tilt stays: half-lidded eyes
+            # (Pocket's) need it to show the iris under the lid
+            if s in cfg.get('rest_iris', {}):
+                a = np.array(cfg['rest_iris'][s], float)
+                a /= np.linalg.norm(a)
+                ang = np.arctan2(g[1], g[0]) - np.arctan2(a[1], a[0])
+                q_turned = rot_axis(q, c, np.array([0, 0, 1.0]), np.full(len(q), ang))
+                self.rest[ball] = q_turned - q
+                q = q_turned
+                pole = rot_axis(a[None], np.zeros(3), np.array([0, 0, 1.0]), np.array([ang]))[0]
             k = np.cross(g, [0, 0, 1.0])
             k /= np.linalg.norm(k)
 
@@ -538,11 +552,11 @@ class Face:
                     if np.abs(d).max() > 5e-4:
                         out[f'{up}{name}_{across}{name}'] = d
             if cfg.get('iris', True):
-                out.update(self.iris(ball, s, g, c))
+                out.update(self.iris(ball, q, s, pole, c))
         return out
 
-    def iris(self, ball, s, pole, c, inner=20, outer=40):
-        d = self.p[ball] - c
+    def iris(self, ball, q, s, pole, c, inner=20, outer=40):
+        d = q - c
         rho = np.linalg.norm(d, axis=1)
         u = d / rho[:, None]
         alpha = np.arccos(np.clip(u @ pole, -1, 1))
@@ -554,7 +568,7 @@ class Face:
             a2 = alpha * (1 + (k - 1) * fade)
             moved = c + rho[:, None] * (np.outer(np.cos(a2), pole) + np.sin(a2)[:, None] * perp)
             off = np.zeros((self.nw, 3))
-            off[ball] = moved - self.p[ball]
+            off[ball] = moved - q
             out[key + SIDES[s]] = off
         return out
 
@@ -781,9 +795,12 @@ def main():
             keys.setdefault(k, np.zeros((len(h.co), 3), np.float32))
         tongue = face.tongue(spec['tongue'], keys)
     np.savez(os.path.join(hero.data, 'keys.npz'), **{k: v[:n_head] for k, v in keys.items()})
-    for f in ('keys_split.npz', 'keys_cut.npy', 'keys_mouth.npz', 'keys_tongue.npz', 'keys_tongue_piece.npy'):
+    for f in ('keys_split.npz', 'keys_cut.npy', 'keys_mouth.npz', 'keys_tongue.npz', 'keys_tongue_piece.npy',
+              'keys_rest.npy'):
         if os.path.exists(os.path.join(hero.data, f)):
             os.remove(os.path.join(hero.data, f))
+    if face.rest.any():
+        np.save(os.path.join(hero.data, 'keys_rest.npy'), face.rest[h.weld][:n_head].astype(np.float32))
     if 'tongue_piece' in spec:
         np.save(os.path.join(hero.data, 'keys_tongue_piece.npy'), (face.region(spec['tongue_piece']) > 0.5)[h.weld][:n_head])
     if cut is not None:

@@ -86,6 +86,14 @@ if hero.face:
     me = head.data
     inv = np.array(head.matrix_world.inverted().to_3x3())
     n_head = len(me.vertices)
+    # handkeys rest_iris: eyeballs turned so the painted iris looks along the gaze
+    rest_path = keys_path.replace('.npz', '_rest.npy')
+    if os.path.exists(rest_path):
+        assert not me.shape_keys, 'keys_rest.npy on a head that already has shape keys'
+        co = np.empty(n_head * 3, np.float32)
+        me.vertices.foreach_get('co', co)
+        me.vertices.foreach_set('co', (co.reshape(-1, 3) + np.load(rest_path) @ inv.T).astype(np.float32).ravel())
+        me.update()
     # keys.py opened sculpted closed lips by dropping the faces joining them (dump.py's triangles are the polygons)
     cut_path = keys_path.replace('.npz', '_cut.npy')
     if os.path.exists(cut_path):

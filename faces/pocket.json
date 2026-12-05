@@ -1,6 +1,6 @@
 {
  "open": true,
- "eyes": {"gaze": [0, -1, 0], "lid_axis": [1, 0, 0], "up": 12, "down": 14, "in": 18, "out": 18},
+ "eyes": {"gaze": [0, -1, 0], "lid_axis": [1, 0, 0], "up": 12, "down": 14, "in": 18, "out": 18, "rest_iris": {"L": [-0.136, -0.986, -0.102], "R": [-0.195, -0.976, -0.1]}},
  "regions": {
   "seam": {"not": {"ramp": [0.4, 0.75], "of": {"bone": "head"}}},
   "lashes_{s}": {"pieces_near": {"box": [48.7, -120.9, 67.4], "size": [3, 3, 3], "soft": 0.2}},
@@ -50,6 +50,8 @@
   "jawRight": [{"turn": "jaw", "about": [0.0, -35.0, 10.0], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0.0, -35.0, 10.0], "axis": [0, 0, 1], "deg": -4}],
   "eyeBlink{S}": [{"lid": "lid_up_{s}", "eye": "{s}", "close": 0.95, "cards": "skin"}, {"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.25, "part": "lower"}],
   "eyeWide{S}": [{"turn": "lid_up_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": -8}, {"turn": "lid_lo_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": 4}],
+  "eyeLookUp{S}": [{"turn": "lid_up_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": -7}, {"turn": "lid_lo_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": -2}],
+  "eyeLookDown{S}": [{"turn": "lid_up_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": 5}, {"turn": "lid_lo_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": 2}],
   "eyeSquint{S}": [{"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.3, "part": "lower"}, {"lid": "lid_up_{s}", "eye": "{s}", "close": 0.1, "cards": "skin"}, {"move": "cheek_{s}", "by": [0.0, 0.0, 4.0]}],
   "browDown{S}": [{"move": "brow_{s}", "by": [-2.0, 0.0, -5.0]}, {"move": "brow_in_{s}", "by": [-2.0, 0.0, -2.0]}, {"lid": "lid_up_{s}", "eye": "{s}", "close": 0.12, "cards": "skin"}],
   "browInnerUp": [{"move": "brow_in_{s}", "by": [0.0, 0.0, 10.0], "sym": true}],

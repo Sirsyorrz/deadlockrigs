@@ -37,6 +37,13 @@ base = np.empty(n * 3, np.float32)
 (me.shape_keys.key_blocks[0].data if me.shape_keys else me.vertices).foreach_get('co', base)
 base = base.reshape(-1, 3)
 inv = np.array(head.matrix_world.inverted().to_3x3())
+rest_path = os.path.join(hero.data, 'keys_rest.npy')
+if os.path.exists(rest_path):
+    rest = np.load(rest_path)[:n]
+    base[:len(rest)] += rest @ inv.T
+    if me.shape_keys:
+        me.shape_keys.key_blocks[0].data.foreach_set('co', base.ravel())
+    me.vertices.foreach_set('co', base.ravel())
 keys = np.load(os.path.join(hero.data, 'keys.npz'))
 mouth_path = os.path.join(hero.data, 'keys_mouth.npz')
 mouth = np.load(mouth_path) if os.path.exists(mouth_path) else None
