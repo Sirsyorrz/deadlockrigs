@@ -49,6 +49,8 @@ class Face:
         self.comp = comp
         balls = np.zeros(self.nw, bool)
         self.ball = {}
+        # painted eyes over real eyeballs (Shiv's): the lids work on the paint, the balls can still turn for the looks
+        self.hidden_ball = {}
         for s in 'LR':
             if h.ball is not None and h.ball[s].any():
                 m = np.zeros(self.nw, bool)
@@ -56,6 +58,8 @@ class Face:
                 # painted eyes with eyeballs hidden behind the skin (Shiv's): the balls stay still, the paint is the eye
                 if painted is None:
                     self.ball[s] = m
+                else:
+                    self.hidden_ball[s] = m
                 balls |= m
         self.balls = balls
         sizes = np.bincount(comp).astype(float)
@@ -492,13 +496,17 @@ class Face:
             # blank eyes with nothing to look with (Rem's)
             return out
         for s, sx in (('L', 1), ('R', -1)):
-            if self.is_painted(s):
+            if self.is_painted(s) and not (cfg.get('balls') and s in self.hidden_ball):
                 out.update(self.painted_look(s, cfg))
                 continue
-            if s not in self.ball:
+            if self.is_painted(s):
+                ball = self.hidden_ball[s]
+                c, r = sphere_fit(self.p[ball])
+            elif s in self.ball:
+                ball = self.ball[s]
+                c, r = self.eye_c[s]
+            else:
                 continue
-            ball = self.ball[s]
-            c, r = self.eye_c[s]
             q = self.p[ball]
             g = np.array(cfg.get('gaze', [0, -1, 0]), float)
             g = (mirror_point(g) if s == 'R' else g) / np.linalg.norm(g)
@@ -519,19 +527,21 @@ class Face:
                 out[key + name] = d
                 mid = np.zeros((self.nw, 3))
                 mid[ball] = turn(q, pitch / 2, yaw / 2) - q - d[ball] / 2
-                out[key + name + '_mid'] = mid
+                # small looks (Shiv's) are near linear: correctives under test_rig's floor would only be noise
+                if np.abs(mid).max() > 5e-5:
+                    out[key + name + '_mid'] = mid
             for up in ('eyeLookUp', 'eyeLookDown'):
                 for across in ('eyeLookOut', 'eyeLookIn'):
                     d = np.zeros((self.nw, 3))
                     d[ball] = (turn(q, looks[up][0], looks[across][1]) - q
                                - out[up + name][ball] - out[across + name][ball])
-                    out[f'{up}{name}_{across}{name}'] = d
+                    if np.abs(d).max() > 5e-4:
+                        out[f'{up}{name}_{across}{name}'] = d
             if cfg.get('iris', True):
-                out.update(self.iris(s, g, c))
+                out.update(self.iris(ball, s, g, c))
         return out
 
-    def iris(self, s, pole, c, inner=20, outer=40):
-        ball = self.ball[s]
+    def iris(self, ball, s, pole, c, inner=20, outer=40):
         d = self.p[ball] - c
         rho = np.linalg.norm(d, axis=1)
         u = d / rho[:, None]

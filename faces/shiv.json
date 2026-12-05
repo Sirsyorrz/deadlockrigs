@@ -1,5 +1,5 @@
 {
- "eyes": {"slide": [0.3, 0.3]},
+ "eyes": {"balls": true, "out": 11, "in": 14, "up": 8, "down": 10},
  "regions": {
   "seam": {"all": [{"not": {"ramp": [0.4, 0.75], "of": {"bone": "head"}}}, {"not": "pocket"}, {"piece": "skin"}]},
   "lower_teeth": {"pieces_near": {"box": [-5.5, -136.7, 22.9], "size": [3, 3, 3], "soft": 0.2}},
