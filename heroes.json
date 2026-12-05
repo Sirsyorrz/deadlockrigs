@@ -1472,7 +1472,8 @@
     0.039,
     -0.086,
     2.155
-   ]
+   ],
+   "builder": "handkeys.py"
   },
   "extra_models": {
    "Crow": {
