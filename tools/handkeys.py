@@ -675,6 +675,10 @@ class Face:
         up, _ = cast([[o[0], y, top] for y in ys], [0, 0, 1])
         assert np.isfinite(down).all() and np.isfinite(up).all(), 'tongue runs out of the mouth: move tip/root'
         floor, ceil = top - down, np.minimum(top + up, top)
+        # the tip's ray can drop through the slit between the lips (Paige, Pocket): its cap vertex then hung down
+        # to the chin as a spike
+        if floor[0] < floor[1] - 0.005:
+            floor[0], ceil[0] = floor[1], ceil[1]
         side, _ = cast([[o[0], y, (f + c) / 2] for y, f, c in zip(ys, floor, ceil)], [1, 0, 0])
         u = np.linspace(0, 1, n_len)
         prof = tongue_profile(u)
