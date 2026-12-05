@@ -1412,7 +1412,7 @@ if HAS_FACE:
         facerig.pose(FACERIG, arm, head_ob, widget, SCALE)
     arm['face_scale'] = FS
     arm['face_mesh'] = head_ob.name
-    arm['face_morphs'] = hero.face.get('builder') == 'morphs.py'
+    arm['face_morphs'] = hero.face.get('builder') == 'morphs.py' or bool(FC.get('game_morphs'))
 
 # IK
 

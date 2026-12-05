@@ -72,6 +72,8 @@ class Face:
             m = np.zeros(self.nw, bool)
             m[h.weld[h.vmat == i]] = True
             self.mats[str(name)] = m
+        self.morphs = {k[len('morph_'):]: v for k, v in arrays.items() if k.startswith('morph_')}
+        self.used_morphs = False
         self.bag_side = np.zeros(self.nw, np.int8)
         if 'bag_side' in arrays:
             self.bag_side[h.weld] = arrays['bag_side']
@@ -274,6 +276,16 @@ class Face:
         if 'bone' in r:
             names = r['bone'] if isinstance(r['bone'], list) else [r['bone']]
             return np.clip(sum(self.weights.get(sub(b, side), 0) for b in names) * np.ones(self.nw), 0, 1)
+        if 'morph' in r:
+            # how much of a rigid turn the game morph gives each vertex (Rem's jawOpen as the jaw's weight)
+            d = np.zeros((self.nw, 3))
+            m = self.morphs[sub(r['morph'], side)]
+            d[self.h.weld[:len(m)]] = m
+            c = self.point(r['about'], side, mirror)
+            axis = self.vec(r['axis'], mirror, axis=True)
+            turn = rot_axis(p, c, axis, np.full(self.nw, np.radians(r['deg']))) - p
+            n2 = (turn ** 2).sum(1)
+            return np.clip(np.where(n2 > 1e-10, (d * turn).sum(1) / np.maximum(n2, 1e-10), 0), 0, 1)
         if 'sphere' in r:
             c = self.point(r['sphere'], side, mirror)
             d = np.linalg.norm(p - c, axis=1) * 1000
@@ -359,6 +371,8 @@ class Face:
             # "mid": how far in the borrowed key is at half of this one (a jaw that opens ahead of the tongue)
             tt = o['mid'] if t == 0.5 and 'mid' in o else t
             return self.key(sub(o['key'], side), tt) * o.get('times', 1.0)
+        if 'morph' in o:
+            return self.morph(o, side, mirror, t)
         kind = next(k for k in ('move', 'turn', 'scale', 'push', 'lid') if k in o)
         w = self.region(o[kind], side, mirror)
         if not o.get('balls'):
@@ -404,6 +418,21 @@ class Face:
             out = rot_axis(p, c, m, np.radians(gap * o['close'] * sign) * t * w) - p
         elif kind == 'push':
             out = self.h.wnrm * (w * o['by'] / 1000 * t)[:, None]
+        return out
+
+    def morph(self, o, side, mirror, t):
+        """The game's own morph (dump.py's morph_<name>), eyeballs included; at half the key, the morph's own
+        in-between if "half" names one."""
+        self.used_morphs = True
+        if 'half' in o and t == 0.5:
+            d = self.morphs[sub(o['half'], side)]
+        else:
+            d = self.morphs[sub(o['morph'], side)] * t
+        out = np.zeros((self.nw, 3))
+        out[self.h.weld[:len(d)]] = d
+        out *= o.get('times', 1.0)
+        if 'mask' in o:
+            out *= self.region(o['mask'], side, mirror)[:, None]
         return out
 
     def painted_lid(self, s, o, w, t):
@@ -457,6 +486,9 @@ class Face:
 
     def eye_keys(self, cfg):
         out = {}
+        if cfg is False:
+            # blank eyes with nothing to look with (Rem's)
+            return out
         for s, sx in (('L', 1), ('R', -1)):
             if self.is_painted(s):
                 out.update(self.painted_look(s, cfg))
@@ -695,6 +727,9 @@ class Face:
             fj['eye_spacing'] = c['eye_spacing'] / 1000
         fj['face_box'] = [round(float(x), 4) for x in self.point(c['face_box'], None, False)]
         fj['scale'] = c.get('scale', 1.0)
+        if self.used_morphs:
+            # the game's morphs move far more than hand-made keys (Rem's blink 163 mm); test_rig allows for it
+            fj['game_morphs'] = True
         return fj
 
 

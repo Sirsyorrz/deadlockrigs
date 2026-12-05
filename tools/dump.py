@@ -171,6 +171,15 @@ if hero.face.get('gain'):
     extra['gain'] = np.array(json.dumps(hero.face['gain']))
 if hero.face.get('card_follow'):
     extra['card_follow'] = np.array(hero.face['card_follow'], float).reshape(-1, 3)
+# the game's own face morphs (Rem's), world-space offsets for handkeys' "morph" moves
+if me.shape_keys:
+    blocks = me.shape_keys.key_blocks
+    basis = np.empty(n * 3, np.float32)
+    blocks[0].data.foreach_get('co', basis)
+    for kb in blocks[1:]:
+        d = np.empty(n * 3, np.float32)
+        kb.data.foreach_get('co', d)
+        extra['morph_' + kb.name] = ((d - basis).reshape(-1, 3) @ mw[:3, :3].T).astype(np.float32)
 np.savez(os.path.join(hero.data, 'head.npz'), **extra, co=co, nrm=nrm.reshape(-1, 3), tris=tris, mats=mats, matnames=np.array([m.name for m in me.materials]),
          other=other, **{'bone_' + k: v for k, v in bones.items()}, **balls, **weights)
 print('dumped', n, len(tris), 'other', len(other))
