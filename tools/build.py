@@ -132,6 +132,22 @@ if hero.face:
         for p in me.polygons:
             if on[list(p.vertices)].all():
                 p.material_index = mi
+    # a game tongue skinned to tongue bones whose uvs spread over the whole skin atlas (Abrams: blue-grey with a pink
+    # spot): heroes.json face "tongue_mesh" names its mesh
+    tongue_ob = bpy.data.objects.get(hero.face.get('tongue_mesh', ''))
+    if tongue_ob is not None:
+        tm = tongue_ob.data
+        groups = {g.index for g in tongue_ob.vertex_groups if g.name.lower().startswith('tongue')}
+        on = [sum(g.weight for g in v.groups if g.group in groups) > 0.5 for v in tm.vertices]
+        mat = tongue_material()
+        tm.materials.append(mat)
+        mi = len(tm.materials) - 1
+        painted = 0
+        for p in tm.polygons:
+            if all(on[v] for v in p.vertices):
+                p.material_index = mi
+                painted += 1
+        print('tongue material on', tongue_ob.name, painted, 'faces')
     n = len(me.vertices)
     # game morphs and face bones come with the game's own skinning; only keys.py heads get the collar fix
     if hero.face.get('builder', 'keys.py') == 'keys.py':

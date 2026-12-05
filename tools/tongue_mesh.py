@@ -6,6 +6,10 @@ import numpy as np
 from mathutils import Matrix
 
 
+INTERIOR_COLOR = (0.09, 0.025, 0.03, 1)
+TONGUE_COLOR = (0.3, 0.05, 0.055, 1)
+
+
 def interior_material():
     """The dark mouth inside, shared by the bag faces build.py darkens and a generated bag."""
     mat = bpy.data.materials.get('mouth_interior')
@@ -13,10 +17,13 @@ def interior_material():
         mat = bpy.data.materials.new('mouth_interior')
         mat.use_nodes = True
         bsdf = mat.node_tree.nodes['Principled BSDF']
-        bsdf.inputs['Base Color'].default_value = (0.09, 0.025, 0.03, 1)
+        bsdf.inputs['Base Color'].default_value = INTERIOR_COLOR
+        mat.diffuse_color = INTERIOR_COLOR
         bsdf.inputs['Roughness'].default_value = 0.6
         # flat, shallow bags (Apollo) otherwise just mirror the sky
         bsdf.inputs['Specular IOR Level'].default_value = 0
+        # addon/riglight.py: no vmat means full rim light, which isn't multiplied by albedo and lit the mouth near white
+        mat['dlr_rim'] = 0.0
     return mat
 
 
@@ -24,11 +31,10 @@ def tongue_material():
     mat = bpy.data.materials.new('tongue')
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes['Principled BSDF']
-    # darkened by its own occlusion: in the mouth it otherwise catches the full sky and reads grey
-    ao = mat.node_tree.nodes.new('ShaderNodeAmbientOcclusion')
-    ao.inputs['Color'].default_value = (0.3, 0.05, 0.055, 1)
-    ao.inputs['Distance'].default_value = 0.03
-    mat.node_tree.links.new(ao.outputs['Color'], bsdf.inputs['Base Color'])
+    # a plain colour (it was an Ambient Occlusion node's): Solid view and the rig light read the same pink as EEVEE
+    bsdf.inputs['Base Color'].default_value = TONGUE_COLOR
+    mat.diffuse_color = TONGUE_COLOR
+    mat['dlr_rim'] = 0.0
     bsdf.inputs['Roughness'].default_value = 0.6
     # deep in the mouth there is nothing to reflect; full specular made it look grey
     bsdf.inputs['Specular IOR Level'].default_value = 0.08

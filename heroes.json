@@ -29,6 +29,7 @@
    "part": "abrams_face_model",
    "mesh": "abrams_face_model",
    "builder": "bonekeys.py",
+   "tongue_mesh": "abrams_model",
    "attach": [
     "cig_0"
    ],

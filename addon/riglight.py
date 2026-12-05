@@ -444,6 +444,9 @@ def npr_inputs(mat):
     no_rough_spec = float(bool((vmat.get('IntParams') or {}).get('F_NO_SPECULAR_AT_FULL_ROUGHNESS')))
     if '_vmat_g_ttintmaskrimlightmask' in str(textures.get('g_tTintMaskRimLightMask', '')):
         rim = float((vectors.get('TextureRimLightMask1') or (1.0,))[0])
+    if 'dlr_rim' in mat:
+        # the rig build's own materials without a vmat (tools/tongue_mesh.py: the mouth inside rimmed near white)
+        rim = float(mat['dlr_rim'])
     if '_vmat_g_tnprtransmissivecolor' in str(textures.get('g_tNprTransmissiveColor', '')):
         # the generated texture is sRGB (its reflectivity is the linearized constant)
         transmissive = tuple(srgb_to_linear(float(c)) for c in
