@@ -13,7 +13,7 @@ RIGDATA = os.path.join(ROOT, 'rigdata')
 FACES = os.path.join(ROOT, 'faces')
 # raised when a change to the rig build makes earlier rigs wrong, so they show as needing a rebuild. Changes to one
 # hero's own data (heroes.json entry, rigdata, face spec) are caught by rig_stamp's hash without a bump.
-RIG_BUILDER = 4
+RIG_BUILDER = 5
 
 
 def heroes():

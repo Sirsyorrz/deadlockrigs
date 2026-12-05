@@ -263,6 +263,53 @@ def carry_straps(hero, arm, head_ob, n_head):
         print('face bones carry', ob.name, len(moving), 'vertices')
 
 
+def mouth_props(hero):
+    """heroes.json face "ride" meshes skinned wholly to a bone of their own (Venator's cigar on cig, Infernus'
+    toothpick on toothpick_0): {bone: mesh name}. Pinned parts (Ivy's nose ring) are on a face bone already."""
+    out = {}
+    for part in hero.face.get('ride', []):
+        if part in hero.face.get('pin', {}):
+            continue
+        ob = bpy.data.objects.get(hero.rename.get(part, part))
+        if ob is None:
+            continue
+        names = {g.index: g.name for g in ob.vertex_groups}
+        owners = {names[e.group] for v in ob.data.vertices for e in v.groups if e.weight > 1e-3}
+        if len(owners) == 1 and owners != {hero.face.get('bone', 'head')}:
+            out[owners.pop()] = ob.name
+    return out
+
+
+def carry_props(arm, head_ob, n_head, props):
+    """A mouth prop's bone hangs off MCH-ride_<bone> (rig.py: unparented, its old parent's rest, so clip keys mean
+    the same), which an Armature constraint moves like the lip vertices the prop touches. Keeps the prop's own
+    weights, so clips keying its bone still move it."""
+    if not props:
+        return
+    head_world = world_co(head_ob, n_head)
+    deform = {b.name for b in arm.data.bones if b.use_deform}
+    groups = {g.index: g.name for g in head_ob.vertex_groups if g.name in deform}
+    for bone, part in props.items():
+        q = world_co(bpy.data.objects[part])
+        d = np.linalg.norm(head_world[:, None] - q[None], axis=2).min(1)
+        # same lip vertices build.py gives the prop the keys of
+        touch = np.where(d < max(d.min() + 0.002, 0.003))[0]
+        mean = {}
+        for i in touch:
+            for e in head_ob.data.vertices[int(i)].groups:
+                if e.group in groups:
+                    mean[groups[e.group]] = mean.get(groups[e.group], 0) + e.weight
+        total = sum(mean.values())
+        mean = {n: w / total for n, w in mean.items() if w / total > 1e-3}
+        total = sum(mean.values())
+        c = arm.pose.bones['MCH-ride_' + bone].constraints.new('ARMATURE')
+        c.name = 'Lips'
+        for n, w in sorted(mean.items(), key=lambda t: -t[1]):
+            t = c.targets.new()
+            t.target, t.subtarget, t.weight = arm, n, w / total
+        print('face bones carry', part, 'on', bone, len(touch), 'lip vertices', len(mean), 'bones')
+
+
 def weights(rig, head_ob):
     W = rig['weights']
     n = len(head_ob.data.vertices)

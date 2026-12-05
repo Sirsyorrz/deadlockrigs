@@ -592,6 +592,12 @@ if HAS_FACE:
     new_bone(FACE, FACE_BONE, FACE_BONE + UP * 0.03 * FS, FACE_HEAD, roll_to=FWD)
 if FACERIG:
     facerig.edit(FACERIG, eb, new_bone, head_ob, arm)
+MOUTH_PROPS = {n: ob for n, ob in (facerig.mouth_props(hero) if FACERIG else {}).items() if n in eb and eb[n].parent}
+for n in MOUTH_PROPS:
+    up = eb[n].parent
+    eb[n].use_connect = False
+    eb[n].parent = new_bone('MCH-ride_' + n, None, None, None, copy=up.name)
+    hpos['MCH-ride_' + n] = hpos[up.name].copy()
 mechparts.edit(MECH, new_bone)
 ROOT = 'root_motion' if 'root_motion' in eb else None
 # widget sizes and pole distances were tuned on Violet, whose head bone sits 2.094 m up. Without a head bone (the
@@ -1411,6 +1417,7 @@ if HAS_FACE:
     if FACERIG:
         facerig.pose(FACERIG, arm, head_ob, widget, SCALE)
         facerig.carry_straps(hero, arm, head_ob, head_ob.get('face_head_verts', len(head_ob.data.vertices)))
+        facerig.carry_props(arm, head_ob, head_ob.get('face_head_verts', len(head_ob.data.vertices)), MOUTH_PROPS)
     arm['face_scale'] = FS
     arm['face_mesh'] = head_ob.name
     arm['face_morphs'] = hero.face.get('builder') == 'morphs.py' or bool(FC.get('game_morphs'))
