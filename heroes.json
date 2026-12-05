@@ -1363,6 +1363,7 @@
   "face": {
    "part": "head",
    "mesh": "head",
+   "builder": "handkeys.py",
    "follow": {
     "doorman": [
      "head"
