@@ -1266,13 +1266,31 @@
     "bones": [
      "head"
     ],
-    "mesh": "chessmaster"
+    "mesh": "chessmaster",
+    "cards": {
+     "mats": [
+      "chessmaster_vc_hair"
+     ],
+     "box": [
+      [
+       -0.1,
+       -0.226,
+       2.228
+      ],
+      [
+       0.1,
+       -0.011,
+       2.453
+      ]
+     ]
+    }
    }
   },
   "face": {
    "part": "Head",
    "mesh": "Head",
-   "eyes": "chessmaster_eyes"
+   "eyes": "chessmaster_eyes",
+   "builder": "handkeys.py"
   },
   "extra_models": {
    "Hand": {
