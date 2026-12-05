@@ -792,7 +792,31 @@
   "face": {
    "part": "face",
    "mesh": "face",
-   "builder": "bonekeys.py"
+   "builder": "bonekeys.py",
+   "bone_gain": {
+    "browDown": 2.3,
+    "browInnerUp": 3,
+    "browOuterUp": 2.2,
+    "cheekSquint": 2.2,
+    "noseSneer": 2.5,
+    "mouthSmile": 1.8,
+    "mouthFrown": 2.3,
+    "mouthStretch": 2.5,
+    "mouthDimple": 1.8,
+    "mouthPress": 1.6,
+    "mouthUpperUp": 1.5,
+    "mouthLowerDown": 1.5,
+    "mouthRollUpper": 2,
+    "mouthRollLower": 1.8,
+    "mouthShrugUpper": 1.9,
+    "mouthShrugLower": 1.5,
+    "cheekPuff": 2.8,
+    "mouthPucker": 1.5,
+    "mouthFunnel": 1.6,
+    "mouthLeft": 1.4,
+    "mouthRight": 1.4,
+    "mouthClose": 1.3
+   }
   },
   "extra_models": {
    "Turret": {

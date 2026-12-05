@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from hero import from_argv  # noqa: E402
 
 REF_SPACING = 0.088
+TONGUE_DROOP = 20
 # lid pivot -> the lid bone it carries
 UPPER = ('lid_upper_inner', 'lid_upper_mid', 'lid_upper_outer')
 LOWER = ('lid_lower_inner', 'lid_lower_mid', 'lid_lower_outer')
@@ -127,8 +128,9 @@ class Face:
         self.lips_for_tongue = None
         self.tongue_lift = None
         self.tongue_reach = None
-        # heroes.json face "bone_gain" {key: x}: per-hero size of a key's bone moves (turns, lids, close and tongue
-        # keep theirs). Abrams' FACS skin weights spread each bone's pull thin, so his keys came out half size
+        # heroes.json face "bone_gain" {key: x}: per-hero size of a key's bone moves (turns, lids and tongue keep
+        # theirs; mouthClose scales how far the lips travel). Abrams' FACS skin weights spread each bone's pull thin,
+        # so his keys came out half size
         self.gains = hero.face.get('bone_gain', {})
         self.gain = 1.0
 
@@ -233,7 +235,7 @@ def apply(face, op, s, sx, half):
             face.move(f'mouth_corner_{x}', Vector((-sxx * 2, -1, 0)) * mm)
     elif kind == 'close':
         # with jawOpen, the lips meet: the lower lip rises back most of the way, the upper comes down a little
-        drop = jaw_drop(face)
+        drop = jaw_drop(face) * face.gain
         for b in [f'{n}_{x}' for n in LIPS_LOW for x in 'LR'] + ['lip_lower_mid']:
             face.move(b, Vector((0, 0, 0.8 * drop)))
         for b in [f'{n}_{x}' for n in LIPS_UP for x in 'LR'] + ['lip_upper_mid']:
@@ -295,6 +297,8 @@ def tongue_out(face):
         mid = (face.head('lip_upper_mid').z + lip.z) / 2 if face.has('lip_upper_mid') else lip.z
         face.tongue_lift = (mid - 0.002 * face.s - (pts[band, 2].min() + pts[band, 2].max()) / 2) if band.any() else 0.0
     face.move(chain[1], Vector((0, 0, face.tongue_lift)))
+    # the tip hangs a little, like the hand-made tongues' droop; straight, McGinnis' read as a rod from the side
+    face.turn(chain[-1], (1, 0, 0), TONGUE_DROOP)
 
 
 def vertex_weights(o, bones):
