@@ -1622,6 +1622,7 @@
    }
   },
   "face": {
+   "builder": "handkeys.py",
    "part": "Head",
    "mesh": "Head",
    "eyes": [
@@ -1636,44 +1637,11 @@
     2.5,
     0
    ],
-   "mirror_keys": true,
    "follow": {
     "hat": [
      "head"
     ]
-   },
-   "jaw_deg": 20,
-   "gain": {
-    "brow": 3.0,
-    "eyeWide": 3.0,
-    "eyeSquint": 2.0,
-    "cheek": 1.5,
-    "noseSneer": 2.0,
-    "mouthSmile": 1.4,
-    "mouthFrown": 2.0,
-    "mouthUpperUp": 1.5,
-    "mouthLowerDown": 2.0,
-    "mouthStretch": 1.5,
-    "browInnerUp": 1.5,
-    "browOuterUp": 2.0
-   },
-   "card_follow": [
-    [
-     -0.0009,
-     -0.2023,
-     2.4495
-    ],
-    [
-     -0.023,
-     -0.1956,
-     2.3294
-    ],
-    [
-     0.0213,
-     -0.1956,
-     2.3294
-    ]
-   ]
+   }
   },
   "extra_models": {
    "Ghost": {
