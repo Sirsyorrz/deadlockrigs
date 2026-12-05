@@ -1410,6 +1410,7 @@
   "face": {
    "part": "head",
    "mesh": "head",
+   "builder": "handkeys.py",
    "ride": [
     "cigar"
    ]
