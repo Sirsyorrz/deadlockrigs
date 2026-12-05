@@ -326,6 +326,8 @@ def _hold(lk, replay):
     lk.demo_paused = None
     lk.demo_hold(True)
     lk._hold_clock()
+    # a roaming spectator follows no hero, so photomode hides none (the bridge places the view, not this position)
+    lk.con.send('spec_setpos 0 0 0')
 
 
 def _pawn_models(lk):
