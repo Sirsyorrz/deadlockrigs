@@ -176,6 +176,10 @@ class FaceBones:
         """Every face bone's weights, and the game bones' left over: split off the root's family batch by batch,
         parents before children."""
         W = {k: v.copy() for k, v in self.game.items()}
+        # stray game weights (Lady Geist's right outer lid on eye_0_R, her eyeballs on head only) twitch in clips
+        for b in self.spec['rig'].get('to_head', []):
+            W['head'] = W['head'] + W[b]
+            W[b] = np.zeros_like(W[b])
         done = set()
         batches = []
         for n in self.order:

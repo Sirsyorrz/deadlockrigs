@@ -6,6 +6,8 @@
   "seam": {"all": [{"piece": "skin"}, {"not": {"ramp": [0.85, 1.0], "of": {"bone": "head"}}},
                    {"not": {"sphere": [37, -78, 44], "r": 30, "soft": 5}}, {"not": {"sphere": [-37, -78, 44], "r": 30, "soft": 5}}]},
   "lashes_{s}": {"pieces_near": {"box": [51.5, -92.4, 42.8], "size": [4, 4, 4], "soft": 0.2}},
+  "lashes": {"pieces_near": {"any": [{"box": [51.5, -92.4, 42.8], "size": [4, 4, 4], "soft": 0.2}, {"box": [-51.5, -92.4, 42.8], "size": [4, 4, 4], "soft": 0.2}]}},
+  "lid_margins": {"all": [{"piece": "skin"}, {"any": [{"sphere": "eye_L", "r": 24, "soft": 1}, {"sphere": "eye_R", "r": 24, "soft": 1}]}]},
   "brow_card_{s}": {"pieces_near": {"box": [39.3, -104.6, 70.9], "size": [4, 4, 4], "soft": 0.2}},
   "lower_teeth": {"pieces_near": {"box": [0.1, -86.3, -43.1], "size": [3, 3, 3], "soft": 0.2}},
   "tongue": {"pieces_near": {"box": [0.2, -68.7, -48.7], "size": [3, 3, 3], "soft": 0.2}},
@@ -15,6 +17,7 @@
   "upper_lip": {"geo": [0, -114, -29], "r": 10, "soft": 6},
   "lower_lip": {"geo": [0, -110, -45], "r": 7, "soft": 5},
   "upper_mouth": {"all": ["upper_skin", {"box": [0, -104, -32], "size": [38, 22, 10], "soft": 0.8}]},
+  "fwd_up": {"all": ["upper_skin", {"box": [0, -104, -34], "size": [38, 22, 14], "soft": 0.8}, {"half": [0, 0, -27], "n": [0, 0, -1], "soft": 18}]},
   "mouth": {"all": [{"piece": "skin"}, {"box": [0, -102, -41], "size": [40, 28, 22], "soft": 0.8}]},
   "upper_lock": {"any": [
    "upper_lip", "bag_up", {"sphere": [30.7, -90, -38], "r": 5, "soft": 4}, {"sphere": [-30.7, -90, -38], "r": 5, "soft": 4},
@@ -66,13 +69,15 @@
                     {"half": [0, 0, -9], "n": [0, 0, 1], "soft": 5}]}
  },
  "hold": "seam",
+ "ride": [{"region": "lashes", "on": "lid_margins", "near": 12, "smooth": 20}],
  "tongue_piece": "tongue",
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0, -20, 5], "axis": [1, 0, 0], "deg": 13}],
   "mouthClose": [{"turn": "jaw", "about": [0, -20, 5], "axis": [1, 0, 0], "deg": -6}],
-  "jawForward": [{"move": "jaw", "by": [0, -7, 0]}],
-  "jawLeft": [{"turn": "jaw", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": 4}],
-  "jawRight": [{"turn": "jaw", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": -4}],
+  "jawForward": [{"move": "jaw", "by": [0, -7, 0]}, {"move": "fwd_up", "by": [0, -5, 0]}],
+  "jawForward_jawOpen": [{"move": "fwd_up", "by": [0, 5, 0]}],
+  "jawLeft": [{"turn": "jaw", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": 4.6}],
+  "jawRight": [{"turn": "jaw", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0, -20, 5], "axis": [0, 0, 1], "deg": -4.6}],
   "eyeBlink{S}": [{"lid": "lid_up_{s}", "eye": "{s}", "close": 0.9, "cards": "skin"}, {"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.2, "part": "lower"}],
   "eyeWide{S}": [{"turn": "lid_up_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": -10}, {"turn": "lid_lo_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": 4}],
   "eyeSquint{S}": [{"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.3, "part": "lower"}, {"lid": "lid_up_{s}", "eye": "{s}", "close": 0.1, "cards": "skin"}, {"move": "cheek_{s}", "by": [0, 0, 4]}],
@@ -96,7 +101,7 @@
   "mouthRight": [{"turn": "mouth", "about": [0, -25, -39], "axis": [0, 0, 1], "deg": -5}],
   "mouthRollUpper": [{"turn": "roll_up", "about": [0, -104, -34], "axis": [1, 0, 0], "deg": 22}],
   "mouthRollLower": [{"turn": "roll_lo", "about": [0, -102, -43], "axis": [1, 0, 0], "deg": -20}],
-  "mouthShrugUpper": [{"move": "lip_up_mid", "by": [0, -2, 3]}],
+  "mouthShrugUpper": [{"turn": "roll_up", "about": [0, -109, -39.5], "axis": [1, 0, 0], "deg": -10}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0, -3, 4]}],
   "tongueOut": [{"key": "jawOpen", "times": 0.8, "mid": 0.9},
                 {"move": "tongue_tip", "by": [0, -32, 10]},
@@ -118,6 +123,7 @@
   "face_box": [0, -120, 300]
  },
  "rig": {
+  "to_head": ["eye_0_R"],
   "chains": {
    "nose_{i}": {"points": [[0, -110, 45], [0, -124, 18], [0, -132, 3]], "parent": "head", "blend": 11,
                 "mask": "nose", "size": 8}
