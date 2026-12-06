@@ -64,7 +64,10 @@
   "roll_lo": {"all": ["lower_skin", {"box": [0, -137.7, -46.2], "size": [19, 14, 8], "soft": 1.0},
                       {"not": {"sphere": [27.4, -124.3, -45.4], "r": 3, "soft": 9}}, {"not": {"sphere": [-27.4, -124.3, -45.4], "r": 3, "soft": 9}}]},
   "close_up": {"all": ["upper_skin", {"box": [0, -142, -31], "size": [38, 20, 8], "soft": 0.6}]},
+  "mc_jaw": {"smooth": 10, "of": "jaw"},
   "close_lo": {"all": ["jaw", {"sphere": [0, -138, -40], "r": 36, "soft": 24}]},
+  "seam_lo_{s}": {"all": [{"sphere": [30, -119, -41], "r": 4, "soft": 5}, {"any": ["bag_lo", {"all": [{"half": [30, -119, -41.1], "n": [-0.25, 0, -1], "soft": 1}, {"not": "bag_up"}]}]}]},
+  "seam_up_{s}": {"all": [{"sphere": [30, -119, -41], "r": 4, "soft": 5}, {"any": ["bag_up", {"all": [{"half": [30, -119, -41.1], "n": [0.25, 0, 1], "soft": 1}, {"not": "bag_lo"}]}]}]},
   "nose": {"all": [{"piece": "skin"}, "upper_skin", {"half": [0, -119.1, -9.2], "n": [0, -1, 0], "soft": 8},
                     {"box": [0, -141.9, 24.8], "size": [24, 40, 45], "soft": 0.3},
                     {"half": [0, -5, -5], "n": [0, 0, 1], "soft": 5}]}
@@ -74,7 +77,8 @@
             "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0, -25, 0], "axis": [1, 0, 0], "deg": 13}],
-  "mouthClose": [{"turn": "jaw", "about": [0, -25, 0], "axis": [1, 0, 0], "deg": -3}],
+  "mouthClose": [{"turn": "mc_jaw", "about": [0, -25, 0], "axis": [1, 0, 0], "deg": -3},
+                 {"move": "seam_lo_{s}", "by": [0, 0, 0.8], "sym": true}, {"move": "seam_up_{s}", "by": [0, 0, -0.4], "sym": true}],
   "jawForward": [{"move": "jaw", "by": [0, -7, 0]}],
   "jawLeft": [{"turn": "jaw", "about": [0, -25, 0], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -25, 0], "axis": [0, 0, 1], "deg": 4}],
   "jawRight": [{"turn": "jaw", "about": [0, -25, 0], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0, -25, 0], "axis": [0, 0, 1], "deg": -4}],
