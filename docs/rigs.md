@@ -69,7 +69,7 @@ Hero Rig > Expressions > **Lip Sync** makes the active rig's face talk:
 
 **Add Lip Sync** replaces the rig's lip sync (and its sound) from the first frame; **Insert at Current Frame** adds
 the line at the playhead, cutting a line it overlaps where the new one starts. The audio goes in the Video Sequencer
-(packed into the .blend) and the mouth is keyed on the rig's "Lip Sync" NLA track, over the body animation.
+(packed into the .blend; the add-on sets the Sequencer Scene in the editor's header to your scene if it was empty) and the mouth is keyed on the rig's "Lip Sync" NLA track, over the body animation.
 
 **Mouth Shapes** works out lips, jaw and tongue from the words with
 [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (downloaded once, about 90 MB, needs Allow Online

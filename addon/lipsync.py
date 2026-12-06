@@ -493,6 +493,14 @@ def key_rig(rig, name, keys, start, strength, tag):
     return strip
 
 
+def show_in_sequencer(scene):
+    """Blender 5's Video Sequencer shows the workspace's Sequencer Scene, not the active one, and it starts empty:
+    point the empty ones at this scene so the sound strips can be seen."""
+    for ws in bpy.data.workspaces:
+        if getattr(ws, 'sequencer_scene', scene) is None:
+            ws.sequencer_scene = scene
+
+
 def add_sound(scene, path, start, name, fps, pack, tag):
     """A sound strip on the first channel free over the line; packed when the file is our own extracted copy."""
     se = scene.sequence_editor or scene.sequence_editor_create()
@@ -502,6 +510,7 @@ def add_sound(scene, path, start, name, fps, pack, tag):
         channel += 1
     strip = se.strips.new_sound(name, path, channel, int(start))
     strip[TAG] = tag
+    show_in_sequencer(scene)
     if pack and not strip.sound.packed_file:
         strip.sound.pack()
     return strip
