@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Lip Sync: a hero's voice line or a conversation between heroes from the game, any audio file, or text alone,
-keyed onto the rigs' mouths on a 'Lip Sync' NLA track with the audio as sound strips. Mouth shapes come from Rhubarb
+"""Lip Sync: a hero's voice line or their side of a conversation from the game, any audio file, or text alone,
+keyed onto the rig's mouth on a 'Lip Sync' NLA track with the audio as sound strips. Mouth shapes come from Rhubarb
 Lip Sync (MIT, downloaded on first use) given the line's subtitle text; Jaw Only follows the loudness instead."""
 import concurrent.futures
 import hashlib
@@ -72,11 +72,6 @@ def hero_title(folder):
     return (plain or heroes)[0]['name'] if heroes else folder.replace('_', ' ').title()
 
 
-def rig_for(folder, scene):
-    return next((o for o in scene.objects if _is_rig(o) and FACE in o.pose.bones
-                 and codename(o['dlrig']) == folder), None)
-
-
 def display(text):
     # the panel check reads any "..." as Blender's cut mark
     return re.sub(r'\s*(\.\.\.|\u2026)\s*', ' ', text).strip()
@@ -107,11 +102,12 @@ class Convo:
         self.key = key
         self.parts = parts
         self.folders = list(dict.fromkeys(p.folder for p in parts))
-        self.search = ' '.join(p.search for p in parts)
+        names = ' '.join(hero_title(f) for f in self.folders)
+        self.search = f"conversation {names} {' '.join(p.search for p in parts)}".lower()
 
     def label(self, without=None):
         names = [hero_title(f) for f in self.folders if f != without] or [hero_title(without)]
-        return f"{', '.join(names)}: {self.parts[0].label()}"
+        return f"With {', '.join(names)}: {self.parts[0].label()}"
 
 
 def read_transcripts(pak):
@@ -165,6 +161,7 @@ class Index:
         self.lines = None
         self.convos = None
         self.by_key = {}
+        self._hero = {}
         self.error = ''
         self.loading = False
 
@@ -188,11 +185,19 @@ class Index:
             self.loading = False
         threading.Thread(target=work, daemon=True).start()
 
-    def find(self, source, query, folder):
+    def hero_items(self, folder):
+        """The conversations a hero is in (one entry each instead of their parts), their other spoken lines, then
+        the efforts and breaths."""
+        if folder not in self._hero:
+            convos = [c for c in self.convos if folder in c.folders]
+            parts = {ln.path for c in convos for ln in c.parts}
+            own = [ln for ln in self.lines if ln.folder == folder and ln.path not in parts]
+            self._hero[folder] = convos + [ln for ln in own if ln.text] + [ln for ln in own if not ln.text]
+        return self._hero[folder]
+
+    def find(self, query, folder):
         words = query.lower().split()
-        items = self.lines if source == 'GAME' else self.convos
-        if folder is not None:
-            items = [x for x in items if (x.folder == folder if source == 'GAME' else folder in x.folders)]
+        items = self.lines if folder is None else self.hero_items(folder)
         return [x for x in items if all(w in x.search for w in words)]
 
 
@@ -474,20 +479,23 @@ def gather(context):
         if not s.text.strip():
             raise RuntimeError('Type what is said')
         return [Part(display(s.text)[:40] or 'text', None, s.text.strip(), rig)]
-    picked = _index.by_key.get(s.line if s.source == 'GAME' else s.convo)
+    picked = _index.by_key.get(s.line)
     if picked is None:
-        raise RuntimeError('Pick a voice line' if s.source == 'GAME' else 'Pick a conversation')
-    if s.source == 'GAME':
+        raise RuntimeError('Pick a voice line')
+    if isinstance(picked, Line):
         path, modded = extract_line(_index.pak, picked)
         # a mod's replacement says something else than the game's subtitle
         return [Part(picked.name, path, '' if modded else picked.text, rig, pack=True, modded=modded)]
+    # the rig's own side of the conversation, at its place among the other hero's lines
+    folder = codename(rig['dlrig'])
     parts, t = [], 0.0
     for line in picked.parts:
         path, modded = extract_line(_index.pak, line)
-        part = Part(line.name, path, '' if modded else line.text, rig_for(line.folder, context.scene), t, True,
-                    modded)
-        parts.append(part)
-        t += part.length + GAP
+        if line.folder == folder:
+            parts.append(Part(line.name, path, '' if modded else line.text, rig, t, True, modded))
+        t += seconds(path) + GAP
+    if not parts:
+        raise RuntimeError(f"{hero_title(folder)} has no lines in this conversation")
     return parts
 
 
@@ -528,10 +536,7 @@ def apply(scene, parts, p):
             last = max(last, strip_end(add_sound(scene, pt.audio, at, pt.name, fps, pt.pack, tag)))
     # heard in step with the mouth, frames dropped if the viewport can't keep up
     scene.sync_mode = 'AUDIO_SYNC'
-    msg = f'{parts[0].name if len(parts) == 1 else "Conversation"}: frames {int(start)}-{round(last)}'
-    silent = list(dict.fromkeys(p['who'].get(pt.name, pt.name) for pt in parts if pt.rig is None))
-    if silent:
-        msg += f". Audio only for {', '.join(silent)} (no rig of theirs in the scene)"
+    msg = f"{p.get('title') or parts[0].name}: frames {int(start)}-{round(last)}"
     return msg
 
 
@@ -634,22 +639,26 @@ class DLR_OT_lipsync(bpy.types.Operator):
             return {'CANCELLED'}
         sc = context.scene
         fps = sc.render.fps / sc.render.fps_base
-        who = {}
-        if s.source == 'CONVO':
-            who = {ln.name: hero_title(ln.folder) for ln in _index.by_key[s.convo].parts}
+        picked = _index.by_key.get(s.line) if s.source == 'GAME' else None
+        title = ''
+        if isinstance(picked, Convo):
+            title = f"{hero_title(codename(rig_of(context)['dlrig']))}'s side of the conversation"
         _pending.clear()
         _pending.update(scene=sc.name, parts=parts, fps=fps, mode=self.mode, method=s.method, extras=s.extras,
                         start=sc.frame_start if self.mode == 'REPLACE' else sc.frame_current, strength=s.strength,
-                        who=who)
+                        title=title)
         _result[:] = ['', False]
         if s.source == 'TEXT':
             if not os.path.exists(dictionary_path()):
                 return self.start_job(context, [])
             self.text_cues(parts)
-            self.report({'INFO'}, apply(sc, parts, _pending))
+            if not any(shape != 'X' for pt in parts for _s, _e, shape in pt.cues):
+                self.report({'ERROR'}, 'No words to say in the text')
+                return {'CANCELLED'}
+            _result[:] = [apply(sc, parts, _pending), False]
             return {'FINISHED'}
         if s.method == 'JAW':
-            self.report({'INFO'}, apply(sc, parts, _pending))
+            _result[:] = [apply(sc, parts, _pending), False]
             return {'FINISHED'}
         try:
             todo = [(pt, to_wav(pt.audio, pt.name)) for pt in parts]
@@ -760,11 +769,7 @@ class DLR_PG_lipsync_item(bpy.types.PropertyGroup):
 
 
 def select(context, key):
-    s = settings(context)
-    if s.source == 'GAME':
-        s.line = key
-    else:
-        s.convo = key
+    settings(context).line = key
     wm = context.window_manager
     i = next((n for n, it in enumerate(wm.dlr_lipsync_items) if it.key == key), -1)
     if wm.dlr_lipsync_index != i:
@@ -783,20 +788,20 @@ def refill(context, force=False):
     """Puts the lines (or conversations) the search finds into the list, when the search, source or hero changed."""
     s = settings(context)
     rig = rig_of(context)
-    if s.source not in ('GAME', 'CONVO') or _index.lines is None or rig is None:
+    if s.source != 'GAME' or _index.lines is None or rig is None:
         return
     folder = None if s.all_heroes else codename(rig['dlrig'])
     key = (s.source, s.search, folder, id(_index.lines))
     if key == _filled[0] and not force:
         return
-    found = _index.find(s.source, s.search, folder)
+    found = _index.find(s.search, folder)
     wm = context.window_manager
     items = wm.dlr_lipsync_items
     items.clear()
     for x in found[:MAX_ROWS]:
         items.add().key = x.key if isinstance(x, Convo) else x.path
     _filled[:] = [key, len(found)]
-    picked = s.line if s.source == 'GAME' else s.convo
+    picked = s.line
     wm['dlr_lipsync_index'] = next((n for n, it in enumerate(items) if it.key == picked), -1)
 
 
@@ -847,8 +852,6 @@ class DLR_PG_lipsync(bpy.types.PropertyGroup):
     source: bpy.props.EnumProperty(
         name='Source', update=_search_changed,
         items=[('GAME', 'Voice Line', "One of the hero's lines from the game"),
-               ('CONVO', 'Conversation', 'A conversation between heroes from the game: each rig in the scene says '
-                                         'its own lines'),
                ('FILE', 'Audio File', 'Your own recording or any audio file'),
                ('TEXT', 'Text Only', 'Mouth shapes from typed text, no audio')])
     search: bpy.props.StringProperty(name='Search', update=_search_changed, options={'TEXTEDIT_UPDATE'},
@@ -857,7 +860,6 @@ class DLR_PG_lipsync(bpy.types.PropertyGroup):
                                        description="Lines of every hero, the announcers and shopkeepers, not only "
                                                    "this rig's hero")
     line: bpy.props.StringProperty()
-    convo: bpy.props.StringProperty()
     filepath: bpy.props.StringProperty(name='Audio', subtype='FILE_PATH')
     text: bpy.props.StringProperty(name='Text', description='What is said: for audio files it gives better mouth '
                                                             'shapes')
@@ -887,8 +889,8 @@ class DLR_PT_lipsync(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         s = settings(context)
-        layout.grid_flow(columns=2, even_columns=True, align=True).prop(s, 'source', expand=True)
-        if s.source in ('GAME', 'CONVO'):
+        layout.row().prop(s, 'source', expand=True)
+        if s.source == 'GAME':
             if not self.draw_list(context, layout, s):
                 return
         elif s.source == 'FILE':
@@ -930,24 +932,23 @@ class DLR_PT_lipsync(bpy.types.Panel):
         layout.prop(s, 'all_heroes')
         wm = context.window_manager
         if not wm.dlr_lipsync_items:
-            uitext.label(context, layout, 'No lines found' if s.source == 'GAME' else 'No conversations found',
-                         icon='INFO')
+            uitext.label(context, layout, 'No lines found', icon='INFO')
             return True
         layout.template_list('DLR_UL_lipsync', '', wm, 'dlr_lipsync_items', wm, 'dlr_lipsync_index', rows=6)
         if _filled[1] > MAX_ROWS:
             uitext.label(context, layout, f'The first {MAX_ROWS} of {_filled[1]}: search to find the rest',
                          icon='INFO')
-        picked = _index.by_key.get(s.line if s.source == 'GAME' else s.convo)
+        picked = _index.by_key.get(s.line)
         if isinstance(picked, Line) and picked.text:
             uitext.label(context, layout.box(), display(picked.text), boxed=1)
         elif isinstance(picked, Convo):
             box = layout.box()
             for line in picked.parts:
                 uitext.label(context, box, f'{hero_title(line.folder)}: {line.label()}', boxed=1)
-            missing = [hero_title(f) for f in picked.folders if rig_for(f, context.scene) is None]
-            if missing:
-                uitext.label(context, layout, f"Audio only for {', '.join(missing)}: no rig of theirs in the scene",
-                             icon='INFO')
+            me = hero_title(codename(rig_of(context)['dlrig']))
+            others = ', '.join(hero_title(f) for f in picked.folders if hero_title(f) != me)
+            uitext.label(context, layout, f"Keys {me}'s lines with pauses for {others}. For their side, pick this "
+                                          'conversation on their rig too', icon='INFO')
         return True
 
 

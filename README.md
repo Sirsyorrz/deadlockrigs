@@ -24,7 +24,7 @@ skeletons.
 
 Most heroes also get a face rig: on-face controls for the brows, eyelids, eyes, mouth and jaw, built on
 ARKit-style shape keys, with one-click expressions (smile, angry, surprised...) and lip sync from the heroes' own
-voice lines and conversations, your audio or plain text. A few heroes have a partial face or none; the [Rigs guide](docs/rigs.md#faces) lists them.
+voice lines and their side of conversations, your audio or plain text. A few heroes have a partial face or none; the [Rigs guide](docs/rigs.md#faces) lists them.
 
 **[Rigs guide](docs/rigs.md)**
 
