@@ -10,6 +10,7 @@ import os
 import sys
 
 import numpy as np
+from scipy.interpolate import LinearNDInterpolator
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
@@ -446,15 +447,29 @@ class Face:
     def painted_lid(self, s, o, w, t):
         """A painted lid squashes the patch across: upper close f takes its top edge f of the way to the bottom edge
         (the bottom edge stays), lower the other way, so upper 0.8 + lower 0.2 meet at 0.6 of the half height
-        below the middle as keys.py's blink. Fades out over 1..1.9 patch radii."""
+        below the middle as keys.py's blink. Fades out over "fade" (1..1.9) patch radii."""
         rv = self.painted[1]
         _, v = self.painted_uv(s, self.p)
         _, across = self.painted_axes(s)
-        fade = 1 - smoothstep(1.0, 1.9, self.painted_rho(s))
+        fade = 1 - smoothstep(*o.get('fade', (1.0, 1.9)), self.painted_rho(s))
         f = o['close']
         dv = -f * (v + rv) if o.get('part', 'upper') == 'upper' else f * (rv - v)
         dv = dv * fade * w * t
         return np.outer(dv, [across[0], 0, across[1]])
+
+    def painted_surface(self, s, out):
+        """Lid "surface": the key's moves in the patch's plane slide along the rest skin's depth. A squash straight
+        down in the front view stacks a socket sunk behind the brow (Haze's) into a lit shelf seen from below."""
+        rho = self.painted_rho(s)
+        u, v = self.painted_uv(s, self.p)
+        u2, v2 = self.painted_uv(s, self.p + out)
+        moved = np.abs(out[:, [0, 2]]).sum(1) > 0
+        if not moved.any():
+            return
+        src = rho < rho[moved].max() + 0.3
+        depth = LinearNDInterpolator(np.c_[u, v][src], self.p[src, 1])
+        dy = depth(u2[moved], v2[moved]) - depth(u[moved], v[moved])
+        out[moved, 1] = np.nan_to_num(dy)
 
     def key(self, name, t=1.0):
         """A key's offsets: the spec's ops for it (sided keys come from their {S} template)."""
@@ -464,17 +479,33 @@ class Face:
         else:
             tmpl = next((k for k in keys if '{S}' in k and any(sub(k, s) == name for s in 'LR')), None)
             if tmpl is None:
+                # a painted eye's look (linear), for combos that take it back: eyeBlink{S}_eyeLookUp{S}
+                for s in 'LR':
+                    if self.is_painted(s):
+                        looks = self.painted_look(s, self.spec.get('eyes', {}))
+                        if name in looks:
+                            return looks[name] * t
                 raise KeyError(f'unknown key {name!r}')
             side = next(s for s in 'LR' if sub(tmpl, s) == name)
             ops = keys[tmpl]
         out = np.zeros((self.nw, 3))
+        # painted lids with "surface" are summed apart, then slid along the skin together
+        lids = {}
         for o in ops:
             if side:
-                out += self.op(o, side, side == 'R', t)
+                d = self.op(o, side, side == 'R', t)
             elif o.get('sym'):
-                out += self.op(o, 'L', False, t) + self.op(o, 'R', True, t)
+                d = self.op(o, 'L', False, t) + self.op(o, 'R', True, t)
             else:
-                out += self.op(o, None, False, t)
+                d = self.op(o, None, False, t)
+            eye = sub(o['eye'], side) if 'lid' in o and o.get('surface') else None
+            if eye and self.is_painted(eye):
+                lids[eye] = lids.get(eye, 0) + d
+            else:
+                out += d
+        for eye, d in lids.items():
+            self.painted_surface(eye, d)
+            out += d
         return out
 
     def names(self):
