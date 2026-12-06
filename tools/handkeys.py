@@ -673,11 +673,17 @@ class Face:
         a = self.adj[idx][:, idx]
         deg = np.maximum(np.asarray(a.sum(1)).ravel(), 1)
         deg = deg.reshape((-1,) + (1,) * (next(iter(out.values())).ndim - 1))
+        # keys in "own" keep the piece's own moves on top of the skin's (Violet's visor lash card sits in front of
+        # her closed lid only with an extra push forward on blink)
+        own = {n2 for n in cfg.get('own', []) for s in 'LR' for n1 in (sub(n, s),) for n2 in (n1, n1 + '_mid')}
         for k in out:
             v = out[k][src].mean(1)
             for _ in range(cfg.get('smooth', 4)):
                 v = 0.5 * v + 0.5 * (a @ v) / deg
-            out[k][idx] += (v - out[k][idx]) * w[idx].reshape(deg.shape)
+            if k in own:
+                out[k][idx] += v * w[idx].reshape(deg.shape)
+            else:
+                out[k][idx] += (v - out[k][idx]) * w[idx].reshape(deg.shape)
 
     def bag_cap(self, at):
         """The skin's hole nearest at (mm): a bag open at the back shows the body behind it through an open mouth.
