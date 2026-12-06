@@ -52,6 +52,10 @@ S2V_ASSETS = {'linux-x64': 'linux-x64', 'linux-arm64': 'linux-arm64', 'win-x64':
 S2V_URL = os.environ.get('S2V_URL', 'https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/'
                          f'{S2V_VERSION}/cli-{{asset}}.zip')
 S2V_REPO = 'https://github.com/ValveResourceFormat/ValveResourceFormat'
+# Source2Viewer-CLI (.NET) aborts at startup without libicu, which some distros (NixOS) don't ship where it looks.
+# Invariant mode needs no ICU and writes byte-identical exports. Set here so every caller's subprocess inherits it.
+if sys.platform.startswith('linux'):
+    os.environ.setdefault('DOTNET_SYSTEM_GLOBALIZATION_INVARIANT', '1')
 
 DEFAULT_STEPS = ['extract', 'data', 'base', 'rig']
 DEV_STEPS = ['extract', 'data', 'base', 'anims', 'rig', 'test']
