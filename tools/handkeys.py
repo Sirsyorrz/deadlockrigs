@@ -716,9 +716,12 @@ class Face:
         bary = np.c_[1 - bv - bw, bv, bw]
         corners = tris_all[ti]
         follow = [k for k in keys if k in cfg['follow'] or (k.endswith('_mid') and k[:-4] in cfg['follow'])]
+        # "follow_share": a key that tips the floor's front down (Mo's jaw) carries the tongue only part way, so it
+        # still shows over the lower lip
+        share = cfg.get('follow_share', {})
         out = {k: np.zeros_like(co) for k in keys}
         for k in follow:
-            out[k] = (keys[k][corners] * bary[:, :, None]).sum(1)
+            out[k] = (keys[k][corners] * bary[:, :, None]).sum(1) * share.get(k.removesuffix('_mid'), 1)
 
         # out over the lower lip, as keys.py's: the front half slides out whole and rises to the lips, the back half
         # stretches

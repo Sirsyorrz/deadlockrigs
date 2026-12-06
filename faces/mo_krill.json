@@ -7,7 +7,7 @@
   "bag_up": {"bag": "upper"},
   "bag_lo": {"bag": "lower"},
   "upper_lip": {"geo": [0, -96.5, -39], "r": 6, "soft": 4},
-  "lower_lip": {"geo": [0, -99, -49.5], "r": 5, "soft": 4},
+  "lower_lip": {"geo": [0, -99, -49.5], "r": 14, "soft": 6},
   "upper_mouth": {"all": ["upper_skin", {"box": [0, -88, -40], "size": [28, 16, 8], "soft": 0.8}]},
   "mouth": {"all": [{"piece": "skin"}, {"box": [0, -88, -47], "size": [30, 20, 14], "soft": 0.8}]},
   "upper_lock": {"any": [
@@ -55,10 +55,12 @@
                     {"box": [0, -90, -2], "size": [16, 22, 22], "soft": 0.3},
                     {"half": [0, 0, -21], "n": [0, 0, 1], "soft": 4}]}
  },
- "tongue": {"tip": -80, "root": -56, "top": -47, "width": 20, "height": 6, "gap": 1.5, "lift": -46, "reach": 26, "droop": 4,
-            "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
+ "tongue": {"tip": -80, "root": -56, "top": -47, "width": 20, "height": 8, "gap": 1.5, "lift": -46, "reach": 26, "droop": 4,
+            "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"],
+            "follow_share": {"jawOpen": 0.7}},
  "keys": {
-  "jawOpen": [{"turn": "jaw", "about": [0, -10, -10], "axis": [1, 0, 0], "deg": 14}],
+  "jawOpen": [{"turn": "jaw", "about": [0, -10, -10], "axis": [1, 0, 0], "deg": 14},
+              {"move": "lip_lo_{s}", "by": [0, 0, -2], "sym": true}, {"move": "lip_up_{s}", "by": [0, 0, 1.5], "sym": true}],
   "mouthClose": [{"turn": "jaw", "about": [0, -10, -10], "axis": [1, 0, 0], "deg": -4}],
   "jawForward": [{"move": "jaw", "by": [0, -5, 0]}],
   "jawLeft": [{"turn": "jaw", "about": [0, -10, -10], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -10, -10], "axis": [0, 0, 1], "deg": 4}],
