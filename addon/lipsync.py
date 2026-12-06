@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Lip Sync: a hero's voice line from the game (or any audio file) as a sound strip, with the rig's mouth keyed to it
-on a 'Lip Sync' NLA track. Mouth shapes come from Rhubarb Lip Sync (MIT, downloaded on first use), given the line's
-subtitle text from the game's localization; Jaw Only follows the loudness instead."""
+"""Lip Sync: a hero's voice line or a conversation between heroes from the game, any audio file, or text alone,
+keyed onto the rigs' mouths on a 'Lip Sync' NLA track with the audio as sound strips. Mouth shapes come from Rhubarb
+Lip Sync (MIT, downloaded on first use) given the line's subtitle text; Jaw Only follows the loudness instead."""
+import concurrent.futures
 import hashlib
 import importlib
 import json
@@ -13,12 +14,13 @@ import sys
 import tempfile
 import threading
 import urllib.request
+import uuid
 import zipfile
 
 import aud
 import bpy
-import numpy as np
 
+from . import lipsync_cues as cues_mod
 from . import uitext
 
 RHUBARB_VERSION = '1.14.0'
@@ -32,31 +34,13 @@ RHUBARB_SHA256 = {
 
 FACE = 'FACE'
 TRACK = 'Lip Sync'
+TAG = 'dlr_lipsync'
 VO = 'sounds/vo/'
 TRANSCRIPTS = 'resource/localization/citadel_generated_vo/citadel_generated_vo_english.txt'
-PAGE = 6
-# seconds a mouth shape takes to blend into the next
-EASE = 0.06
-
-
-def both(name, v):
-    return {name + 'Left': v, name + 'Right': v}
-
-
-# Rhubarb's mouth shapes (A-F basic, G H X extended) as ARKit slider weights
-SHAPES = {
-    'X': {},
-    'A': {**both('mouthPress', 0.6), 'mouthRollUpper': 0.3, 'mouthRollLower': 0.3, 'mouthClose': 0.1},
-    'B': {'jawOpen': 0.08, **both('mouthStretch', 0.3), **both('mouthUpperUp', 0.15), **both('mouthLowerDown', 0.15)},
-    'C': {'jawOpen': 0.3, **both('mouthStretch', 0.2), **both('mouthLowerDown', 0.25), **both('mouthUpperUp', 0.1)},
-    'D': {'jawOpen': 0.55, **both('mouthLowerDown', 0.25)},
-    'E': {'jawOpen': 0.3, 'mouthFunnel': 0.5},
-    'F': {'jawOpen': 0.1, 'mouthPucker': 0.85},
-    'G': {'mouthRollLower': 0.7, **both('mouthUpperUp', 0.3), 'jawOpen': 0.05},
-    'H': {'jawOpen': 0.25, **both('mouthUpperUp', 0.15), 'tongueOut': 0.25},
-}
-CHANNELS = sorted({k for w in SHAPES.values() for k in w})
-JAW_OPEN = 0.55
+# list rows filled at most; more only after a narrower search
+MAX_ROWS = 2000
+# seconds between the lines of a conversation
+GAP = 0.35
 
 
 def _addon():
@@ -81,12 +65,24 @@ def codename(slug):
     return next((h.get('codename', slug) for h in _addon().heroes() if h['slug'] == slug), slug)
 
 
+def hero_title(folder):
+    """A voice folder (the hero's codename) as the hero's name."""
+    heroes = [h for h in _addon().heroes() if h.get('codename') == folder]
+    plain = [h for h in heroes if not h.get('form') and not h.get('npc')]
+    return (plain or heroes)[0]['name'] if heroes else folder.replace('_', ' ').title()
+
+
+def rig_for(folder, scene):
+    return next((o for o in scene.objects if _is_rig(o) and FACE in o.pose.bones
+                 and codename(o['dlrig']) == folder), None)
+
+
 def display(text):
     # the panel check reads any "..." as Blender's cut mark
     return re.sub(r'\s*(\.\.\.|\u2026)\s*', ' ', text).strip()
 
 
-# ---------------------------------------------------------------- the game's voice lines
+# ---------------------------------------------------------------- the game's voice lines and conversations
 
 class Line:
     __slots__ = ('path', 'name', 'folder', 'text', 'search')
@@ -102,6 +98,22 @@ class Line:
         return display(self.text) or self.name
 
 
+class Convo:
+    """A match-start conversation: <speaker>_match_start_<heroes>_convoNN_<part>, one file per part in the speaking
+    hero's folder."""
+    __slots__ = ('key', 'parts', 'folders', 'search')
+
+    def __init__(self, key, parts):
+        self.key = key
+        self.parts = parts
+        self.folders = list(dict.fromkeys(p.folder for p in parts))
+        self.search = ' '.join(p.search for p in parts)
+
+    def label(self, without=None):
+        names = [hero_title(f) for f in self.folders if f != without] or [hero_title(without)]
+        return f"{', '.join(names)}: {self.parts[0].label()}"
+
+
 def read_transcripts(pak):
     path = os.path.join(os.path.dirname(pak), *TRANSCRIPTS.split('/'))
     try:
@@ -113,8 +125,9 @@ def read_transcripts(pak):
 
 
 def build_index(pak):
-    """Every voice line in the game: the subtitle keys are sound event names, the file's name plus a suffix
-    (haze_ally_astro_bounce_pad_01_hero_3d is sounds/vo/haze/haze_ally_astro_bounce_pad_01.vsnd_c)."""
+    """Every voice line in the game, and the conversations whose every part is there. The subtitle keys are sound
+    event names, the file's name plus a suffix (haze_ally_astro_bounce_pad_01_hero_3d is
+    sounds/vo/haze/haze_ally_astro_bounce_pad_01.vsnd_c)."""
     mods = _addon().tools_module('mods')
     entries, _ = mods.listing(pak)
     files = {}
@@ -131,17 +144,29 @@ def build_index(pak):
                 break
             cut = key.rfind('_', 0, cut)
     # spoken lines before the efforts and breaths, which have no subtitle
-    return sorted((Line(p, text.get(n, '')) for n, p in files.items()), key=lambda ln: (not ln.text, ln.path))
+    lines = sorted((Line(p, text.get(n, '')) for n, p in files.items()), key=lambda ln: (not ln.text, ln.path))
+    groups = {}
+    for ln in lines:
+        rest = ln.name[len(ln.folder) + 1:] if ln.name.startswith(ln.folder + '_') else ln.name
+        m = re.fullmatch(r'(.*_convo\d+)_(\d+)', rest)
+        if m:
+            groups.setdefault(m.group(1), {}).setdefault(int(m.group(2)), ln)
+    convos = []
+    for key, parts in sorted(groups.items()):
+        # some conversations lost the other hero's lines (cut or not recorded): leave those out
+        if sorted(parts) == list(range(1, len(parts) + 1)) and len(parts) > 1:
+            convos.append(Convo(key, [parts[i] for i in sorted(parts)]))
+    return lines, convos
 
 
 class Index:
     def __init__(self):
         self.pak = None
         self.lines = None
+        self.convos = None
+        self.by_key = {}
         self.error = ''
         self.loading = False
-        self._query = None
-        self._found = []
 
     def ensure(self, context):
         if self.lines is not None or self.loading:
@@ -155,25 +180,20 @@ class Index:
 
         def work():
             try:
-                self.lines = build_index(pak)
-                self.pak = pak
+                lines, convos = build_index(pak)
+                self.by_key = {ln.path: ln for ln in lines} | {c.key: c for c in convos}
+                self.pak, self.lines, self.convos = pak, lines, convos
             except Exception as e:
                 self.error = f'Could not read the voice lines: {e}'
             self.loading = False
-            bpy.app.timers.register(_redraw)
         threading.Thread(target=work, daemon=True).start()
 
-    def find(self, query, folder):
-        key = (query, folder)
-        if key != self._query:
-            words = query.lower().split()
-            self._found = [ln for ln in self.lines if (folder is None or ln.folder == folder)
-                           and all(w in ln.search for w in words)]
-            self._query = key
-        return self._found
-
-    def get(self, path):
-        return next((ln for ln in self.lines or () if ln.path == path), None)
+    def find(self, source, query, folder):
+        words = query.lower().split()
+        items = self.lines if source == 'GAME' else self.convos
+        if folder is not None:
+            items = [x for x in items if (x.folder == folder if source == 'GAME' else folder in x.folders)]
+        return [x for x in items if all(w in x.search for w in words)]
 
 
 _index = Index()
@@ -209,6 +229,19 @@ def rhubarb_os():
 def rhubarb_exe():
     name = 'rhubarb.exe' if sys.platform == 'win32' else 'rhubarb'
     return os.path.join(_addon().user_dir('rhubarb'), RHUBARB_VERSION, name)
+
+
+def dictionary_path():
+    return os.path.join(os.path.dirname(rhubarb_exe()), 'res', 'sphinx', 'cmudict-en-us.dict')
+
+
+_dictionary = {}
+
+
+def dictionary():
+    if not _dictionary:
+        _dictionary.update(cues_mod.load_dictionary(dictionary_path()))
+    return _dictionary
 
 
 def fetch_rhubarb(job):
@@ -250,7 +283,8 @@ def fetch_rhubarb(job):
         os.unlink(tmp.name)
 
 
-def run_rhubarb(job, wav, text):
+def run_rhubarb(job, wav, text, slot):
+    """Rhubarb's mouth cues for one WAV; its progress goes in job.shares[slot]."""
     args = [rhubarb_exe(), '-f', 'json', '--extendedShapes', 'GHX', '--machineReadable']
     if text:
         dialog = wav[:-4] + '.txt'
@@ -259,11 +293,10 @@ def run_rhubarb(job, wav, text):
         args += ['-d', dialog]
     out = wav[:-4] + '.json'
     args += ['-o', out, wav]
-    job.status, job.progress = 'Finding the mouth shapes', 0.0
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                             encoding='utf-8', errors='replace',
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    job.proc = proc
+    job.procs.append(proc)
     errors = []
     for line in proc.stderr:
         try:
@@ -271,7 +304,8 @@ def run_rhubarb(job, wav, text):
         except ValueError:
             continue
         if msg.get('type') == 'progress':
-            job.progress = msg.get('value', 0.0)
+            job.shares[slot] = msg.get('value', 0.0)
+            job.progress = sum(job.shares) / len(job.shares)
         elif msg.get('type') == 'failure':
             errors.append(msg.get('reason', ''))
     proc.wait()
@@ -283,45 +317,32 @@ def run_rhubarb(job, wav, text):
         return [(c['start'], c['end'], c['value']) for c in json.load(f)['mouthCues']]
 
 
-# ---------------------------------------------------------------- audio and keys
+# ---------------------------------------------------------------- audio
 
-def to_wav(src):
+def work_path(name, ext):
+    d = os.path.join(_addon().user_dir('lipsync'), 'work')
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, name + ext)
+
+
+def to_wav(src, name):
     """16 kHz mono 16-bit WAV (what Rhubarb reads) of any file Blender's audio library can open."""
-    out = os.path.join(_addon().user_dir('lipsync'), 'work', os.path.splitext(os.path.basename(src))[0] + '.wav')
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    aud.Sound(src).rechannel(1).resample(16000, False).write(
-        out, 16000, aud.CHANNELS_MONO, aud.FORMAT_S16, aud.CONTAINER_WAV, aud.CODEC_PCM)
+    out = work_path(name, '.wav')
+    aud.Sound(src).rechannel(1).resample(cues_mod.RATE, False).write(
+        out, cues_mod.RATE, aud.CHANNELS_MONO, aud.FORMAT_S16, aud.CONTAINER_WAV, aud.CODEC_PCM)
     return out
 
 
-def loudness_keys(src, fps):
-    """jawOpen per frame from the audio's loudness, for lines without words (efforts, screams) or as a quick pass."""
-    rate = 16000
-    samples = aud.Sound(src).rechannel(1).resample(rate, False).data()[:, 0]
-    step = rate / fps
-    n = max(1, int(len(samples) / step) + 1)
-    rms = np.array([np.sqrt(np.mean(samples[int(i * step):int((i + 1) * step)] ** 2) if int(i * step) < len(samples)
-                            else 0.0) for i in range(n)])
-    peak = np.percentile(rms[rms > 0], 95) if np.any(rms > 0) else 1.0
-    level = np.clip(rms / max(peak, 1e-6), 0, 1)
-    # speech below ~10% of the loud parts is breath and room noise
-    level = np.clip((level - 0.1) / 0.9, 0, 1)
-    level = np.convolve(level, [0.25, 0.5, 0.25], mode='same')
-    return {'jawOpen': [(float(i), float(v) * JAW_OPEN) for i, v in enumerate(level)] + [(float(n), 0.0)]}
+def samples(src):
+    return aud.Sound(src).rechannel(1).resample(cues_mod.RATE, False).data()[:, 0]
 
 
-def cue_keys(cues, fps):
-    """Each shape reached at its cue's start and held until EASE before the next cue."""
-    keys = {ch: [] for ch in CHANNELS}
-    for start, end, shape in cues:
-        f0, f1 = start * fps, end * fps
-        ease = min(EASE * fps, (f1 - f0) / 2)
-        frames = [f0] + ([f1 - ease] if f1 - ease > f0 + 0.5 else [])
-        weights = SHAPES.get(shape, {})
-        for ch in CHANNELS:
-            keys[ch].extend((f, weights.get(ch, 0.0)) for f in frames)
-    return keys
+def seconds(src):
+    sound = aud.Sound(src)
+    return sound.length / sound.specs[0]
 
+
+# ---------------------------------------------------------------- strips
 
 def channelbag(action, slot):
     layer = action.layers[0] if action.layers else action.layers.new('Layer')
@@ -329,19 +350,64 @@ def channelbag(action, slot):
     return strip.channelbag(slot, ensure=True)
 
 
-def free_track(ad, first, last):
-    for track in ad.nla_tracks:
-        if track.name.startswith(TRACK) and all(s.frame_end <= first or s.frame_start >= last for s in track.strips):
-            return track
-    track = ad.nla_tracks.new()
-    track.name = TRACK
-    return track
+def lip_tracks(rig):
+    ad = rig.animation_data
+    return [t for t in ad.nla_tracks if t.name.startswith(TRACK)] if ad else []
 
 
-def key_rig(rig, name, keys, start, strength):
-    """The keys as an action on the rig's Lip Sync NLA track from frame `start`: it only holds the mouth sliders, so
-    it plays over the body animation and can be moved or muted as a whole."""
+def sound_strips(scene, tag):
+    se = scene.sequence_editor
+    return [s for s in se.strips_all if s.get(TAG) == tag] if se and tag else []
+
+
+def strip_end(s):
+    return s.right_handle if hasattr(s, 'right_handle') else s.frame_final_end
+
+
+def set_strip_end(s, frame):
+    if hasattr(s, 'right_handle'):
+        s.right_handle = int(frame)
+    else:
+        s.frame_final_end = int(frame)
+
+
+def strip_start(s):
+    return s.left_handle if hasattr(s, 'left_handle') else s.frame_final_start
+
+
+def remove_strip(scene, track, strip):
+    act, tag = strip.action, strip.action.get(TAG) if strip.action else None
+    track.strips.remove(strip)
+    if act is not None and act.users == 0:
+        bpy.data.actions.remove(act)
+    for s in sound_strips(scene, tag):
+        scene.sequence_editor.strips.remove(s)
+
+
+def clear_lipsync(scene, rig, first=None, last=None):
+    """Removes the rig's lip sync and its sound: all of it, or what overlaps first..last (a line that starts before
+    first is cut there, with its sound)."""
+    for track in lip_tracks(rig):
+        for strip in list(track.strips):
+            if first is not None and (strip.frame_end <= first or strip.frame_start >= last):
+                continue
+            if first is not None and strip.frame_start < first:
+                cut = first - strip.frame_start
+                strip.action_frame_end = strip.action_frame_start + cut / strip.scale
+                tag = strip.action.get(TAG) if strip.action else None
+                for s in sound_strips(scene, tag):
+                    set_strip_end(s, first)
+                continue
+            remove_strip(scene, track, strip)
+        if not track.strips:
+            rig.animation_data.nla_tracks.remove(track)
+
+
+def key_rig(rig, name, keys, start, strength, tag):
+    """The keys as an action on the rig's Lip Sync NLA track from frame `start`. It only holds the face sliders it
+    animates, so it plays over the body animation and can be moved or muted as a whole."""
     act = bpy.data.actions.new(f'Lip Sync {name}')
+    act[TAG] = tag
     slot = act.slots.new('OBJECT', rig.name)
     cb = channelbag(act, slot)
     group = cb.groups.new('Lip Sync')
@@ -355,9 +421,11 @@ def key_rig(rig, name, keys, start, strength):
         for kp in fc.keyframe_points:
             kp.handle_left_type = kp.handle_right_type = 'AUTO_CLAMPED'
         fc.update()
-    first, last = act.frame_range
     ad = rig.animation_data or rig.animation_data_create()
-    track = free_track(ad, start + first, start + last)
+    track = next(iter(lip_tracks(rig)), None)
+    if track is None:
+        track = ad.nla_tracks.new()
+        track.name = TRACK
     strip = track.strips.new(act.name, int(start), act)
     strip.action_slot = slot
     strip.blend_type = 'REPLACE'
@@ -366,50 +434,147 @@ def key_rig(rig, name, keys, start, strength):
     return strip
 
 
-def add_sound(scene, path, start, name, fps, pack):
+def add_sound(scene, path, start, name, fps, pack, tag):
     """A sound strip on the first channel free over the line; packed when the file is our own extracted copy."""
     se = scene.sequence_editor or scene.sequence_editor_create()
-    sound = aud.Sound(path)
-    end = start + sound.length / sound.specs[0] * fps + 1
+    end = start + seconds(path) * fps + 1
     channel = 1
-    while any(s.channel == channel and not (s.frame_final_end <= start or s.frame_final_start >= end)
-              for s in se.strips_all):
+    while any(s.channel == channel and not (strip_end(s) <= start or strip_start(s) >= end) for s in se.strips_all):
         channel += 1
     strip = se.strips.new_sound(name, path, channel, int(start))
+    strip[TAG] = tag
     if pack and not strip.sound.packed_file:
         strip.sound.pack()
     return strip
 
 
+# ---------------------------------------------------------------- what gets said
+
+class Part:
+    """One stretch of speech: its audio (None for text only), what is said, the rig that says it (None: audio only)
+    and where it starts, in seconds from the first part."""
+
+    def __init__(self, name, audio, text, rig, offset=0.0, pack=False, modded=False):
+        self.name, self.audio, self.text, self.rig = name, audio, text, rig
+        self.offset, self.pack, self.modded = offset, pack, modded
+        self.cues = None
+        self.length = seconds(audio) if audio else 0.0
+
+
+def gather(context):
+    """The Parts Add Lip Sync would use, or raises with what's missing."""
+    s = settings(context)
+    rig = rig_of(context)
+    if s.source == 'FILE':
+        path = bpy.path.abspath(s.filepath)
+        if not s.filepath or not os.path.isfile(path):
+            raise RuntimeError('Pick an audio file')
+        return [Part(os.path.splitext(os.path.basename(path))[0], path, s.text.strip(), rig)]
+    if s.source == 'TEXT':
+        if not s.text.strip():
+            raise RuntimeError('Type what is said')
+        return [Part(display(s.text)[:40] or 'text', None, s.text.strip(), rig)]
+    picked = _index.by_key.get(s.line if s.source == 'GAME' else s.convo)
+    if picked is None:
+        raise RuntimeError('Pick a voice line' if s.source == 'GAME' else 'Pick a conversation')
+    if s.source == 'GAME':
+        path, modded = extract_line(_index.pak, picked)
+        # a mod's replacement says something else than the game's subtitle
+        return [Part(picked.name, path, '' if modded else picked.text, rig, pack=True, modded=modded)]
+    parts, t = [], 0.0
+    for line in picked.parts:
+        path, modded = extract_line(_index.pak, line)
+        part = Part(line.name, path, '' if modded else line.text, rig_for(line.folder, context.scene), t, True,
+                    modded)
+        parts.append(part)
+        t += part.length + GAP
+    return parts
+
+
+def part_keys(part, fps, method, extras):
+    level = cues_mod.levels(samples(part.audio), fps) if part.audio else None
+    if method == 'JAW' and level is not None:
+        keys = cues_mod.jaw_keys(level)
+    else:
+        keys = cues_mod.mouth_keys(part.cues, fps, level)
+    if extras:
+        accents = []
+        if part.audio is None:
+            accents = part.accents
+        length = part.length or part.cues[-1][1]
+        keys.update(cues_mod.extra_keys(length, fps, part.name, level if part.audio else None, accents))
+    return keys
+
+
+def apply(scene, parts, p):
+    """Keys and sound strips for every part from frame p['start'], after clearing what the new lines replace."""
+    fps, start = p['fps'], p['start']
+    total = max(pt.offset + (pt.length or (pt.cues[-1][1] if pt.cues else 0)) for pt in parts)
+    rigs = {pt.rig.name: pt.rig for pt in parts if pt.rig is not None}
+    for rig in rigs.values():
+        if p['mode'] == 'INSERT':
+            clear_lipsync(scene, rig, start, start + total * fps + 1)
+        else:
+            clear_lipsync(scene, rig)
+    tag = uuid.uuid4().hex[:12]
+    last = start
+    for pt in parts:
+        at = start + round(pt.offset * fps)
+        if pt.rig is not None:
+            strip = key_rig(pt.rig, pt.name, part_keys(pt, fps, p['method'], p['extras']), at, p['strength'], tag)
+            last = max(last, strip.frame_end)
+            pt.rig.update_tag()
+        if pt.audio:
+            last = max(last, strip_end(add_sound(scene, pt.audio, at, pt.name, fps, pt.pack, tag)))
+    # heard in step with the mouth, frames dropped if the viewport can't keep up
+    scene.sync_mode = 'AUDIO_SYNC'
+    msg = f'{parts[0].name if len(parts) == 1 else "Conversation"}: frames {int(start)}-{round(last)}'
+    silent = list(dict.fromkeys(p['who'].get(pt.name, pt.name) for pt in parts if pt.rig is None))
+    if silent:
+        msg += f". Audio only for {', '.join(silent)} (no rig of theirs in the scene)"
+    return msg
+
+
 # ---------------------------------------------------------------- the job
 
 class Job:
-    def __init__(self):
+    def __init__(self, todo):
+        self.todo = todo
         self.status = 'Starting'
         self.progress = 0.0
         self.error = ''
-        self.cues = None
         self.done = False
         self.cancelled = False
-        self.proc = None
+        self.procs = []
+        self.shares = []
 
-    def run(self, wav, text):
+    def run(self):
         try:
             if not os.path.exists(rhubarb_exe()):
                 fetch_rhubarb(self)
-            self.cues = run_rhubarb(self, wav, text)
+            self.status, self.progress = 'Finding the mouth shapes', 0.0
+            n = len(self.todo)
+            # a conversation's lines side by side: each Rhubarb is mostly one thread
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, n or 1)) as pool:
+                self.shares = [0.0] * n
+                runs = [pool.submit(run_rhubarb, self, wav, part.text, i) for i, (part, wav) in enumerate(self.todo)]
+                for (part, _wav), run in zip(self.todo, runs):
+                    part.cues = run.result()
         except Exception as e:
             self.error = str(e)
         self.done = True
 
     def cancel(self):
         self.cancelled = True
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
 
 
 _job = None
 _pending = {}
+# the last background run's message for the panel: a timer has no operator to report through
+_result = ['', False]
 
 
 def _tick():
@@ -421,28 +586,17 @@ def _tick():
         return 0.2
     job, _job = _job, None
     p = _pending
-    rig = bpy.data.objects.get(p['rig'])
     scene = bpy.data.scenes.get(p['scene'])
     if job.error:
         _result[:] = [job.error, True]
-    elif rig is not None and scene is not None:
-        _result[:] = [finish(scene, rig, cue_keys(job.cues, p['fps']), p), False]
+    elif scene is not None:
+        try:
+            _result[:] = [apply(scene, p['parts'], p), False]
+        except Exception as e:
+            _result[:] = [f'Could not key the lip sync: {e}', True]
     print('[Deadlock Rigs] lip sync:', _result[0])
     _redraw()
     return None
-
-
-# the last background run's message for the panel: a timer has no operator to report through
-_result = ['', False]
-
-
-def finish(scene, rig, keys, p):
-    strip = key_rig(rig, p['name'], keys, p['start'], p['strength'])
-    add_sound(scene, p['audio'], p['start'], p['name'], p['fps'], p['pack'])
-    # heard in step with the mouth, frames dropped if the viewport can't keep up
-    scene.sync_mode = 'AUDIO_SYNC'
-    rig.update_tag()
-    return f"{p['name']}: frames {int(strip.frame_start)}-{round(strip.frame_end)}"
 
 
 # ---------------------------------------------------------------- operators
@@ -451,28 +605,20 @@ def settings(context):
     return context.scene.dlr_lipsync
 
 
-def selected_source(context):
-    """(audio path, text, name, pack, modded) of what Add Lip Sync would use, or raises with what's missing."""
-    s = settings(context)
-    if s.source == 'FILE':
-        path = bpy.path.abspath(s.filepath)
-        if not s.filepath or not os.path.isfile(path):
-            raise RuntimeError('Pick an audio file')
-        return path, s.text.strip(), os.path.splitext(os.path.basename(path))[0], False, False
-    line = _index.get(s.line)
-    if line is None:
-        raise RuntimeError('Pick a voice line')
-    path, modded = extract_line(_index.pak, line)
-    # a mod's replacement says something else than the game's subtitle
-    return path, '' if modded else line.text, line.name, True, modded
-
-
 class DLR_OT_lipsync(bpy.types.Operator):
     bl_idname = 'dlr.lipsync'
     bl_label = 'Add Lip Sync'
-    bl_description = ("Add the audio as a sound strip at the current frame and key the rig's mouth to it on its "
-                      'Lip Sync NLA track')
     bl_options = {'REGISTER', 'UNDO'}
+    mode: bpy.props.EnumProperty(items=[
+        ('REPLACE', 'Add Lip Sync', 'Replace the lip sync of the rigs that speak with this, from the first frame'),
+        ('INSERT', 'Insert at Current Frame', 'Add this at the current frame; lines it overlaps are cut or removed')])
+
+    @classmethod
+    def description(cls, context, props):
+        return {'REPLACE': 'Replace the lip sync (and its sound) of the rigs that speak with this one, from the '
+                           "scene's first frame",
+                'INSERT': 'Add this at the current frame, keeping the other lip sync: a line it overlaps is cut '
+                          'where this one starts, lines inside it are removed'}[props.mode]
 
     @classmethod
     def poll(cls, context):
@@ -480,36 +626,75 @@ class DLR_OT_lipsync(bpy.types.Operator):
 
     def execute(self, context):
         global _job
-        rig = rig_of(context)
         s = settings(context)
         try:
-            audio, text, name, pack, modded = selected_source(context)
+            parts = gather(context)
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
-        fps = context.scene.render.fps / context.scene.render.fps_base
+        sc = context.scene
+        fps = sc.render.fps / sc.render.fps_base
+        who = {}
+        if s.source == 'CONVO':
+            who = {ln.name: hero_title(ln.folder) for ln in _index.by_key[s.convo].parts}
         _pending.clear()
-        _pending.update(rig=rig.name, scene=context.scene.name, name=name, audio=audio, pack=pack, fps=fps,
-                        start=context.scene.frame_current, strength=s.strength)
+        _pending.update(scene=sc.name, parts=parts, fps=fps, mode=self.mode, method=s.method, extras=s.extras,
+                        start=sc.frame_start if self.mode == 'REPLACE' else sc.frame_current, strength=s.strength,
+                        who=who)
         _result[:] = ['', False]
-        if s.method == 'JAW':
-            self.report({'INFO'}, finish(context.scene, rig, loudness_keys(audio, fps), _pending))
+        if s.source == 'TEXT':
+            if not os.path.exists(dictionary_path()):
+                return self.start_job(context, [])
+            self.text_cues(parts)
+            self.report({'INFO'}, apply(sc, parts, _pending))
             return {'FINISHED'}
+        if s.method == 'JAW':
+            self.report({'INFO'}, apply(sc, parts, _pending))
+            return {'FINISHED'}
+        try:
+            todo = [(pt, to_wav(pt.audio, pt.name)) for pt in parts]
+        except Exception as e:
+            self.report({'ERROR'}, f'Could not read the audio: {e}')
+            return {'CANCELLED'}
+        if any(pt.modded for pt in parts):
+            self.report({'INFO'}, 'A line is replaced by a mod: its timing comes from the audio alone')
+        return self.start_job(context, todo)
+
+    @staticmethod
+    def text_cues(parts):
+        for pt in parts:
+            pt.cues, pt.accents = cues_mod.text_cues(pt.text, dictionary(), settings(bpy.context).speed)
+
+    def start_job(self, context, todo):
+        global _job
         if not os.path.exists(rhubarb_exe()) and not bpy.app.online_access:
-            self.report({'ERROR'}, 'Mouth Shapes downloads Rhubarb Lip Sync once: turn on Allow Online Access in '
+            self.report({'ERROR'}, 'Lip sync downloads Rhubarb Lip Sync once: turn on Allow Online Access in '
                                    'Preferences > System, or use Jaw Only')
             return {'CANCELLED'}
-        try:
-            wav = to_wav(audio)
-        except Exception as e:
-            self.report({'ERROR'}, f'Could not read {audio}: {e}')
-            return {'CANCELLED'}
-        if modded:
-            self.report({'INFO'}, 'This line is replaced by a mod: timing from the audio alone')
-        _job = Job()
-        threading.Thread(target=_job.run, args=(wav, text), daemon=True).start()
-        bpy.app.timers.register(_tick, first_interval=0.2)
+        _job = Job(todo)
+        threading.Thread(target=_job.run, daemon=True).start()
+        bpy.app.timers.register(_tick_text if not todo else _tick, first_interval=0.2)
         return {'FINISHED'}
+
+
+def _tick_text():
+    """Text Only waits for the first Rhubarb download (for its pronouncing dictionary), then keys like _tick."""
+    global _job
+    if _job is None:
+        return None
+    _redraw()
+    if not _job.done:
+        return 0.2
+    job, _job = _job, None
+    p = _pending
+    scene = bpy.data.scenes.get(p['scene'])
+    if job.error:
+        _result[:] = [job.error, True]
+    elif scene is not None:
+        DLR_OT_lipsync.text_cues(p['parts'])
+        _result[:] = [apply(scene, p['parts'], p), False]
+    _redraw()
+    return None
 
 
 class DLR_OT_lipsync_cancel(bpy.types.Operator):
@@ -526,71 +711,165 @@ class DLR_OT_lipsync_cancel(bpy.types.Operator):
 _preview = [None]
 
 
+def is_playing(key=None):
+    handle = _preview[0]
+    return handle is not None and handle.status == aud.STATUS_PLAYING and (key is None or _preview[1:] == [key])
+
+
 def stop_preview():
     if _preview[0] is not None:
         _preview[0].stop()
         _preview[0] = None
 
 
-class DLR_OT_lipsync_line(bpy.types.Operator):
-    bl_idname = 'dlr.lipsync_line'
-    bl_label = 'Voice Line'
-    bl_description = 'Use this line (and play it)'
+class DLR_OT_lipsync_play(bpy.types.Operator):
+    bl_idname = 'dlr.lipsync_play'
+    bl_label = 'Play'
+    bl_description = 'Pick this and listen to it (press again to stop)'
     bl_options = {'INTERNAL'}
-    path: bpy.props.StringProperty()
-    play: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+    key: bpy.props.StringProperty()
 
     def execute(self, context):
-        line = _index.get(self.path)
-        if line is None:
+        picked = _index.by_key.get(self.key)
+        if picked is None:
             return {'CANCELLED'}
-        settings(context).line = line.path
-        if self.play:
-            stop_preview()
-            try:
-                path, _modded = extract_line(_index.pak, line)
-                _preview[0] = aud.Device().play(aud.Sound(path))
-            except Exception as e:
-                self.report({'ERROR'}, f'Could not play {line.name}: {e}')
+        select(context, self.key)
+        playing = is_playing(self.key)
+        stop_preview()
+        if playing:
+            return {'FINISHED'}
+        try:
+            lines = picked.parts if isinstance(picked, Convo) else [picked]
+            sound = None
+            for i, line in enumerate(lines):
+                s = aud.Sound(extract_line(_index.pak, line)[0]).rechannel(1).resample(44100, False)
+                if i:
+                    s = aud.Sound.silence(44100).limit(0, GAP).rechannel(1).join(s)
+                sound = s if sound is None else sound.join(s)
+            _preview[0] = aud.Device().play(sound)
+            _preview[1:] = [self.key]
+        except Exception as e:
+            self.report({'ERROR'}, f'Could not play it: {e}')
         return {'FINISHED'}
 
 
-class DLR_OT_lipsync_page(bpy.types.Operator):
-    bl_idname = 'dlr.lipsync_page'
-    bl_label = 'Page'
-    bl_description = 'Show the next or previous lines'
-    bl_options = {'INTERNAL'}
-    step: bpy.props.IntProperty()
+# ---------------------------------------------------------------- the list
 
-    def execute(self, context):
+class DLR_PG_lipsync_item(bpy.types.PropertyGroup):
+    key: bpy.props.StringProperty()
+
+
+def select(context, key):
+    s = settings(context)
+    if s.source == 'GAME':
+        s.line = key
+    else:
+        s.convo = key
+    wm = context.window_manager
+    i = next((n for n, it in enumerate(wm.dlr_lipsync_items) if it.key == key), -1)
+    if wm.dlr_lipsync_index != i:
+        wm['dlr_lipsync_index'] = i
+
+
+def _index_changed(wm, context):
+    if 0 <= wm.dlr_lipsync_index < len(wm.dlr_lipsync_items):
+        select(context, wm.dlr_lipsync_items[wm.dlr_lipsync_index].key)
+
+
+_filled = [None, 0]
+
+
+def refill(context, force=False):
+    """Puts the lines (or conversations) the search finds into the list, when the search, source or hero changed."""
+    s = settings(context)
+    rig = rig_of(context)
+    if s.source not in ('GAME', 'CONVO') or _index.lines is None or rig is None:
+        return
+    folder = None if s.all_heroes else codename(rig['dlrig'])
+    key = (s.source, s.search, folder, id(_index.lines))
+    if key == _filled[0] and not force:
+        return
+    found = _index.find(s.source, s.search, folder)
+    wm = context.window_manager
+    items = wm.dlr_lipsync_items
+    items.clear()
+    for x in found[:MAX_ROWS]:
+        items.add().key = x.key if isinstance(x, Convo) else x.path
+    _filled[:] = [key, len(found)]
+    picked = s.line if s.source == 'GAME' else s.convo
+    wm['dlr_lipsync_index'] = next((n for n, it in enumerate(items) if it.key == picked), -1)
+
+
+def _search_changed(self, context):
+    refill(context)
+
+
+def _watch():
+    """Fills the list once the voice lines are read and when the active rig changes hero."""
+    ctx = bpy.context
+    if getattr(ctx, 'scene', None) is not None and hasattr(ctx.scene, 'dlr_lipsync') and _index.lines is not None:
+        before = _filled[0]
+        refill(ctx)
+        if _filled[0] != before:
+            _redraw()
+    if _preview[0] is not None and not is_playing():
+        # the play button turns back from pause when the line ends
+        _preview[0] = None
+        _redraw()
+    return 0.5
+
+
+class DLR_UL_lipsync(bpy.types.UIList):
+    # list padding, scroll bar and the play button
+    CHROME = 60
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index=0, flt_flag=0):
+        picked = _index.by_key.get(item.key)
+        room = uitext.room(context) - self.CHROME * context.preferences.system.ui_scale
+        row = layout.row(align=True)
         s = settings(context)
-        s.page = max(0, s.page + self.step)
-        return {'FINISHED'}
+        if isinstance(picked, Convo) and not s.all_heroes:
+            # the rig's own hero is in every conversation listed
+            text = picked.label(without=codename(rig_of(context)['dlrig']))
+        else:
+            text = picked.label() if picked else item.key
+        uitext.single_line(context, row, text, room)
+        playing = is_playing(item.key)
+        row.operator('dlr.lipsync_play', text='', icon='PAUSE' if playing else 'PLAY', emboss=False).key = item.key
+
+    def draw_filter(self, context, layout):
+        pass
 
 
 # ---------------------------------------------------------------- panel
 
-def _search_changed(self, context):
-    self.page = 0
-
-
 class DLR_PG_lipsync(bpy.types.PropertyGroup):
     source: bpy.props.EnumProperty(
-        name='Source', items=[('GAME', 'Voice Line', "One of the hero's lines from the game"),
-                              ('FILE', 'Audio File', 'Your own recording or any audio file')])
+        name='Source', update=_search_changed,
+        items=[('GAME', 'Voice Line', "One of the hero's lines from the game"),
+               ('CONVO', 'Conversation', 'A conversation between heroes from the game: each rig in the scene says '
+                                         'its own lines'),
+               ('FILE', 'Audio File', 'Your own recording or any audio file'),
+               ('TEXT', 'Text Only', 'Mouth shapes from typed text, no audio')])
     search: bpy.props.StringProperty(name='Search', update=_search_changed, options={'TEXTEDIT_UPDATE'},
                                      description='Words in the line or its name (kill, ult, haze)')
     all_heroes: bpy.props.BoolProperty(name='All Heroes', update=_search_changed,
                                        description="Lines of every hero, the announcers and shopkeepers, not only "
                                                    "this rig's hero")
     line: bpy.props.StringProperty()
-    page: bpy.props.IntProperty(min=0)
+    convo: bpy.props.StringProperty()
     filepath: bpy.props.StringProperty(name='Audio', subtype='FILE_PATH')
-    text: bpy.props.StringProperty(name='Text', description='What is said (optional): gives better mouth shapes')
+    text: bpy.props.StringProperty(name='Text', description='What is said: for audio files it gives better mouth '
+                                                            'shapes')
+    speed: bpy.props.FloatProperty(name='Speed', default=1.0, min=0.3, max=3.0,
+                                   description='How fast the text is spoken')
     method: bpy.props.EnumProperty(
-        name='Method', items=[('SHAPES', 'Mouth Shapes', 'Lips, jaw and tongue from the words (Rhubarb Lip Sync)'),
+        name='Method', items=[('SHAPES', 'Mouth Shapes', 'Lips, jaw and tongue from the words (Rhubarb Lip Sync); '
+                                                         'louder syllables open wider'),
                               ('JAW', 'Jaw Only', 'The jaw opens with the loudness (efforts, screams, quick pass)')])
     strength: bpy.props.FloatProperty(name='Strength', default=1.0, min=0.0, soft_max=1.5, max=2.0)
+    extras: bpy.props.BoolProperty(name='Blinks and Brows', default=True,
+                                   description='Blink every few seconds and lift the brows on stressed words')
 
 
 class DLR_PT_lipsync(bpy.types.Panel):
@@ -608,61 +887,72 @@ class DLR_PT_lipsync(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         s = settings(context)
-        layout.row().prop(s, 'source', expand=True)
-        if s.source == 'GAME':
-            self.draw_lines(context, layout, s)
-        else:
+        layout.grid_flow(columns=2, even_columns=True, align=True).prop(s, 'source', expand=True)
+        if s.source in ('GAME', 'CONVO'):
+            if not self.draw_list(context, layout, s):
+                return
+        elif s.source == 'FILE':
             col = layout.column(align=True)
             col.label(text='Audio')
             col.prop(s, 'filepath', text='')
             col.label(text='Text (optional)')
             col.prop(s, 'text', text='')
-        layout.row().prop(s, 'method', expand=True)
+        else:
+            col = layout.column(align=True)
+            col.label(text='Text')
+            col.prop(s, 'text', text='')
+            layout.prop(s, 'speed', slider=True)
+        if s.source != 'TEXT':
+            layout.row().prop(s, 'method', expand=True)
         layout.prop(s, 'strength', slider=True)
+        layout.prop(s, 'extras')
         if _job is not None:
             uitext.label(context, layout, _job.status, icon='SORTTIME')
             row = layout.row(align=True)
             row.progress(factor=_job.progress, text=f'{_job.progress * 100:.0f}%')
             row.operator('dlr.lipsync_cancel', text='', icon='X')
-        else:
-            layout.operator('dlr.lipsync', icon='SPEAKER')
-            if _result[0]:
-                uitext.label(context, layout, _result[0], icon='ERROR' if _result[1] else 'CHECKMARK')
+            return
+        col = layout.column(align=True)
+        col.operator('dlr.lipsync', text='Add Lip Sync', icon='SPEAKER').mode = 'REPLACE'
+        col.operator('dlr.lipsync', text='Insert at Current Frame', icon='NLA_PUSHDOWN').mode = 'INSERT'
+        if _result[0]:
+            uitext.label(context, layout, _result[0], icon='ERROR' if _result[1] else 'CHECKMARK')
 
-    def draw_lines(self, context, layout, s):
+    def draw_list(self, context, layout, s):
         _index.ensure(context)
         if _index.error:
             uitext.label(context, layout, _index.error, icon='ERROR')
-            return
+            return False
         if _index.lines is None:
             uitext.label(context, layout, 'Reading the voice lines', icon='SORTTIME')
-            return
+            return False
         layout.prop(s, 'search', text='', icon='VIEWZOOM')
         layout.prop(s, 'all_heroes')
-        folder = None if s.all_heroes else codename(rig_of(context)['dlrig'])
-        found = _index.find(s.search, folder)
-        if not found:
-            uitext.label(context, layout, 'No lines found', icon='INFO')
-            return
-        last_page = (len(found) - 1) // PAGE
-        page = min(s.page, last_page)
-        box = layout.box()
-        for line in found[page * PAGE:(page + 1) * PAGE]:
-            picked = line.path == s.line
-            row = uitext.label(context, box, line.label(), icon='RADIOBUT_ON' if picked else 'RADIOBUT_OFF',
-                               boxed=1, buttons=2)
-            op = row.operator('dlr.lipsync_line', text='', icon='PLAY', emboss=False)
-            op.path, op.play = line.path, True
-            row.operator('dlr.lipsync_line', text='', icon='RESTRICT_SELECT_OFF', emboss=False).path = line.path
-        row = layout.row(align=True)
-        row.operator('dlr.lipsync_page', text='', icon='TRIA_LEFT').step = -1
-        shown = f'{page * PAGE + 1}-{min(len(found), (page + 1) * PAGE)} of {len(found)}'
-        uitext.label(context, row, shown, buttons=2)
-        row.operator('dlr.lipsync_page', text='', icon='TRIA_RIGHT').step = 1 if page < last_page else 0
+        wm = context.window_manager
+        if not wm.dlr_lipsync_items:
+            uitext.label(context, layout, 'No lines found' if s.source == 'GAME' else 'No conversations found',
+                         icon='INFO')
+            return True
+        layout.template_list('DLR_UL_lipsync', '', wm, 'dlr_lipsync_items', wm, 'dlr_lipsync_index', rows=6)
+        if _filled[1] > MAX_ROWS:
+            uitext.label(context, layout, f'The first {MAX_ROWS} of {_filled[1]}: search to find the rest',
+                         icon='INFO')
+        picked = _index.by_key.get(s.line if s.source == 'GAME' else s.convo)
+        if isinstance(picked, Line) and picked.text:
+            uitext.label(context, layout.box(), display(picked.text), boxed=1)
+        elif isinstance(picked, Convo):
+            box = layout.box()
+            for line in picked.parts:
+                uitext.label(context, box, f'{hero_title(line.folder)}: {line.label()}', boxed=1)
+            missing = [hero_title(f) for f in picked.folders if rig_for(f, context.scene) is None]
+            if missing:
+                uitext.label(context, layout, f"Audio only for {', '.join(missing)}: no rig of theirs in the scene",
+                             icon='INFO')
+        return True
 
 
-CLASSES = (DLR_PG_lipsync, DLR_OT_lipsync, DLR_OT_lipsync_cancel, DLR_OT_lipsync_line,
-           DLR_OT_lipsync_page)
+CLASSES = (DLR_PG_lipsync_item, DLR_PG_lipsync, DLR_OT_lipsync, DLR_OT_lipsync_cancel, DLR_OT_lipsync_play,
+           DLR_UL_lipsync)
 
 _parent = [None]
 
@@ -688,8 +978,12 @@ def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.dlr_lipsync = bpy.props.PointerProperty(type=DLR_PG_lipsync)
+    # the list is a view of the search, not part of the file
+    bpy.types.WindowManager.dlr_lipsync_items = bpy.props.CollectionProperty(type=DLR_PG_lipsync_item)
+    bpy.types.WindowManager.dlr_lipsync_index = bpy.props.IntProperty(default=-1, update=_index_changed)
     attach_panel()
     bpy.app.timers.register(_watch_parent, first_interval=1.0, persistent=True)
+    bpy.app.timers.register(_watch, first_interval=1.0, persistent=True)
 
 
 def unregister():
@@ -698,11 +992,13 @@ def unregister():
         _job.cancel()
         _job = None
     stop_preview()
-    for fn in (_watch_parent, _tick):
+    for fn in (_watch_parent, _watch, _tick, _tick_text):
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     if DLR_PT_lipsync.is_registered:
         bpy.utils.unregister_class(DLR_PT_lipsync)
     del bpy.types.Scene.dlr_lipsync
+    del bpy.types.WindowManager.dlr_lipsync_items
+    del bpy.types.WindowManager.dlr_lipsync_index
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

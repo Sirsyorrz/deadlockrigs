@@ -65,6 +65,25 @@ def buttons(context, layout, *texts, boxed=0, align=False):
     return layout.column(align=align)
 
 
+def clipped(context, text, room):
+    """As much of text as fits in `room` pixels, cut at a word."""
+    if text_width(context, text) <= room:
+        return text
+    words = text.split()
+    while len(words) > 1 and text_width(context, ' '.join(words)) > room:
+        words.pop()
+    out = ' '.join(words)
+    while len(out) > 1 and text_width(context, out) > room:
+        out = out[:-1]
+    return out
+
+
+def single_line(context, layout, text, room, icon='NONE'):
+    """A one-line label cut at a word to fit `room` pixels, for rows that can't wrap (list items), so Blender
+    doesn't cut it with its ellipsis."""
+    layout.label(text=clipped(context, text, room), icon=icon)
+
+
 def label(context, layout, text, icon='NONE', boxed=0, buttons=0):
     """A label wrapped onto as many lines as it needs. Returns the first line's row, so a caller can put `buttons`
     icon-only buttons after it."""

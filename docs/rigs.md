@@ -56,19 +56,25 @@ Most heroes have a full face rig. A few have less:
 
 ### Lip sync
 
-Hero Rig > Expressions > **Lip Sync** makes the face say a line:
+Hero Rig > Expressions > **Lip Sync** makes the face talk:
 
-- **Voice Line**: search the hero's own lines from your game (All Heroes for everyone else's, the announcers and
-  shopkeepers), press play to hear one, pick it with the arrow. Sound mods you have installed are used as the game
-  plays them.
+- **Voice Line**: the hero's own lines from your game (All Heroes for everyone else's, the announcers and
+  shopkeepers). Search, pick one in the list, play it with the play button. Sound mods you have installed are used as
+  the game plays them.
+- **Conversation**: the heroes' match-start conversations. Each hero with a rig in the scene says their own lines;
+  the others are audio only.
 - **Audio File**: your own recording. Typing what is said in Text gives better mouth shapes.
+- **Text Only**: mouth shapes from typed text alone, no audio, at the Speed you set.
 
-**Add Lip Sync** puts the audio in the Video Sequencer at the current frame and keys the mouth on the rig's
-"Lip Sync" NLA track, over the body animation; move or mute the strip in the NLA editor. **Mouth Shapes** works out
-lips, jaw and tongue from the words with [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync)
-(downloaded once, about 90 MB, needs Allow Online Access); **Jaw Only** opens the jaw with the loudness, for
-efforts and screams. Strength scales the whole mouth. Playback is switched to Sync to Audio so the sound stays in
-step with the mouth.
+**Add Lip Sync** replaces the rig's lip sync (and its sound) from the first frame; **Insert at Current Frame** adds
+the line at the playhead, cutting a line it overlaps where the new one starts. The audio goes in the Video Sequencer
+(packed into the .blend) and the mouth is keyed on the rig's "Lip Sync" NLA track, over the body animation.
+
+**Mouth Shapes** works out lips, jaw and tongue from the words with
+[Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (downloaded once, about 90 MB, needs Allow Online
+Access), opening wider on louder syllables; **Jaw Only** opens the jaw with the loudness, for efforts and screams.
+**Blinks and Brows** adds blinks every few seconds and small brow lifts on stressed words. Strength scales the
+whole mouth. Playback is switched to Sync to Audio so the sound stays in step with the mouth.
 
 ## Hands
 
