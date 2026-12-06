@@ -23,8 +23,8 @@ the game's animations onto them, with the particle effects the animations play, 
 skeletons.
 
 Most heroes also get a face rig: on-face controls for the brows, eyelids, eyes, mouth and jaw, built on
-ARKit-style shape keys, with one-click expressions (smile, angry, surprised...) and lip sync mouth shapes to start
-from. A few heroes have a partial face or none; the [Rigs guide](docs/rigs.md#faces) lists them.
+ARKit-style shape keys, with one-click expressions (smile, angry, surprised...) and lip sync from the hero's own
+voice lines or your audio. A few heroes have a partial face or none; the [Rigs guide](docs/rigs.md#faces) lists them.
 
 **[Rigs guide](docs/rigs.md)**
 
@@ -70,6 +70,8 @@ Questions and bug reports: the [DeadlockForge Discord](https://discord.gg/DkwQ2b
   Blender.
 - [Deadlock Dolly](https://github.com/cravvnn/deadlock-dolly): the game offsets and camera decoding the render
   engine's bridge is built on (MIT).
+- [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (MIT): mouth shapes for Lip Sync, downloaded
+  on first use.
 - [Source 2 Viewer / ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat): map export and
   the shaders the map lighting is ported from.
 

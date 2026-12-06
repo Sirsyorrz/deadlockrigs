@@ -54,6 +54,22 @@ Most heroes have a full face rig. A few have less:
 ![Violet's expressions](img/faces_violet.png)
 ![Abrams' expressions](img/faces_abrams.png)
 
+### Lip sync
+
+Hero Rig > Expressions > **Lip Sync** makes the face say a line:
+
+- **Voice Line**: search the hero's own lines from your game (All Heroes for everyone else's, the announcers and
+  shopkeepers), press play to hear one, pick it with the arrow. Sound mods you have installed are used as the game
+  plays them.
+- **Audio File**: your own recording. Typing what is said in Text gives better mouth shapes.
+
+**Add Lip Sync** puts the audio in the Video Sequencer at the current frame and keys the mouth on the rig's
+"Lip Sync" NLA track, over the body animation; move or mute the strip in the NLA editor. **Mouth Shapes** works out
+lips, jaw and tongue from the words with [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync)
+(downloaded once, about 90 MB, needs Allow Online Access); **Jaw Only** opens the jaw with the loudness, for
+efforts and screams. Strength scales the whole mouth. Playback is switched to Sync to Audio so the sound stays in
+step with the mouth.
+
 ## Hands
 
 ![Hand poses](img/hands.png)

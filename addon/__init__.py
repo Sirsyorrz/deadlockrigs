@@ -12,8 +12,8 @@ import threading
 import bpy
 from bpy.app.handlers import persistent
 
-from . import (crop, effects, gamerender, logexport, look, modelbrowser, npcs, particles, replay, retarget, riglight,
-               textures, uitext, ziplines)
+from . import (crop, effects, gamerender, lipsync, logexport, look, modelbrowser, npcs, particles, replay, retarget,
+               riglight, textures, uitext, ziplines)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -478,6 +478,7 @@ def register_rig_ui():
     with open(path) as f:
         exec(compile(f.read(), path, 'exec'), ns)
     effects.attach_panel()
+    lipsync.attach_panel()
     _rig_ui = ns
     return ns
 
@@ -884,7 +885,8 @@ CLASSES = (DLR_Preferences, DLR_OT_build, DLR_OT_cancel, DLR_OT_open, DLR_OT_app
            DLR_OT_open_folder, DLR_PT_main, DLR_PT_rigs, DLR_PT_map, logexport.DLR_OT_export_logs)
 
 
-SUBMODULES = (crop, textures, riglight, particles, effects, npcs, ziplines, gamerender, replay, modelbrowser, retarget)
+SUBMODULES = (crop, textures, riglight, particles, effects, npcs, ziplines, gamerender, replay, modelbrowser, retarget,
+              lipsync)
 
 
 def register():
