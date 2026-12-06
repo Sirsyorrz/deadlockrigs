@@ -6338,9 +6338,22 @@ RENDER_PANELS = ('RENDER_PT_opengl_film', 'RENDER_PT_color_management', 'RENDER_
                  'RENDER_PT_color_management_advanced')
 
 
+def _registered_panels():
+    # Not dir(bpy.types): getattr on every name makes Blender build a type for other add-ons' classes too, and a
+    # broken one (user report: Diffeomorphic's DAZ_UL_CustomMorphs) errors "subtype could not be generated".
+    stack, seen = list(bpy.types.Panel.__subclasses__()), set()
+    while stack:
+        cls = stack.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        stack.extend(cls.__subclasses__())
+        if cls.is_registered:
+            yield getattr(cls, 'bl_idname', cls.__name__), cls
+
+
 def _shared_panels():
-    for name in dir(bpy.types):
-        panel = getattr(bpy.types, name)
+    for name, panel in _registered_panels():
         engines = getattr(panel, 'COMPAT_ENGINES', None)
         if (isinstance(engines, set) and 'BLENDER_RENDER' in engines and name not in LIGHT_PANELS_SKIPPED
                 and getattr(panel, 'bl_context', None) in SHARED_PANEL_CONTEXTS):
