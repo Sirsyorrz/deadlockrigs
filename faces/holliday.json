@@ -24,6 +24,7 @@
                             {"not": {"sphere": [31, -104.5, -31], "r": 13, "soft": 8}},
                             {"not": {"sphere": [-31, -104.5, -31], "r": 13, "soft": 8}}]}]},
   "jaw": {"all": [{"piece": "skin"}, {"harmonic": {"one": "chin", "zero": "upper_lock"}}]},
+  "close_jaw": {"all": ["jaw", {"not": {"sphere": [31, -104.5, -31], "r": 3, "soft": 20}}, {"not": {"sphere": [-31, -104.5, -31], "r": 3, "soft": 20}}]},
   "upper_skin": {"all": [{"piece": "skin"}, {"not": {"ramp": [0.05, 0.4], "of": "jaw"}}]},
   "lower_skin": {"all": [{"piece": "skin"}, {"ramp": [0.05, 0.4], "of": "jaw"}]},
   "lid_up_{s}": {"all": [{"piece": "skin"}, {"sphere": "eye_{s}", "r": 27, "soft": 9}, {"lid": "{s}", "part": "upper"}]},
@@ -56,11 +57,11 @@
                     {"half": [0, 0, -5], "n": [0, 0, 1], "soft": 5}]}
  },
  "hold": "seam",
- "tongue": {"tip": -108, "root": -78, "top": -36, "width": 24, "height": 9, "gap": 2, "lift": -36, "reach": 30, "droop": 5,
-            "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight"]},
+ "tongue": {"tip": -108, "root": -78, "top": -36, "width": 24, "height": 9, "gap": 2, "lift": -36, "reach": 24, "droop": 5, "hold": 0.5, "follow_share": {"tongueOut": 0.7},
+            "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0, -20, 0], "axis": [1, 0, 0], "deg": 13}],
-  "mouthClose": [{"turn": "jaw", "about": [0, -20, 0], "axis": [1, 0, 0], "deg": -6}],
+  "mouthClose": [{"turn": "close_jaw", "about": [0, -20, 0], "axis": [1, 0, 0], "deg": -6}],
   "jawForward": [{"move": "jaw", "by": [0, -7, 0]}],
   "jawLeft": [{"turn": "jaw", "about": [0, -20, 0], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -20, 0], "axis": [0, 0, 1], "deg": 4}],
   "jawRight": [{"turn": "jaw", "about": [0, -20, 0], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0, -20, 0], "axis": [0, 0, 1], "deg": -4}],
@@ -89,10 +90,11 @@
   "mouthRollLower": [{"turn": "roll_lo", "about": [0, -116, -37], "axis": [1, 0, 0], "deg": -20}],
   "mouthShrugUpper": [{"move": "lip_up_mid", "by": [0, -2, 3]}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0, -3, 4]}],
-  "tongueOut": [{"move": "tongue_lip_lo", "by": [0, -3, -6]},
-                {"move": "lip_up_mid", "by": [0, 0, 3]}]
+  "tongueOut": [{"key": "jawOpen", "times": 0.5}, {"move": "tongue_lip_lo", "by": [0, -3, -6]},
+                {"move": "lip_up_mid", "by": [0, 0, 3]}],
+  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}]
  },
- "mid": ["jawOpen", "mouthClose"],
+ "mid": ["jawOpen", "mouthClose", "tongueOut"],
  "controls": {
   "scale": 0.95,
   "landmarks": {"lid": [46, -102, 66], "lidlow": [47, -100, 48], "brow": [52, -117, 88], "cheek": [58, -104, 15],
