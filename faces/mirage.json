@@ -4,6 +4,8 @@
   "seam": {"all": [{"not": {"ramp": [0.4, 0.75], "of": {"bone": "head"}}},
                    {"not": "pocket"}, {"piece": "skin"}]},
   "lashes_{s}": {"pieces_near": {"box": [37.5, -103.8, 61.5], "size": [5, 5, 5], "soft": 0.2}},
+  "lashes": {"pieces_near": {"any": [{"box": [37.5, -103.8, 61.5], "size": [5, 5, 5], "soft": 0.2}, {"box": [-37.5, -103.8, 61.5], "size": [5, 5, 5], "soft": 0.2}]}},
+  "lid_margins": {"all": [{"piece": "skin"}, {"any": [{"sphere": "eye_L", "r": 25, "soft": 1}, {"sphere": "eye_R", "r": 25, "soft": 1}]}]},
   "brow_card_{s}": {"pieces_near": {"box": [42, -112, 75], "size": [5, 5, 5], "soft": 0.2}},
   "stache": {"any": [{"pieces_near": {"box": [30.5, -123.2, -30.7], "size": [5, 5, 5], "soft": 0.2}},
                      {"pieces_near": {"box": [-30.5, -123.2, -30.7], "size": [5, 5, 5], "soft": 0.2}}]},
@@ -66,11 +68,11 @@
   "roll_lo": {"all": ["lower_skin", {"box": [0, -130, -41], "size": [22, 16, 9], "soft": 1.0}]},
   "nose": {"all": [{"piece": "skin"}, "upper_skin", {"half": [0, -105, 0], "n": [0, -1, 0], "soft": 8},
                     {"box": [0, -130, 30], "size": [26, 40, 48], "soft": 0.3},
-                    {"half": [0, 0, -12], "n": [0, 0, 1], "soft": 5}]}
+                    {"half": [0, 0, -8], "n": [0, 0, 1], "soft": 8}]}
  },
  "hold": "seam",
  "bag": {"region": "pocket", "deep": 7, "inner": 3, "spread": 30},
- "ride": [{"region": "stache", "on": "upper_skin"}, {"region": "beard", "on": {"piece": "skin"}}],
+ "ride": [{"region": "lashes", "on": "lid_margins", "near": 8, "smooth": 8}, {"region": "stache", "on": "upper_skin"}, {"region": "beard", "on": {"piece": "skin"}}],
  "tongue": {"tip": -100, "root": -50, "top": -44, "width": 34, "height": 10, "gap": 2, "lift": -30, "reach": 43, "droop": 4, "hold": 0.5,
             "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "keys": {
