@@ -13,8 +13,8 @@
   "lower_lip": {"geo": [0.0, -123.5, -55.0], "r": 12.0, "soft": 7.0},
   "upper_mouth": {"all": ["upper_skin", {"box": [0.0, -118.5, -40.3], "size": [36.0, 22.0, 10.0], "soft": 0.8}]},
   "mouth": {"all": [{"piece": "skin"}, {"box": [-0.0, -119.9, -48.5], "size": [36.0, 26.0, 20.0], "soft": 0.8}]},
-  "upper_lock": {"any": ["upper_lip", {"half": [0.0, 5.5, -31.2], "n": [0, 0, 1], "soft": 3.0}, {"half": [0.0, 28.0, -1.4], "n": [0, 1, 0], "soft": 3.0}, {"half": [0.0, 5.7, -113.8], "n": [0, 0, -1], "soft": 3.0}]},
-  "chin": {"any": ["lower_lip", {"all": [{"half": [0.0, -107.4, -58.3], "n": [0, -0.13, -0.99], "soft": 3.0}, {"half": [0.0, -8.7, -2.9], "n": [0, -1, 0], "soft": 3.0}, {"half": [-0.0, 5.8, -105.8], "n": [0, 0, 1], "soft": 3.0}]}]},
+  "upper_lock": {"any": ["upper_lip", {"geo": [19.4, -117.0, -43.6], "r": 7.0, "soft": 5.0}, {"geo": [-19.4, -117.0, -43.6], "r": 7.0, "soft": 5.0}, {"half": [0.0, 5.5, -31.2], "n": [0, 0, 1], "soft": 3.0}, {"half": [0.0, 28.0, -1.4], "n": [0, 1, 0], "soft": 3.0}, {"half": [0.0, 5.7, -113.8], "n": [0, 0, -1], "soft": 3.0}]},
+  "chin": {"any": ["lower_lip", {"all": [{"half": [0.0, -107.4, -58.3], "n": [0, -0.13, -0.99], "soft": 3.0}, {"half": [0.0, -8.7, -2.9], "n": [0, -1, 0], "soft": 3.0}, {"half": [-0.0, 5.8, -105.8], "n": [0, 0, 1], "soft": 3.0}, {"not": {"sphere": [29.0, -106.0, -52.0], "r": 8.0, "soft": 8.0}}, {"not": {"sphere": [-29.0, -106.0, -52.0], "r": 8.0, "soft": 8.0}}]}]},
   "jaw": {"all": [{"piece": "skin"}, {"harmonic": {"one": "chin", "zero": "upper_lock"}}]},
   "upper_skin": {"all": [{"piece": "skin"}, {"not": {"ramp": [0.05, 0.4], "of": "jaw"}}]},
   "lower_skin": {"all": [{"piece": "skin"}, {"ramp": [0.05, 0.4], "of": "jaw"}]},
@@ -45,7 +45,7 @@
  },
  "hold": "seam",
  "ride": [{"region": "lashes", "on": "lid_margins", "near": 8, "smooth": 8}],
- "tongue": {"tip": -98, "root": -45, "top": -45, "width": 30, "height": 11, "gap": 2, "lift": -48, "reach": 32.0, "droop": 4, "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight"]},
+ "tongue": {"tip": -98, "root": -45, "top": -45, "width": 30, "height": 11, "gap": 2, "lift": -47, "reach": 32.0, "droop": 4, "hold": 0.5, "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "bag": {"region": {"box": [0, -72, -47], "size": [46, 50, 28], "soft": 0.05}, "inner": 0.5, "deep": 2, "spread": 30, "dark": {"any": [{"all": [{"piece": "skin"}, {"box": [0, -72, -47], "size": [46, 50, 28], "soft": 0.05}, {"half": [0, -78, 0], "n": [0, 1, 0], "soft": 2}]}, {"all": [{"piece": "skin"}, {"box": [0, -116, -46], "size": [26, 6, 4], "soft": 0.1}]}]}},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0.0, -10.0, -8.0], "axis": [1, 0, 0], "deg": 13}],
@@ -77,10 +77,11 @@
   "mouthRollLower": [{"turn": "roll_lo", "about": [0.0, -115.6, -52.3], "axis": [1, 0, 0], "deg": -26}],
   "mouthShrugUpper": [{"move": "lip_up_mid", "by": [0.0, -2.0, 3.0]}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0.0, -3.0, 4.0]}],
-  "tongueOut": [{"move": "tongue_lip_lo", "by": [0.0, -3.0, -6.0]}, {"move": "lip_up_mid", "by": [0.0, 0.0, 3.0]}],
-  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0.0, -10.0, -8.0], "axis": [1, 0, 0], "deg": -6}, {"move": "close_up", "by": [0.0, -1.0, -3.0]}]
+  "tongueOut": [{"key": "jawOpen", "times": 0.5}, {"move": "tongue_lip_lo", "by": [0.0, -3.0, -6.0]}, {"move": "lip_up_mid", "by": [0.0, 0.0, 3.0]}],
+  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0.0, -10.0, -8.0], "axis": [1, 0, 0], "deg": -6}, {"move": "close_up", "by": [0.0, -1.0, -3.0]}],
+  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}]
  },
- "mid": ["jawOpen", "mouthClose"],
+ "mid": ["jawOpen", "mouthClose", "tongueOut"],
  "controls": {
   "scale": 0.95,
   "landmarks": {"lid": [44.0, -99.4, 64.5], "lidlow": [45.6, -97.3, 20.7], "brow": [50.0, -106.4, 79.0], "cheek": [55.2, -92.1, -5.9], "corner": [28.5, -111.2, -51.1], "lipup": [11.0, -129.3, -34.5], "liplow": [11.1, -126.3, -58.7], "nose": [18.5, -119.4, -13.7]},
