@@ -59,10 +59,11 @@ Most heroes have a full face rig. A few have less:
 Hero Rig > Expressions > **Lip Sync** makes the active rig's face talk:
 
 - **Voice Line**: the hero's own lines from your game (All Heroes for everyone else's, the announcers and
-  shopkeepers). Search, pick one in the list, play it with the play button. The match-start conversations the hero is
-  in come first ("With Violet: ..."): picking one keys only this hero's side, with pauses where the other hero talks,
-  so picking it on the other hero's rig too gives a full conversation. Sound mods you have installed are used as the
-  game plays them.
+  shopkeepers). Search, narrow it to one type (Kills, Abilities, Conversations, Pings and the rest, as on
+  deadlockforge.net), pick a line, play it with the play button. Sound mods you have installed are used as the game
+  plays them.
+  Conversation lines are listed one by one ("To Abrams: ..."); picking one shows the whole conversation, so you can
+  find the replies and add them on the other heroes' rigs with Insert at Current Frame.
 - **Audio File**: your own recording. Typing what is said in Text gives better mouth shapes.
 - **Text Only**: mouth shapes from typed text alone, no audio, at the Speed you set.
 
