@@ -1582,10 +1582,16 @@ NO_HDR = ('no HDR colour from the game: Scene Linear, Normal and Emission need a
           'started by this add-on version')
 # mat_fullbright debug views drawn into the HDR scene colour (build 6865, checked on the Hideout): 21 the shading
 # normal (normal maps on) in world space as sRGB-encoded 0.5 n + 0.5, 24 the same without normal maps, 6 only what
-# draws unlit (effects, flames, fire; the Hideout's glowing green candles and floor ring are not in it). 8 and 22/23
-# are other encodings, 1 albedo, 2 lighting.
+# draws unlit and forward (effects, flames, fire; not the deferred self-illumination). 8 and 22/23 are other
+# encodings, 1 albedo, 2 lighting.
 NORMAL_VIEW = 21
 EMISSION_VIEW = 6
+# The scene pass's colour targets at the present (D3D11, build of 11-30): 0 HDR colour (R16G16B16A16), 1 normal +
+# a character mask in alpha (R10G10B10A2), 2 an 8-bit copy of the lit colour, 3 roughness, bloom amount / 20,
+# self-illumination / 10, metalness (R8G8B8A8), 4 lightmap UV (R16G16).
+SELF_ILLUM_TARGET = 3
+SELF_ILLUM_CHANNEL = 2
+SELF_ILLUM_MIN = 0.5 / 255
 # The game's near plane (r_nearz default) with an infinite reversed-Z projection: stored depth = NEAR_Z / view z.
 # Measured through the depth copy against the hideout floor (r_nearz 10 scaled the fit exactly). The cvar reads -1
 # (auto) until set; the link sets it to the Clip Start of the camera or view (Link.set_near).
@@ -1898,12 +1904,12 @@ class BridgeFrames:
             time.sleep(0.002)
         return None
 
-    def depth(self, timeout=3.0, hdr=False):
+    def depth(self, timeout=3.0, hdr=False, target=0):
         """One snapshot of the scene depth (the bridge copies it where the game copies it, mid-frame): view-axis
-        distance in game units (inf for sky), rows bottom-up, and its tags. hdr: also the same frame's HDR scene
-        colour (hdr_colour), returned third."""
+        distance in game units (inf for sky), rows bottom-up, and its tags. hdr: also the same frame's scene pass
+        target (0 the HDR colour, SCENE_TARGETS), as scene_target reads it, returned third."""
         self.depth_request = (getattr(self, 'depth_request', int(time.time()) & 0xffffff) + 1) & 0xffffffff
-        packet = struct.pack('<4sII', b'DLRD', self.depth_request, 1) if hdr else \
+        packet = struct.pack('<4sII', b'DLRD', self.depth_request, 1 | target << 8) if hdr else \
             struct.pack('<4sI', b'DLRD', self.depth_request)
         end = time.time() + timeout
         while True:
@@ -1938,12 +1944,13 @@ class BridgeFrames:
             z = np.where(stored > 0, np.float32(self.near_z) / stored, np.float32(np.inf))
         tags = {'camera': camera, 'step': step, 'views': views}
         if hdr:
-            return z, tags, self.hdr_colour(present)
+            return z, tags, self.scene_target(present)
         return z, tags
 
-    def hdr_colour(self, present):
-        """The HDR scene colour the bridge took with the depth snapshot of this present: linear float RGBA (alpha
-        1) as the game's shaders wrote it, before exposure, bloom, vignette and the tonemap, rows bottom-up."""
+    def scene_target(self, present):
+        """The scene pass target the bridge took with the depth snapshot of this present, float RGBA, rows
+        bottom-up: the HDR colour as the game's shaders wrote it (before exposure, bloom, vignette and the tonemap,
+        alpha 1), others as their format stores them (unorm 0..1, sRGB ones undecoded)."""
         try:
             with open(self.path + '-hdr', 'rb') as file:
                 data = file.read()
@@ -1956,14 +1963,12 @@ class BridgeFrames:
             raise OSError(NO_HDR)
         if seq & 1:
             raise OSError('the HDR colour file was being written')
-        if len(data) < DEPTH_DATA + h * stride or stride < w * 8:
+        if len(data) < DEPTH_DATA + h * stride or stride < w * (8 if fmt in (9, 10, 11) else 4):
             raise OSError('the HDR colour file is cut short')
-        texels = np.frombuffer(data, np.float16 if fmt == 97 else np.uint16, h * stride // 2, DEPTH_DATA)
-        texels = texels.reshape(h, stride // 2)[::-1, :w * 4].reshape(h, w, 4)
-        rgba = texels.astype(np.float32)
-        if fmt != 97:
-            rgba *= np.float32(1 / 65535)
-        rgba[..., 3] = 1.0
+        rows = np.frombuffer(data, np.uint8, h * stride, DEPTH_DATA).reshape(h, stride)[::-1]
+        rgba = decode_dxgi(rows, fmt, w)
+        if fmt in (9, 10, 11):
+            rgba[..., 3] = 1.0
         return rgba
 
     def stop(self):
@@ -4804,17 +4809,19 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                         _display, z, frame = capture_with_depth(lk, view, hdr=True)
                     except OSError as error:
                         self._warn_once('hdr', f'Deadlock (game): the game\'s picture instead of Scene Linear: {error}')
+                        linear = False
                 if frame is None:
                     frame, z = capture_with_depth(lk, view)
                 for name, mode in views.items():
                     try:
-                        debug[name] = capture_debug_view(lk, view, mode)
+                        debug[name] = capture_emission(lk, view, frame if linear else None) if name == 'Emit' else \
+                            capture_debug_view(lk, view, mode)
                     except (OSError, TimeoutError) as error:
                         label = 'Emission' if name == 'Emit' else name
                         self._warn_once(name, f'Deadlock (game): no {label} pass: {error}')
                 if layer_names:
                     try:
-                        game_layers = capture_layers(lk, view, layer_names, z, masks)
+                        game_layers = capture_layers(lk, view, layer_names, z, masks, linear)
                     except (OSError, TimeoutError) as error:
                         self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
                 if characters and crypto.wanted_kinds(layer) and 'Characters' not in masks:
@@ -5178,21 +5185,43 @@ def camera_frame(context, width, height):
     return _resample(lk.capture_stream(view), view, proj, width, height)
 
 
-def capture_with_depth(lk, view, hdr=False):
+def capture_with_depth(lk, view, hdr=False, target=0):
     """A bridge frame of this view and the game depth of the same camera (game units, view axis, inf for sky);
-    hdr: (frame, depth, the HDR scene colour of the depth's frame)."""
+    hdr: (frame, depth, the scene pass target of the depth's frame: 0 the HDR colour, SCENE_TARGETS)."""
     # Held across both: a Rendered viewport's view thread placing its camera between the frame and the depth grab
     # gave the depth of the viewport's view (its seq then also passed the tag check).
     with lk.shot_lock:
         for _ in range(3):
             rgb = lk.capture_stream(view)
             if hdr:
-                z, tags, colour = lk.stream.depth(hdr=True)
+                z, tags, colour = lk.stream.depth(hdr=True, target=target)
             else:
                 (z, tags), colour = lk.stream.depth(), None
             if tags['camera'] == lk.bridge.seq:
                 return (rgb, z, colour) if hdr else (rgb, z)
     raise TimeoutError('the game depth never showed this camera')
+
+
+def decode_dxgi(rows, fmt, w):
+    """(h, stride) uint8 rows of a DXGI format as float32 RGBA (h, w, 4)."""
+    h = rows.shape[0]
+    if fmt in (9, 10, 11):  # R16G16B16A16 (TYPELESS as the game views it: FLOAT)
+        texels = np.ascontiguousarray(rows[:, :w * 8]).view(np.float16 if fmt != 11 else np.uint16).reshape(h, w, 4)
+        return texels.astype(np.float32) * np.float32(1 / 65535 if fmt == 11 else 1)
+    words = np.ascontiguousarray(rows[:, :w * 4]).view(np.uint32).reshape(h, w)
+    out = np.zeros((h, w, 4), np.float32)
+    if fmt in (23, 24):  # R10G10B10A2 (TYPELESS as UNORM)
+        for i in range(3):
+            out[..., i] = ((words >> (10 * i)) & 1023) / np.float32(1023)
+        out[..., 3] = (words >> 30) / np.float32(3)
+    elif fmt in (27, 28, 29):  # R8G8B8A8
+        out[:] = words.view(np.uint8).reshape(h, w, 4) / np.float32(255)
+    elif fmt in (33, 34, 35):  # R16G16 (TYPELESS as UNORM, the Vulkan build's view)
+        pairs = words.view(np.uint16).reshape(h, w, 2)
+        out[..., :2] = pairs.view(np.float16) if fmt == 34 else pairs / np.float32(65535)
+    else:
+        raise OSError(f'the game sent a scene target in DXGI format {fmt}')
+    return out
 
 
 def capture_debug_view(lk, view, mode):
@@ -5212,6 +5241,21 @@ def capture_debug_view(lk, view, mode):
     return colour, z
 
 
+def capture_emission(lk, view, lit=None):
+    """Emission and its depth: the lit HDR colour where the G-buffer marks self-illumination (deferred, so
+    EMISSION_VIEW leaves it out; the light on those pixels is ~15 % of them on the Hideout's lit windows), elsewhere
+    EMISSION_VIEW (effects, flames, fire: forward, drawn over the self-illumination in the lit colour). lit: the
+    HDR colour of this view if taken already."""
+    _rgb, _z, gbuffer = capture_with_depth(lk, view, hdr=True, target=SELF_ILLUM_TARGET)
+    if lit is None:
+        _rgb, _z, lit = capture_with_depth(lk, view, hdr=True)
+    unlit, z = capture_debug_view(lk, view, EMISSION_VIEW)
+    if not gbuffer.shape == lit.shape == unlit.shape:
+        raise OSError('the game\'s frames changed size during the Emission pass')
+    glows = gbuffer[..., SELF_ILLUM_CHANNEL] > SELF_ILLUM_MIN
+    return np.where(glows[..., None], lit, unlit), z
+
+
 def normals_from_view(colour, z):
     """World-space unit normals (Blender's axes are the game's) out of NORMAL_VIEW's colour, 0 for the sky."""
     c = np.clip(colour[..., :3], 0.0, 1.0)
@@ -5223,13 +5267,21 @@ def normals_from_view(colour, z):
     return n.astype(np.float32)
 
 
-def capture_layers(lk, view, names, full_z, masks=None):
+def capture_frame(lk, view, linear=False):
+    """(RGBA, depth) of this view: the displayed frame, or with linear the HDR scene colour of the depth's frame."""
+    if linear:
+        _rgb, z, colour = capture_with_depth(lk, view, hdr=True)
+        return colour, z
+    return capture_with_depth(lk, view)
+
+
+def capture_layers(lk, view, names, full_z, masks=None, linear=False):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
     and nothing in the full frame (depth full_z) stands in front of them (character_alpha);
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
     without the forced clear, and are cut where the world hides them (effects_visibility). masks, if given, gets
-    the Characters layer's character_kept mask."""
+    the Characters layer's character_kept mask. linear: from the HDR scene colour (Scene Linear)."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
@@ -5238,25 +5290,25 @@ def capture_layers(lk, view, names, full_z, masks=None):
         for name in names:
             lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
             time.sleep(LAYER_SETTLE)
-            rgba, z = capture_with_depth(lk, view)
+            rgba, z = capture_frame(lk, view, linear)
             if name == 'Characters':
                 kept = character_kept(lk, view, z, full_z)
                 if masks is not None:
                     masks[name] = kept
-                alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes)
+                alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes, linear)
                 rgba[..., :3] *= inside[..., None]
                 rgba[..., 3] = alpha
             elif name == 'Effects':
                 # Right after the effects-only frame: particles animate, so the pair has to be close in time.
                 lk.show_classes(None)
                 time.sleep(LAYER_SETTLE)
-                full, _z = capture_with_depth(lk, view)
+                full, _z = capture_frame(lk, view, linear)
                 lk.show_classes(set(classes) - LAYER_CLASSES[name], classes)
                 time.sleep(LAYER_SETTLE)
-                without, _z = capture_with_depth(lk, view)
+                without, _z = capture_frame(lk, view, linear)
                 lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
                 time.sleep(LAYER_SETTLE)
-                rgba[..., 3] = effects_alpha(lk, view, rgba, classes)
+                rgba[..., 3] = effects_alpha(lk, view, rgba, classes, linear)
                 rgba *= effects_visibility(rgba, full, without)[..., None]
             layers[name] = (rgba, z)
     finally:
@@ -5380,7 +5432,7 @@ def capture_character_mask(lk, view, full_z):
         time.sleep(LAYER_SETTLE)
 
 
-def character_alpha(lk, view, black, z, kept, full_z, classes):
+def character_alpha(lk, view, black, z, kept, full_z, classes, linear=False):
     """(alpha, covered, depth) of the Characters layer from its frame over the black clear (black, depth z), kept
     = character_kept. The depth mask alone is hard 0/1; the black/white pair (pair_alpha) adds the game's dark outline round heroes and
     see-through parts, read only on kept pixels and on clear ones within CHARACTER_EDGE_PX of a kept character
@@ -5389,7 +5441,7 @@ def character_alpha(lk, view, black, z, kept, full_z, classes):
     in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
     nearest = _min_filter(np.where(kept, z, np.float32(np.inf)).astype(np.float32), CHARACTER_EDGE_PX)
     covered = (kept | np.isinf(z)) & (in_front >= nearest)
-    pair = pair_alpha(lk, view, black, classes)
+    pair = pair_alpha(lk, view, black, classes, linear)
     if pair is None:
         covered = kept
         alpha = kept.astype(np.float32)
@@ -5399,34 +5451,35 @@ def character_alpha(lk, view, black, z, kept, full_z, classes):
     return alpha, covered.astype(np.float32), depth
 
 
-def effects_alpha(lk, view, black, classes):
+def effects_alpha(lk, view, black, classes, linear=False):
     """Alpha of the Effects layer: smoke and cards get their cover, additive particles stay near 0 (pair_alpha).
     Zeros if the bridge can't force the clear."""
-    alpha = pair_alpha(lk, view, black, classes)
+    alpha = pair_alpha(lk, view, black, classes, linear)
     return np.zeros(black.shape[:-1], np.float32) if alpha is None else alpha
 
 
-def pair_alpha(lk, view, black, classes):
+def pair_alpha(lk, view, black, classes, linear=False):
     """Alpha of what is shown now, drawn over the black clear as black (Deadlock Dolly's black/white pair): the
     same classes again over a forced scene clear, then that clear with nothing drawn (the background with the
-    game's vignette). With the tonemap undone, alpha = 1 - (white - black) / background in luminance. None if
-    the bridge can't force the clear."""
+    game's vignette). With the tonemap undone (linear: HDR frames, nothing to undo), alpha = 1 - (white - black)
+    / background in luminance. None if the bridge can't force the clear."""
     if lk.scene_clear_missing or not lk.poses or not _force_clear(lk, WHITE_CLEAR):
         return None
     try:
         time.sleep(LAYER_SETTLE)
-        white, _z = capture_with_depth(lk, view)
+        white, _z = capture_frame(lk, view, linear)
         lk.show_classes(set(), classes)
         time.sleep(LAYER_SETTLE)
-        empty, _z = capture_with_depth(lk, view)
+        empty, _z = capture_frame(lk, view, linear)
     finally:
         try:
             lk.poses.scene_clear(None)
         except OSError:
             pass
     luma = np.array((0.2126, 0.7152, 0.0722), np.float32)
-    background = untonemap(empty[..., :3]) @ luma
-    covered = np.maximum(untonemap(white[..., :3]) - untonemap(black[..., :3]), 0.0) @ luma
+    undo = (lambda rgb: rgb) if linear else untonemap
+    background = undo(empty[..., :3]) @ luma
+    covered = np.maximum(undo(white[..., :3]) - undo(black[..., :3]), 0.0) @ luma
     alpha = 1.0 - covered / np.maximum(background, WHITE_MIN)
     return np.clip(np.where(background > WHITE_MIN, alpha, 0.0), 0.0, 1.0).astype(np.float32)
 
@@ -6360,7 +6413,7 @@ class DLR_PT_game_passes(bpy.types.Panel):
                      icon='INFO')
         col = layout.column(heading='Light')
         col.prop(context.view_layer, 'use_pass_emit', text='Emission')
-        uitext.label(context, col, 'What glows without lighting, in Scene Linear units', icon='INFO')
+        uitext.label(context, col, 'What glows (effects, self-illumination), in Scene Linear units', icon='INFO')
         col = layout.column(heading='Layers')
         for name in LAYER_CLASSES:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')

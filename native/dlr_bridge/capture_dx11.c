@@ -918,7 +918,7 @@ static void dx_depth_present(void) {
 
 // Forced scene clear: the scene pass binds the scene depth and 2+ colour targets, the HDR scene colour
 // (R16G16B16A16) first, and clears that once a frame (probe: 5 targets, ClearRenderTargetView right after binding).
-// keep: the target's texture, referenced, on a hit.
+// keep: the texture of target gHdr.target, referenced, on a hit.
 static int dx_scene_colour(void *context, void *view, void **keep) {
     void *targets[8] = {0}, *depth = 0;
     ((void(__stdcall *)(void *, u32, void **, void **))VT(context, CONTEXT_OM_GET_RENDER_TARGETS))(context, 8, targets,
@@ -932,12 +932,11 @@ static int dx_scene_colour(void *context, void *view, void **keep) {
         struct TextureDesc desc;
         ((void(__stdcall *)(void *, void **))VT(view, VIEW_GET_RESOURCE))(view, &resource);
         hit = dx_texture(resource, &desc) && desc.format >= 9 && desc.format <= 14;
-        if (hit && keep) {
-            *keep = resource;
-            resource = 0;
-        }
         if (resource)
             RELEASE(resource);
+        u32 at = gHdr.target;
+        if (hit && keep && at < 8 && targets[at])
+            ((void(__stdcall *)(void *, void **))VT(targets[at], VIEW_GET_RESOURCE))(targets[at], keep);
     }
     for (int i = 0; i < 8; i++)
         if (targets[i])
@@ -991,10 +990,15 @@ static void dx_hdr_copy(void) {
     if (!scene)
         return log_line("hdr: no scene colour seen in the depth's frame");
     struct TextureDesc desc;
-    // TYPELESS read as float: the game's is R16G16B16A16_TYPELESS viewed as FLOAT
-    if (!dx_texture(scene, &desc) || desc.format < 9 || desc.format > 11 || desc.mips != 1 || desc.array != 1) {
+    u32 texel = 0;
+    // what the add-on decodes: R16G16B16A16 TYPELESS/FLOAT/UNORM, R10G10B10A2, R8G8B8A8, R16G16
+    if (dx_texture(scene, &desc)) {
+        u32 f = desc.format;
+        texel = f >= 9 && f <= 11 ? 8 : f == 23 || f == 24 || (f >= 27 && f <= 29) || (f >= 33 && f <= 35) ? 4 : 0;
+    }
+    if (!texel || desc.mips != 1 || desc.array != 1 || desc.samples != 1) {
         RELEASE(scene);
-        return log_line("hdr: the scene colour is not a plain RGBA16 texture");
+        return log_line("hdr: the scene target is not a plain 4 or 8 byte texture");
     }
     if (!gDxH.staging || desc.width != gDxH.width || desc.height != gDxH.height || desc.format != gDxH.format) {
         if (gDxH.staging)
@@ -1019,8 +1023,8 @@ static void dx_hdr_copy(void) {
     RELEASE(scene);
     gHdr.width = desc.width;
     gHdr.height = desc.height;
-    gHdr.format = desc.format == 11 ? 91 : 97;  // Vulkan's R16G16B16A16_UNORM / _SFLOAT
-    gHdr.texel = 8;
+    gHdr.format = desc.format;  // DXGI's
+    gHdr.texel = texel;
     gHdr.copied = 1;
 }
 

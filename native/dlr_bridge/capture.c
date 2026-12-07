@@ -509,11 +509,13 @@ static struct {
     char message[64];
 } gDepth;
 
-// Scene colour snapshot: the HDR scene target (linear, before exposure, bloom and the tonemap) taken with a depth
-// snapshot when the add-on asks (DLRD flags 1), at the end of the depth's frame. "<frame file>-hdr": the depth
-// file's header with magic "DLRH", texels as the target stores them (RGBA16F, 8 bytes). D3D11 only.
+// Scene target snapshot: a colour target of the scene pass taken with a depth snapshot when the add-on asks (DLRD
+// flags 1; flags bits 8-10 the target index: 0 the HDR scene colour, linear, before exposure, bloom and the tonemap)
+// at the end of the depth's frame. "<frame file>-hdr": the depth file's header with magic "DLRH" and the DXGI
+// format, texels as the target stores them (4 or 8 bytes). D3D11 only.
 static struct {
     volatile u32 wanted;  // the latest request's flag
+    volatile u32 target;
     volatile u32 copied;  // 1: the armed snapshot's colour is in the readback texture, 2: none this time
     u32 width, height, format, texel;
     HANDLE file, mapping;

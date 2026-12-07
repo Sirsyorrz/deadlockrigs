@@ -2250,11 +2250,13 @@ static DWORD WINAPI net_thread(void *arg) {
             continue;
         }
         if ((n == 8 || n == 12) && bytes_equal(packet, (const u8 *)"DLRD", 4)) {
-            // request u32 (a new value = one depth snapshot into <frame file>-depth), [flags u32: 1 the HDR scene
-            // colour too, into <frame file>-hdr] -> depth status
+            // request u32 (a new value = one depth snapshot into <frame file>-depth), [flags u32: 1 a scene pass
+            // target too, into <frame file>-hdr, bits 8-10 which (0 the HDR colour)] -> depth status
             u32 request = *(const u32 *)(packet + 4);
             if (request != gDepth.request) {
-                gHdr.wanted = n == 12 && (*(const u32 *)(packet + 8) & 1);
+                u32 flags = n == 12 ? *(const u32 *)(packet + 8) : 0;
+                gHdr.target = (flags >> 8) & 7;
+                gHdr.wanted = flags & 1;
                 if (gDepth.state == 3)
                     gDepth.state = 0;
                 gDepth.request = request;
