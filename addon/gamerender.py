@@ -61,12 +61,22 @@ SEND_INTERVAL = 1 / 60
 FRAME = '.dlr_game_frame'
 ENGINE_ID = 'DLR_DEADLOCK_GAME'
 BRIDGE_PORT = 29001
+# F12s at more pixels than the game window: the game draws at the output size. D3D11's texture limit per side; the
+# video memory its render targets take per pixel (~107 bytes measured on the Hideout, 1080p -> 8K, 2026-12-06),
+# kept to RENDER_MEMORY_SHARE of the budget. Without a budget (old driver) no more pixels than 8K.
+RENDER_SIZE_MAX = 16384
+RENDER_BYTES_PER_PIXEL = 128
+RENDER_MEMORY_SHARE = 0.9
+RENDER_PIXELS_UNKNOWN = 7680 * 4320
 LIVE_FIND_FOR = 5.0  # s after an export to find its model's vertex buffer before giving up on live vertices
 _BRIDGE_COMMAND = struct.Struct('<4sII3f3fff')
 _BRIDGE_STATUS = struct.Struct('<4sIIIIii3f3fff96s')
 # View B, the second live view (native/dlr_bridge/twoview.c): seq, flags (1: draw it), origin, angles, fov, aspect
 _SECOND_VIEW = struct.Struct('<4sII3f3fff')
 _SECOND_STATUS = struct.Struct('<4sIIiiIQ64s')  # state (0 off, 1 drawing, 2 unavailable), applied seq, size, frames
+# Render size (native/dlr_bridge/resolution.c): state (1 available), override w h (0 = the window's), window w h,
+# captured frame w h, video memory budget and use in MB (0 = unknown)
+_RENDER_SIZE_STATUS = struct.Struct('<4s9I')
 _POSE_HEAD = struct.Struct('<4sIIII64s')  # slot, entity index (0 = newest unclaimed by model), flags, count, model
 _POSE_REPLY = struct.Struct('<4sIII3f96s')
 _BIND_HEAD = struct.Struct('<4sIII')
@@ -528,6 +538,19 @@ class Bridge:
         f = _SECOND_STATUS.unpack_from(data)
         return self.seq, {'state': f[1], 'applied': f[2], 'size': (f[3], f[4]), 'published': f[6],
                           'message': f[7].split(b'\0')[0].decode(errors='replace')}
+
+    def render_size(self, size=None):
+        """The size the game renders at: size (w, h) sets it, (0, 0) gives the window its own size back, None only
+        asks. Returns the status, or None from a bridge without it."""
+        packet = b'DLRR' + (struct.pack('<II', *size) if size is not None else b'')
+        with self.lock:
+            self.sock.sendto(packet, self.addr)
+            data, _ = self.sock.recvfrom(4096)
+        if data[:4] != b'DLRR' or len(data) < _RENDER_SIZE_STATUS.size:
+            return None
+        f = _RENDER_SIZE_STATUS.unpack_from(data)
+        return {'state': f[1], 'size': f[2:4], 'window': f[4:6], 'frame': f[6:8], 'budget_mb': f[8],
+                'usage_mb': f[9]}
 
     def wait_applied(self, seq, frames=3, timeout=2.0):
         """Until the game has drawn a few main views with the camera of this sequence number."""
@@ -2072,6 +2095,7 @@ class Link:
         self.toggled_at = None  # last TurnOff/TurnOn sent, until a capture has given the game a tick for it
         self.late = {}  # object name -> LateSpawn: timed out, but the game may still create it
         self.render_frame = None  # last frame rendered while the game clock is frozen
+        self.render_size = None  # (w, h) the game draws at for a render; None: its window's size
         self.paused = False  # the user's Pause Game: the clock stays frozen outside renders too
         self.thawed_until = 0.0  # paused, but running until entities near the moved hero have streamed in
         self.setpos_at = 0.0
@@ -2241,6 +2265,10 @@ class Link:
         if self.bridge is None:
             bridge.close()
         else:
+            try:
+                bridge.render_size((0, 0))  # a Blender that went away mid-render left its size
+            except OSError:
+                pass
             self.poses = PoseChannel()
             # before anything spawns: only models loaded after this can take live vertices
             verts = VertexChannel()
@@ -2410,6 +2438,10 @@ class Link:
             self.verts.close()
             self.verts = None
         if self.bridge:
+            try:
+                self.use_render_size(None)
+            except OSError:
+                pass
             if self.sent_b is not None:
                 try:
                     self.bridge.place_second(None)
@@ -3678,6 +3710,27 @@ class Link:
             except (OSError, TimeoutError) as error:
                 self.error = f'clip start: {error}'
 
+    def use_render_size(self, size, timeout=20.0):
+        """The game draws at size (w, h) from now on, None: at its window's size again. Waits until its views and
+        frames are that size (not for None). False if the bridge can't."""
+        if size == self.render_size:
+            return True
+        if not (self.bridge and isinstance(self.stream, BridgeFrames)):
+            return False
+        status = self.bridge.render_size(size or (0, 0))
+        if status is None or not status['state']:
+            return False
+        self.render_size = size
+        if size is None:
+            return True
+        end = time.time() + timeout
+        while time.time() < end:
+            # the swapchain and every target are made anew: about a second
+            if self.bridge.status()['size'] == size and self.stream.latest is not None and self.stream.size == size:
+                return True
+            time.sleep(0.05)
+        raise TimeoutError(f'the game did not switch to {size[0]} x {size[1]}')
+
     def hold_viewport(self, hold):
         """Renders: while held the game draws no depth of field of its own (dof.py blurs the capture) and no
         viewport render layer (every class shows)."""
@@ -4502,6 +4555,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         self.matte = None
         self.characters = None
         try:
+            self._game_size(scene)
             pixels, depth, proj, layers = self._render_blurred(depsgraph, scene, width, height)
         except Exception as error:
             self.report({'ERROR'}, f'Deadlock (game): {error}')
@@ -4567,6 +4621,20 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         except Exception as error:
             self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
             return {}, None
+
+    def _game_size(self, scene):
+        """Has the game draw this render at the size scene.dlr_game_render_size asks for."""
+        lk = _link
+        if lk is None or not lk.running or not lk.bridge:
+            return
+        size, note = game_render_size(scene, lk)
+        if note and not getattr(self, 'warned_size', False):
+            self.warned_size = True  # animation renders come through here every frame
+            self.report({'WARNING'}, f'Deadlock (game): {note}')
+        if not lk.use_render_size(size) and size and not getattr(self, 'warned_size', False):
+            self.warned_size = True
+            self.report({'WARNING'}, 'Deadlock (game): this game session can\'t draw bigger than its window '
+                                     '(restart Deadlock from Blender after updating the add-on)')
 
     def _render_blurred(self, depsgraph, scene, width, height):
         """_render_pixels, or with motion blur the weighted mean of captures at subframes across the shutter. Depth,
@@ -4708,6 +4776,42 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                               premultiplied=transparent).reshape(-1, 4)
             layers = _defocus_layers(layers, z, camera, depsgraph, proj, width, height)
         return pixels, z, proj, layers
+
+
+def game_render_size(scene, lk):
+    """(size, note): the (w, h) the game should draw a render of this scene at, None for its window's size, and
+    why it was cut down (or '')."""
+    mode = scene.dlr_game_render_size
+    if mode == 'WINDOW':
+        return None, ''
+    (w, h), _region = render_region(scene.render)
+    if mode == 'DOUBLE':
+        w, h = w * 2, h * 2
+    status = lk.bridge.render_size()
+    if status is None or not status['state']:
+        return None, ''
+    window = status['window'] if status['window'][1] else lk.bridge.size
+    if w <= window[0] and h <= window[1]:
+        return None, ''  # the window's frames, averaged down, are as sharp or sharper
+    note = ''
+    scale = min(1.0, RENDER_SIZE_MAX / max(w, h))
+    current = status['size'] if status['size'][1] else window
+    if status['budget_mb']:
+        free = status['budget_mb'] * RENDER_MEMORY_SHARE * 2 ** 20 - status['usage_mb'] * 2 ** 20
+        most = current[0] * current[1] + max(0.0, free) / RENDER_BYTES_PER_PIXEL
+    else:
+        most = RENDER_PIXELS_UNKNOWN
+    if w * h * scale * scale > most:
+        scale = math.sqrt(most / (w * h))
+        note = 'not enough video memory'
+    elif scale < 1:
+        note = f'more than {RENDER_SIZE_MAX} pixels a side'
+    if scale < 1:
+        w, h = max(1, int(w * scale)), max(1, int(h * scale))
+        if w <= window[0] and h <= window[1]:
+            return None, f'{note}: the game draws at its window\'s size'
+        note = f'{note}: the game draws at {w} x {h}'
+    return (w, h), note
 
 
 def render_region(render):
@@ -5347,7 +5451,17 @@ def write_plate(scene, depsgraph, settle=0.5, warn=None):
     """The game plate and its depth for the scene camera into the plate images, at the render size."""
     r = scene.render
     w, h = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
-    rgb, z = camera_plate(scene, depsgraph, w, h, settle, warn)
+    lk = _link
+    size, note = game_render_size(scene, lk) if lk and lk.running and lk.bridge else (None, '')
+    if note and warn:
+        warn(note)
+    try:
+        if lk:
+            lk.use_render_size(size)
+        rgb, z = camera_plate(scene, depsgraph, w, h, settle, warn)
+    finally:
+        if lk:
+            lk.use_render_size(None)
     depth = np.empty((h, w, 4), np.float32)
     # Blender's own background depth: far past anything, but finite (inf breaks the comparison's anti-aliasing)
     depth[..., :3] = np.minimum(z.reshape(h, w), np.float32(1e10))[..., None]
@@ -5584,8 +5698,9 @@ class DLR_OT_game_start(bpy.types.Operator):
         ('dl_midtown', 'Midtown', 'The match map (needs more memory)'),
     ))
     resolution: bpy.props.EnumProperty(name='Game Resolution', default='2160', items=(
-        ('2160', '3840 x 2160', 'Sharpest: renders come from 4K frames (averaged down for smaller outputs). Capped at '
-                                'the screen size'),
+        ('2160', '3840 x 2160', 'Sharpest viewport; renders up to 4K come from 4K frames (averaged down). Capped at '
+                                'the screen size: bigger renders are drawn at their own size (Render Properties > '
+                                'Deadlock Game > Render Resolution)'),
         ('1440', '2560 x 1440', ''),
         ('1080', '1920 x 1080', 'Lightest on the viewport'),
     ))
@@ -6017,6 +6132,9 @@ class DLR_PT_game_render(bpy.types.Panel):
         else:
             col.label(text='Not connected', icon='UNLINKED')
         uitext.label(context, col, 'The game controls are in the 3D view sidebar: Deadlock Rigs > Game', icon='INFO')
+        col.separator()
+        col.label(text='Render Resolution')
+        col.prop(context.scene, 'dlr_game_render_size', text='')
 
 
 def _draw_in_game(context, layout, lk):
@@ -6402,6 +6520,14 @@ def register():
     for key, default in (('rigs', True), ('models', False), ('lights', True)):
         setattr(bpy.types.WindowManager, f'dlr_game_list_{key}', bpy.props.BoolProperty(
             default=default, description='Show or fold the list'))
+    bpy.types.Scene.dlr_game_render_size = bpy.props.EnumProperty(
+        name='Game Resolution', default='OUTPUT',
+        description='The size the game draws F12 and animation renders at. Any size, also bigger than the screen',
+        items=(('OUTPUT', 'Output Size', 'The game draws at the output resolution when it is bigger than the game '
+                                         'window; smaller outputs are averaged down from the window\'s frames'),
+               ('DOUBLE', 'Twice Output', 'The game draws at twice the output resolution, averaged down: smoother '
+                                          'edges, slower, more video memory'),
+               ('WINDOW', 'Game Window', 'The game draws at its window\'s size, scaled to the output')))
     bpy.types.Scene.dlr_game_world = bpy.props.EnumProperty(
         name='In the Game', options={'ENUM_FLAG'}, update=_world_changed,
         items=[(gid, label, desc) for gid, label, desc, *_ in WORLD_GROUPS],
@@ -6547,6 +6673,10 @@ def _render_finished(*_args):
         _link.render_shown = None
         _link.release_time()
         _link.hold_viewport(False)
+        try:
+            _link.use_render_size(None)
+        except OSError as error:
+            _link.error = f'render size: {error}'
         if hid and not bpy.app.timers.is_registered(_show_render_hidden):
             # F12 runs this handler on the render thread: the depsgraph only from the main thread
             bpy.app.timers.register(_show_render_hidden, first_interval=0.0)
@@ -6587,6 +6717,7 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    del bpy.types.Scene.dlr_game_render_size
     for name in LAYER_DESCRIPTIONS:
         delattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}')
     del bpy.types.ViewLayer.dlr_game_viewport_layer

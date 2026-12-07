@@ -59,6 +59,11 @@ F12 and animation renders come from the game. The camera's roll, Clip Start/End 
 render region are followed. If the camera is wider than the game can draw (120 degrees vertical), the Game panel
 warns, since the edges would be stretched.
 
+- **Render Resolution** (Render tab > Deadlock Game): renders bigger than the game window are drawn by the game at the
+  output size, also past what your screen can show (8K and more; the window itself stays as it is). **Twice
+  Output** draws at double the output size and averages it down for smoother edges. **Game Window** scales the
+  window's frames instead. Bigger sizes take more video memory (8K about 3.5 GB more than 1080p): if it doesn't
+  fit, the game draws as big as fits and the render says so.
 - **Depth of field**: the camera's Depth of Field settings (focus, F-stop, blades, rotation, ratio) blur the game's
   frame by its own depth, with a preview in the viewport.
 - **Motion Blur** (Render tab): position, shutter and shutter curve as in Eevee. Eevee's Steps field sets how many

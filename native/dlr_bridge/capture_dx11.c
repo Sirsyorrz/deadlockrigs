@@ -30,6 +30,7 @@ static const GUID kIID_IDXGISwapChain1 = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3
 #define SWAPCHAIN_PRESENT 8
 #define SWAPCHAIN_GET_BUFFER 9
 #define SWAPCHAIN_PRESENT1 22
+#define SWAPCHAIN_RESIZE_BUFFERS 13
 #define DEVICE_CREATE_BUFFER 3
 #define DEVICE_CREATE_TEXTURE2D 5
 #define DEVICE_GET_IMMEDIATE_CONTEXT 40
@@ -70,6 +71,10 @@ struct SwapChainDesc {
 
 typedef HRESULT(__stdcall *DxPresent)(void *, u32, u32);
 typedef HRESULT(__stdcall *DxPresent1)(void *, u32, u32, const void *);
+typedef HRESULT(__stdcall *ResizeBuffersFn)(void *, u32, u32, u32, u32, u32);
+static ResizeBuffersFn gResizeBuffers;  // resolution.c
+static HRESULT __stdcall resize_buffers_hook(void *, u32, u32, u32, u32, u32);
+static void res_present(void *swapchain);  // resolution.c
 typedef HRESULT(__stdcall *DxCreateDeviceAndSwapChain)(void *, u32, HANDLE, u32, const u32 *, u32, u32,
                                                         const struct SwapChainDesc *, void **, void **, u32 *, void **);
 typedef HANDLE(__stdcall *CreateWindowExWFn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HANDLE,
@@ -153,17 +158,24 @@ static struct DxRing gDxB = {gTwoCap.ring};
 static struct DxRing *const kDxRings[] = {&gDxMain, &gDxB};
 
 // Ring slot states (render thread unless noted): 0 free, 1 copy issued, 2 mapped (the reader thread takes it),
-// 3 reader publishing, 4 published (unmap).
-static void dx_drop_staging(struct DxRing *r) {
+// 3 reader publishing, 4 published (unmap), 5 being dropped. 2 -> 3 and 2 -> 5 are compare-exchanges: the reader
+// must never copy out of a staging texture the render thread is unmapping (a frame size change mid-copy crashed).
+// 0 when a slot is the reader's right now; dropped slots stay dropped, the caller tries again on a later present.
+static int dx_drop_staging(struct DxRing *r) {
     for (int i = 0; i < RING; i++) {
         struct CaptureSlot *slot = &r->slots[i];
-        if (slot->state == 2 || slot->state == 4)
+        u32 mapped = 2;
+        if (!__atomic_compare_exchange_n(&slot->state, &mapped, 5, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            mapped == 3)
+            return 0;
+        if (mapped == 2 || mapped == 4)
             ((void(__stdcall *)(void *, void *, u32))VT(gDx.context, CONTEXT_UNMAP))(gDx.context, slot->staging, 0);
         if (slot->staging)
             RELEASE(slot->staging);
         slot->staging = 0;
-        slot->state = 0;
+        __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
     }
+    return 1;
 }
 
 static int dx_busy(const struct DxRing *r) {
@@ -180,8 +192,8 @@ static void dx_reset(void) {
         RELEASE(gDxV.staging);
     gDxV.staging = 0;
     if (gDx.context) {
-        dx_drop_staging(&gDxMain);
-        dx_drop_staging(&gDxB);
+        while (!dx_drop_staging(&gDxMain) || !dx_drop_staging(&gDxB))
+            Sleep(1);
         RELEASE(gDx.context);
     }
     if (gDx.device)
@@ -259,11 +271,10 @@ static int dx_capture(struct DxRing *r, void *swapchain) {
         return -1;
     }
     if (desc.width != r->width || desc.height != r->height || desc.format != r->dxgi_format) {
-        if (dx_busy(r)) {
+        if (!dx_drop_staging(r)) {
             RELEASE(back);
             return -1;
         }
-        dx_drop_staging(r);
         r->width = desc.width;
         r->height = desc.height;
         r->dxgi_format = desc.format;
@@ -336,6 +347,7 @@ static void dx_present_common(void *swapchain, u32 flags) {
         return;
     }
     count_present();
+    res_present(swapchain);
     dx_keep_routed();
     if ((gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done) &&
         (gDx.context || dx_bind(swapchain)))
@@ -383,11 +395,11 @@ static DWORD WINAPI dx_reader_thread(void *arg) {
                     b = r;
                 }
             }
-        if (!slot) {
+        u32 mapped = 2;
+        if (!slot || !__atomic_compare_exchange_n(&slot->state, &mapped, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             Sleep(1);
             continue;
         }
-        __atomic_store_n(&slot->state, 3, __ATOMIC_RELEASE);
         if (b)
             publish_to(&gTwoCap.out, gTwoCap.path, slot);
         else
@@ -700,6 +712,7 @@ static void install_dx11(void) {
     }
     void **vtable = *(void ***)swapchain;
     int ok = swap_vtable_entry(&vtable[SWAPCHAIN_PRESENT], (void *)dx_present_hook, (void **)&gDx.present);
+    swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_BUFFERS], (void *)resize_buffers_hook, (void **)&gResizeBuffers);
     void *swapchain1 = 0;
     if (ok && ((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, 0))(swapchain, &kIID_IDXGISwapChain1,
                                                                                       &swapchain1) >= 0 &&

@@ -1,0 +1,206 @@
+// Render size override: the game renders at a size of Blender's choosing, also bigger than the screen lets a
+// window be. Nothing touches the window (the window manager clamps it to the screen); the engine is told the client
+// area has that size, through tier0 imports swapped in the importing modules' import tables:
+// - rendersystemdx11 polls Plat_GetWindowClientSizeOsSpecific for each swapchain's window and makes the swapchain
+//   anew when the answer changes, at the mode's size, then ResizeBuffers(0, 0) it (the window's size, which DXGI
+//   reads itself: resize_buffers_hook, capture_dx11.c's probe swaps it in the swapchain class);
+// - engine2's frame loop sizes the views and their targets from Plat_GetWindowClientBounds, other engine2 and
+//   client.dll code reads Plat_GetWindowClientSize.
+// D3D11 only (sessions run -dx11). View B's hidden window keeps its real size: twoview.c makes B in the main
+// mode, so B follows. Included by bridge.c.
+
+typedef void(__fastcall *ClientSizeOsFn)(HANDLE, i32 *, i32 *);
+
+typedef void(__fastcall *ClientSizeFn)(void *, i32 *, i32 *);
+typedef void(__fastcall *ClientBoundsFn)(void *, i32 *, i32 *, i32 *, i32 *);
+
+static ClientSizeOsFn gClientSizeOs;
+static ClientSizeFn gClientSize;
+static ClientBoundsFn gClientBounds;
+static volatile u64 gRenderSize;  // width | height << 32, 0 = the window's own size
+static volatile u64 gWindowSize;  // the main window's real client size, last seen
+
+static struct {
+    char magic[4];  // "DLRR"
+    u32 state;      // 0 not installed, 1 installed
+    u32 width, height;                // the override (0 = off)
+    u32 window_width, window_height;  // the main window's real client size
+    u32 frame_width, frame_height;    // the captured frame now
+    u32 budget_mb, usage_mb;          // the game's video memory budget and use (DXGI), 0 if unknown
+} gResStatus = {{'D', 'L', 'R', 'R'}};
+
+static void __fastcall client_size_os_hook(HANDLE window, i32 *width, i32 *height) {
+    gClientSizeOs(window, width, height);
+    if (window == gTwo.window)
+        return;
+    __atomic_store_n(&gWindowSize, (u64)(u32)*width | (u64)(u32)*height << 32, __ATOMIC_RELAXED);
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
+    if (size) {
+        *width = (i32)(u32)size;
+        *height = (i32)(size >> 32);
+    }
+}
+
+// The engine's own view of the window (engine2 sizes the views and their targets from it, client.dll its
+// screen-space maths). Only the game's main window is a PlatWindow here.
+static void __fastcall client_size_hook(void *window, i32 *width, i32 *height) {
+    gClientSize(window, width, height);
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
+    if (size && window) {
+        *width = (i32)(u32)size;
+        *height = (i32)(size >> 32);
+    }
+}
+
+// engine2's frame loop: x, y, width, height of the client area; the frame's view size comes from it.
+static void __fastcall client_bounds_hook(void *window, i32 *x, i32 *y, i32 *width, i32 *height) {
+    gClientBounds(window, x, y, width, height);
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
+    if (size && window) {
+        *width = (i32)(u32)size;
+        *height = (i32)(size >> 32);
+    }
+}
+
+static int ascii_iequal(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        char x = *a >= 'A' && *a <= 'Z' ? *a + 32 : *a, y = *b >= 'A' && *b <= 'Z' ? *b + 32 : *b;
+        if (x != y)
+            return 0;
+    }
+    return *a == *b;
+}
+
+// Swaps module's import of name (an export of from) for hook. 1 done, 0 not imported, -1 not bound yet (a module
+// still loading: the loader would write the slot again).
+static int patch_import(uptr module, uptr from, const char *dll, const char *name, void *hook) {
+    uptr target = (uptr)GetProcAddress((HANDLE)from, name);
+    u32 pe = *(u32 *)(module + 0x3c);
+    u32 imports = *(u32 *)(module + pe + 24 + 112 + 8);
+    if (!imports || !target)
+        return 0;
+    for (const u32 *d = (const u32 *)(module + imports); d[3]; d += 5) {
+        if (!ascii_iequal((const char *)(module + d[3]), dll))
+            continue;
+        const u64 *names = (const u64 *)(module + (d[0] ? d[0] : d[4]));
+        u64 *slots = (u64 *)(module + d[4]);
+        for (u64 i = 0; names[i]; i++) {
+            if (names[i] >> 63 || slen((const char *)(module + names[i] + 2)) != slen(name) ||
+                !bytes_equal((const u8 *)(module + names[i] + 2), (const u8 *)name, slen(name)))
+                continue;
+            u64 now = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+            if (now == (u64)hook)
+                return 1;
+            if (now != target)
+                return -1;
+            DWORD old;
+            if (!VirtualProtect(&slots[i], 8, 0x04, &old))  // PAGE_READWRITE
+                return 0;
+            __atomic_store_n(&slots[i], (u64)hook, __ATOMIC_RELEASE);
+            VirtualProtect(&slots[i], 8, old, &old);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The renderer makes the swapchain at the mode's size, then resizes its buffers with 0 x 0 (= the window's client
+// size, which DXGI reads itself): that one gets the override too.
+static HRESULT __stdcall resize_buffers_hook(void *swapchain, u32 count, u32 width, u32 height, u32 format, u32 flags) {
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
+    if (size && swapchain != gTwo.dxgi && !width && !height) {
+        width = (u32)size;
+        height = (u32)(size >> 32);
+    }
+    return gResizeBuffers(swapchain, count, width, height, format, flags);
+}
+
+static volatile u32 gMemoryRequest, gMemoryDone;
+
+static const GUID kIID_IDXGIDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+static const GUID kIID_IDXGIAdapter3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+#define DXGI_DEVICE_GET_ADAPTER 7
+#define ADAPTER3_QUERY_VIDEO_MEMORY_INFO 14
+
+// Render thread, in the main view's present: the adapter's local memory budget and use, when asked (status packets
+// ask; the answer is in the next one).
+static void res_present(void *swapchain) {
+    u32 request = __atomic_load_n(&gMemoryRequest, __ATOMIC_ACQUIRE);
+    if (request == gMemoryDone)
+        return;
+    gMemoryDone = request;
+    void *device = 0, *adapter = 0, *adapter3 = 0;
+    typedef HRESULT(__stdcall * QueryFn)(void *, const GUID *, void **);
+    if (((QueryFn)VT(swapchain, SWAPCHAIN_GET_DEVICE))(swapchain, &kIID_IDXGIDevice, &device) < 0 || !device)
+        return;
+    if (((HRESULT(__stdcall *)(void *, void **))VT(device, DXGI_DEVICE_GET_ADAPTER))(device, &adapter) >= 0 && adapter &&
+        ((QueryFn)VT(adapter, 0))(adapter, &kIID_IDXGIAdapter3, &adapter3) >= 0 && adapter3) {
+        u64 info[4] = {0};  // budget, current usage, available for reservation, current reservation
+        if (((HRESULT(__stdcall *)(void *, u32, u32, u64 *))VT(adapter3, ADAPTER3_QUERY_VIDEO_MEMORY_INFO))(
+                adapter3, 0, 0, info) >= 0) {
+            gResStatus.budget_mb = (u32)(info[0] >> 20);
+            gResStatus.usage_mb = (u32)(info[1] >> 20);
+        }
+        RELEASE(adapter3);
+    }
+    if (adapter)
+        RELEASE(adapter);
+    RELEASE(device);
+}
+
+static const struct {
+    const WCHAR *module;
+    const char *name;
+    void *hook;
+} kSizeImports[] = {
+    {L"rendersystemdx11.dll", "Plat_GetWindowClientSizeOsSpecific", (void *)&client_size_os_hook},
+    {L"engine2.dll", "Plat_GetWindowClientSize", (void *)&client_size_hook},
+    {L"client.dll", "Plat_GetWindowClientSize", (void *)&client_size_hook},
+    {L"engine2.dll", "Plat_GetWindowClientBounds", (void *)&client_bounds_hook},
+};
+
+// Worker thread, once client.dll is in. A module whose imports aren't bound yet is tried again for a while.
+static void install_resolution(void) {
+    uptr tier0 = (uptr)GetModuleHandleW(L"tier0.dll");
+    gClientSizeOs = tier0 ? (ClientSizeOsFn)GetProcAddress((HANDLE)tier0, "Plat_GetWindowClientSizeOsSpecific") : 0;
+    gClientSize = tier0 ? (ClientSizeFn)GetProcAddress((HANDLE)tier0, "Plat_GetWindowClientSize") : 0;
+    gClientBounds = tier0 ? (ClientBoundsFn)GetProcAddress((HANDLE)tier0, "Plat_GetWindowClientBounds") : 0;
+    if (!gClientSizeOs || !gClientSize || !gClientBounds)
+        return log_line("render size: tier0 window functions not found");
+    u32 n = sizeof(kSizeImports) / sizeof(*kSizeImports), done = 0;
+    int state[sizeof(kSizeImports) / sizeof(*kSizeImports)] = {0};
+    for (int tries = 0; tries < 300 && done < n; tries++) {
+        if (tries)
+            Sleep(100);
+        done = 0;
+        for (u32 i = 0; i < n; i++) {
+            uptr module = (uptr)GetModuleHandleW(kSizeImports[i].module);
+            if (state[i] != -1 && tries)
+                done++;
+            else if (!module)
+                done++, state[i] = 0;
+            else if ((state[i] = patch_import(module, tier0, "tier0.dll", kSizeImports[i].name, kSizeImports[i].hook)) != -1)
+                done++;
+        }
+    }
+    gResStatus.state = state[0] == 1 && state[1] == 1 && state[3] == 1 && gResizeBuffers;
+    log_line(gResStatus.state ? "render size hooks installed" : "render size: imports not found, no render size override");
+}
+
+// [width u32, height u32 (0, 0: the window's size)] -> gResStatus; without a size only the status
+static void resolution_request(const u8 *packet, int set) {
+    if (set && gResStatus.state) {
+        u32 width = *(const u32 *)(packet + 4), height = *(const u32 *)(packet + 8);
+        if (width > 16384 || height > 16384 || !width || !height)  // 16384: D3D11's texture limit
+            width = height = 0;
+        __atomic_store_n(&gRenderSize, (u64)width | (u64)height << 32, __ATOMIC_RELAXED);
+    }
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED), window = __atomic_load_n(&gWindowSize, __ATOMIC_RELAXED);
+    gResStatus.width = (u32)size;
+    gResStatus.height = (u32)(size >> 32);
+    gResStatus.window_width = (u32)window;
+    gResStatus.window_height = (u32)(window >> 32);
+    gResStatus.frame_width = gCap.width;
+    gResStatus.frame_height = gCap.height;
+    __atomic_fetch_add(&gMemoryRequest, 1, __ATOMIC_RELEASE);
+}

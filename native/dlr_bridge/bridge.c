@@ -2189,6 +2189,7 @@ static void install_manifest_hook(uptr server) {
 }
 
 #include "capture.c"
+#include "resolution.c"
 
 static DWORD WINAPI net_thread(void *arg) {
     (void)arg;
@@ -2437,6 +2438,11 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gSecondStatus, sizeof(gSecondStatus), 0, &from, from_len);
             continue;
         }
+        if ((n == 4 || n == 12) && bytes_equal(packet, (const u8 *)"DLRR", 4)) {
+            resolution_request(packet, n == 12);
+            sendto(s, (const char *)&gResStatus, sizeof(gResStatus), 0, &from, from_len);
+            continue;
+        }
         if (n == sizeof(struct Command) && bytes_equal(packet, (const u8 *)"DLRC", 4)) {
             __atomic_fetch_add(&gLock, 1, __ATOMIC_ACQ_REL);
             memcpy(&gCommand, packet, sizeof(struct Command));
@@ -2479,6 +2485,7 @@ static DWORD WINAPI worker(void *arg) {
         return 0;
     }
     gStatus.state = 1;
+    install_resolution();  // after resolve_client: client.dll's imports are bound by then
     if (!install_add_views_hook())
         second_fail("view B: the add-views routine differs (game update?)");
     uptr scenesystem = (uptr)GetModuleHandleW(L"scenesystem.dll");
