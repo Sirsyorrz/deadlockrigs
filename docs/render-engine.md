@@ -73,8 +73,8 @@ warns, since the edges would be stretched.
 - **Motion Blur** (Render tab): position, shutter and shutter curve as in Eevee. Eevee's Steps field sets how many
   game captures make up each frame (F12 only).
 - **Passes** (View Layer tab): Z and Mist from the game's depth, Normal (world space, with normal maps) from the
-  game's normals debug view, Emission (what glows: effects, flames, fire, lit windows and other self-illuminated
-  surfaces, in Scene Linear units), and Cryptomatte Object, Material and
+  game's normals debug view, Emission (what glows: effects, flames, fire, lit windows, signs, glowing glass and other
+  self-illuminated surfaces, in Scene Linear units), and Cryptomatte Object, Material and
   Asset. Normal takes one more game frame per render frame, Emission two (three with Game Picture). Blender
   objects get their own IDs where they line up with the game's depth; the rest of the frame is one
   "Deadlock world" ID.

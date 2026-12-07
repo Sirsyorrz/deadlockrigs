@@ -1582,10 +1582,13 @@ NO_HDR = ('no HDR colour from the game: Scene Linear, Normal and Emission need a
           'started by this add-on version')
 # mat_fullbright debug views drawn into the HDR scene colour (build 6865, checked on the Hideout): 21 the shading
 # normal (normal maps on) in world space as sRGB-encoded 0.5 n + 0.5, 24 the same without normal maps, 6 only what
-# draws unlit and forward (effects, flames, fire; not the deferred self-illumination). 8 and 22/23 are other
-# encodings, 1 albedo, 2 lighting.
+# draws unlit and forward, 16 (13, 17-20, 25-39 alike) everything forward, lit (characters, translucents, effects).
+# 8 and 22/23 are other encodings, 1 albedo, 2 lighting. The lighting cvars leave the lightmapped world lit but take
+# all light off forward draws: 16 with EMISSION_CVARS is what forward draws emit (effects, translucent self-illum
+# like Midtown's Archmother statue, which 6 misses); deferred self-illumination is in neither.
 NORMAL_VIEW = 21
-EMISSION_VIEW = 6
+EMISSION_VIEW = 16
+EMISSION_CVARS = {'r_directlighting': '0', 'r_indirectlighting': '0', 'r_rendersun': '0'}
 # The scene pass's colour targets at the present (D3D11, build of 11-30): 0 HDR colour (R16G16B16A16), 1 normal +
 # a character mask in alpha (R10G10B10A2), 2 an 8-bit copy of the lit colour, 3 roughness, bloom amount / 20,
 # self-illumination / 10, metalness (R8G8B8A8), 4 lightmap UV (R16G16).
@@ -5224,17 +5227,19 @@ def decode_dxgi(rows, fmt, w):
     return out
 
 
-def capture_debug_view(lk, view, mode):
-    """The HDR scene colour of this view drawn in a mat_fullbright debug view (NORMAL_VIEW, EMISSION_VIEW), and
-    its depth; the game's own setting again after."""
-    before = lk.con.read_cvars(['mat_fullbright']).get('mat_fullbright', '0')
-    lk.con.printed(f'mat_fullbright {mode}')
+def capture_debug_view(lk, view, mode, cvars=None):
+    """The HDR scene colour of this view drawn in a mat_fullbright debug view (NORMAL_VIEW, EMISSION_VIEW) with
+    these cvars set too, and its depth; the game's own settings again after."""
+    settings = {'mat_fullbright': str(mode), **(cvars or {})}
+    before = {name: '0' if name == 'mat_fullbright' else '1' for name in settings}
+    before.update(lk.con.read_cvars(list(settings)))
+    lk.con.printed(*(f'{name} {value}' for name, value in settings.items()))
     try:
         time.sleep(LAYER_SETTLE)
         _rgb, z, colour = capture_with_depth(lk, view, hdr=True)
     finally:
         try:
-            lk.con.printed(f'mat_fullbright {before}')
+            lk.con.printed(*(f'{name} {value}' for name, value in before.items()))
         except TimeoutError:
             pass
         time.sleep(LAYER_SETTLE)
@@ -5244,12 +5249,12 @@ def capture_debug_view(lk, view, mode):
 def capture_emission(lk, view, lit=None):
     """Emission and its depth: the lit HDR colour where the G-buffer marks self-illumination (deferred, so
     EMISSION_VIEW leaves it out; the light on those pixels is ~15 % of them on the Hideout's lit windows), elsewhere
-    EMISSION_VIEW (effects, flames, fire: forward, drawn over the self-illumination in the lit colour). lit: the
-    HDR colour of this view if taken already."""
+    EMISSION_VIEW unlit (effects, flames, fire, translucent self-illumination: forward, drawn over the deferred
+    self-illumination in the lit colour). lit: the HDR colour of this view if taken already."""
     _rgb, _z, gbuffer = capture_with_depth(lk, view, hdr=True, target=SELF_ILLUM_TARGET)
     if lit is None:
         _rgb, _z, lit = capture_with_depth(lk, view, hdr=True)
-    unlit, z = capture_debug_view(lk, view, EMISSION_VIEW)
+    unlit, z = capture_debug_view(lk, view, EMISSION_VIEW, EMISSION_CVARS)
     if not gbuffer.shape == lit.shape == unlit.shape:
         raise OSError('the game\'s frames changed size during the Emission pass')
     glows = gbuffer[..., SELF_ILLUM_CHANNEL] > SELF_ILLUM_MIN
