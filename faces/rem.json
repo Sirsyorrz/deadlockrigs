@@ -32,7 +32,7 @@
   "noseSneer{S}": [{"move": "nare_{s}", "by": [0, 3, 6]}, {"morph": "cheekRaiser{s}", "times": 0.3}],
   "jawOpen": [{"morph": "jawOpen", "half": "jawOpen_50"}],
   "mouthClose": [{"move": "edge_lo", "by": [0, 0, 0.8]}],
-  "jawOpen_mouthClose": [{"morph": "jawOpen", "times": -0.85}],
+  "jawOpen_mouthClose": [{"morph": "jawOpen", "times": -1.0}],
   "jawForward": [{"move": "jaw", "by": [0, -14, 0]}],
   "jawLeft": [{"turn": "jaw", "about": [0, -137.5, -29.6], "axis": [0, 0, 1], "deg": 6}],
   "jawRight": [{"turn": "jaw", "about": [0, -137.5, -29.6], "axis": [0, 0, 1], "deg": -6}],
@@ -52,8 +52,8 @@
   "mouthRollLower": [{"move": "edge_lo", "by": [0, 2, 2]}],
   "mouthShrugUpper": [{"move": "edge_up", "by": [0, 0, 3]}],
   "mouthShrugLower": [{"move": "lower_skin", "by": [0, 0, 4], "mask": "beak"}],
-  "tongueOut": [{"key": "jawOpen", "times": 0.45, "mid": 0.6}, {"move": "tongue_tip", "by": [0, -90, -20]}],
-  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.45}]
+  "tongueOut": [{"key": "jawOpen", "times": 0.45, "mid": 0.6}, {"move": "tongue_tip", "by": [0, -75, -20]}, {"move": "tongue", "by": [0, 0, 12], "mid": 1.0}],
+  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.45}, {"move": "tongue", "by": [0, 15, -22]}]
  },
  "mid": ["eyeBlink{S}", "jawOpen", "tongueOut"],
  "controls": {
