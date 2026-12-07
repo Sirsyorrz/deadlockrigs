@@ -2075,7 +2075,10 @@ if IDLE_POSE:
         # turned round): in the idle pose the grip hand goes where the hold has it
         arm['idle_grip'] = {WEAPON_HOLD[0]: [x for r in WEAPON_HOLD[1] for x in r]}
 for b, v in PROP_POSE.items():
-    pbn = arm.pose.bones[b]
+    # rigdata saved from the game's skeleton can name bones a mod's model lacks
+    pbn = arm.pose.bones.get(b)
+    if pbn is None:
+        continue
     pbn.location, pbn.rotation_quaternion, pbn.scale = v[0:3], v[3:7], v[7:10]
 if WEAPON_HOLD:
     hand, grip_idle, weapon_idle = WEAPON_HOLD
@@ -2601,7 +2604,7 @@ arm['dlrig_physics'] = txt
 if HAVE_CLIPS:
     arm['anim_library'] = '//' + os.path.basename(hero.anims_blend)
     # the add-on's copy of rigdata/ is not ours to rewrite
-    if RIGDATA and not os.environ.get('DLRIG_ADDON'):
+    if RIGDATA and not os.environ.get('DLRIG_ADDON') and os.environ.get('DLRIG_MESH_REPLACED') != '1':
         os.makedirs(os.path.dirname(hero.rigdata), exist_ok=True)
         json.dump(RIGDATA, open(hero.rigdata, 'w'), indent=1, sort_keys=True)
 for o in bpy.data.objects:

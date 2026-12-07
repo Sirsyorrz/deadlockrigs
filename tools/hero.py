@@ -14,6 +14,9 @@ FACES = os.path.join(ROOT, 'faces')
 # raised when a change to the rig build makes earlier rigs wrong, so they show as needing a rebuild. Changes to one
 # hero's own data (heroes.json entry, rigdata, face spec) are caught by rig_stamp's hash without a bump.
 RIG_BUILDER = 6
+# heroes.json keys made for the game's own meshes, left out when a mod swaps the model (pipeline.py sets
+# DLRIG_MESH_REPLACED): the rig is built like a hero without a face
+MESH_KEYS = ('split', 'face', 'drop', 'drop_materials')
 
 
 def heroes():
@@ -25,6 +28,9 @@ class Hero:
         cfg = next((h for h in heroes() if h['slug'] == slug), None)
         if cfg is None:
             sys.exit(f'unknown hero {slug!r}; see heroes.json')
+        self.stamp_cfg = cfg
+        if os.environ.get('DLRIG_MESH_REPLACED') == '1':
+            cfg = {k: v for k, v in cfg.items() if k not in MESH_KEYS}
         self.cfg = cfg
         self.slug = slug
         self.name = cfg['name']
@@ -81,7 +87,7 @@ class Hero:
 
     def rig_stamp(self, mods=None):
         """mods: mods.fingerprint of the mods the rig was built with, so a changed or removed mod shows as old."""
-        data = hashlib.sha1(json.dumps(self.cfg, sort_keys=True).encode())
+        data = hashlib.sha1(json.dumps(self.stamp_cfg, sort_keys=True).encode())
         for path in (self.rigdata, os.path.join(FACES, f'{self.slug}.json')):
             if os.path.exists(path):
                 data.update(open(path, 'rb').read())

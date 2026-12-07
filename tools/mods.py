@@ -151,6 +151,30 @@ def touching(pak, models):
     return found
 
 
+def _mesh_blocks(data):
+    """(type, size) of a compiled model's vertex and index buffer blocks."""
+    offset, count = struct.unpack_from('<II', data, 8)
+    out = []
+    for p in range(8 + offset, 8 + offset + 12 * count, 12):
+        kind = data[p:p + 4]
+        if kind in (b'MVTX', b'MIDX'):
+            out.append((kind, struct.unpack_from('<I', data, p + 8)[0]))
+    return out
+
+
+def replaces_mesh(pak, path):
+    """Whether the mods give this model (path with _c) other meshes than the game's, as a model swap does: the
+    hero's split and face data (heroes.json, faces/) are made for the game's vertices and don't fit it."""
+    data, vpk = find(pak, path)
+    if data is None or vpk == pak:
+        return False
+    game = read(pak, path)
+    try:
+        return game is None or _mesh_blocks(data) != _mesh_blocks(game)
+    except struct.error:
+        return True
+
+
 def fingerprint(pak, vpks):
     """What a build from these mods depends on: each vpk's path under game/ with its size and mtime."""
     game = os.path.dirname(os.path.dirname(pak))

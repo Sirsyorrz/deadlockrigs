@@ -551,6 +551,11 @@ class Builder:
         log(f'== {h.name} ({h.model}): {" ".join(steps)}')
         self.from_mods = mods.touching(self.pak, h.models) if self.hero_mods else []
         self.check_source(h)
+        replaced = bool(self.from_mods) and mods.replaces_mesh(self.pak, h.model + '_c')
+        os.environ['DLRIG_MESH_REPLACED'] = '1' if replaced else '0'
+        if replaced:
+            log('  the mod swaps the model: built without face keys')
+            h = hero_mod.Hero(slug)
         for i, step in enumerate(steps):
             self.begin_step(i, len(steps), step)
             getattr(self, step)(h)
