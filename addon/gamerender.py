@@ -1578,6 +1578,14 @@ _DEPTH_STATUS = struct.Struct('<4sIIIIIQ64s')  # magic, state, done request, wid
 _DEPTH_HEADER = struct.Struct('<4sIIIIIIIIIQ')  # magic, version, seq, w, h, format, stride, camera seq, step, views,
 #                                                 present; texels from DEPTH_DATA
 DEPTH_DATA = 4096
+NO_HDR = ('no HDR colour from the game: Scene Linear, Normal and Emission need a D3D11 session (the default) '
+          'started by this add-on version')
+# mat_fullbright debug views drawn into the HDR scene colour (build 6865, checked on the Hideout): 21 the shading
+# normal (normal maps on) in world space as sRGB-encoded 0.5 n + 0.5, 24 the same without normal maps, 6 only what
+# draws unlit (effects, flames, fire; the Hideout's glowing green candles and floor ring are not in it). 8 and 22/23
+# are other encodings, 1 albedo, 2 lighting.
+NORMAL_VIEW = 21
+EMISSION_VIEW = 6
 # The game's near plane (r_nearz default) with an infinite reversed-Z projection: stored depth = NEAR_Z / view z.
 # Measured through the depth copy against the hideout floor (r_nearz 10 scaled the fit exactly). The cvar reads -1
 # (auto) until set; the link sets it to the Clip Start of the camera or view (Link.set_near).
@@ -1890,15 +1898,23 @@ class BridgeFrames:
             time.sleep(0.002)
         return None
 
-    def depth(self, timeout=3.0):
+    def depth(self, timeout=3.0, hdr=False):
         """One snapshot of the scene depth (the bridge copies it where the game copies it, mid-frame): view-axis
-        distance in game units (inf for sky), rows bottom-up, and its tags."""
+        distance in game units (inf for sky), rows bottom-up, and its tags. hdr: also the same frame's HDR scene
+        colour (hdr_colour), returned third."""
         self.depth_request = (getattr(self, 'depth_request', int(time.time()) & 0xffffff) + 1) & 0xffffffff
+        packet = struct.pack('<4sII', b'DLRD', self.depth_request, 1) if hdr else \
+            struct.pack('<4sI', b'DLRD', self.depth_request)
         end = time.time() + timeout
         while True:
             with self.lock:
-                self.sock.sendto(struct.pack('<4sI', b'DLRD', self.depth_request), ('127.0.0.1', self.port))
-                data = self.sock.recv(4096)
+                self.sock.sendto(packet, ('127.0.0.1', self.port))
+                try:
+                    data = self.sock.recv(4096)
+                except TimeoutError:
+                    if hdr:  # a bridge from before the HDR snapshot doesn't answer the longer request
+                        raise OSError(NO_HDR) from None
+                    raise
             f = _DEPTH_STATUS.unpack(data[:_DEPTH_STATUS.size])
             if f[1] == 3:
                 raise OSError('no game depth: ' + f[7].split(b'\0')[0].decode(errors='replace'))
@@ -1920,7 +1936,35 @@ class BridgeFrames:
             stored = raw.view(np.float32)
         with np.errstate(divide='ignore'):
             z = np.where(stored > 0, np.float32(self.near_z) / stored, np.float32(np.inf))
-        return z, {'camera': camera, 'step': step, 'views': views}
+        tags = {'camera': camera, 'step': step, 'views': views}
+        if hdr:
+            return z, tags, self.hdr_colour(present)
+        return z, tags
+
+    def hdr_colour(self, present):
+        """The HDR scene colour the bridge took with the depth snapshot of this present: linear float RGBA (alpha
+        1) as the game's shaders wrote it, before exposure, bloom, vignette and the tonemap, rows bottom-up."""
+        try:
+            with open(self.path + '-hdr', 'rb') as file:
+                data = file.read()
+        except OSError:
+            data = b''
+        if len(data) < DEPTH_DATA or data[:4] != b'DLRH':
+            raise OSError(NO_HDR)
+        _, _, seq, w, h, fmt, stride, _camera, _step, _views, at = _DEPTH_HEADER.unpack_from(data)
+        if at != present:
+            raise OSError(NO_HDR)
+        if seq & 1:
+            raise OSError('the HDR colour file was being written')
+        if len(data) < DEPTH_DATA + h * stride or stride < w * 8:
+            raise OSError('the HDR colour file is cut short')
+        texels = np.frombuffer(data, np.float16 if fmt == 97 else np.uint16, h * stride // 2, DEPTH_DATA)
+        texels = texels.reshape(h, stride // 2)[::-1, :w * 4].reshape(h, w, 4)
+        rgba = texels.astype(np.float32)
+        if fmt != 97:
+            rgba *= np.float32(1 / 65535)
+        rgba[..., 3] = 1.0
+        return rgba
 
     def stop(self):
         try:
@@ -4553,6 +4597,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         result = self.begin_result(0, 0, width, height)
         depth, proj, layers = None, None, {}
         self.matte = None
+        self.extra_passes = {}
         self.characters = None
         try:
             self._game_size(scene)
@@ -4573,6 +4618,11 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if mist_pass is not None:
             mist = np.ones((height, width), np.float32) if proj is None else _mist(depth, proj, scene.world)
             mist_pass.rect.foreach_set(np.ascontiguousarray(mist, np.float32).ravel())
+        for name in ('Normal', 'Emit'):
+            extra_pass = passes.get(name)
+            if extra_pass is not None:
+                rgb = self.extra_passes.get(name, np.zeros((width * height, 3), np.float32))
+                extra_pass.rect.foreach_set(np.ascontiguousarray(rgb, np.float32).ravel())
         for name in wanted_layers(depsgraph.view_layer):
             layer_pass = passes.get(name)
             if layer_pass is not None:
@@ -4600,6 +4650,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             self.register_pass(scene, renderlayer, 'Depth', 1, 'Z', 'VALUE')
         if renderlayer.use_pass_mist:
             self.register_pass(scene, renderlayer, 'Mist', 1, 'Z', 'VALUE')
+        if renderlayer.use_pass_normal:
+            self.register_pass(scene, renderlayer, 'Normal', 3, 'XYZ', 'VECTOR')
+        if renderlayer.use_pass_emit:
+            self.register_pass(scene, renderlayer, 'Emit', 3, 'RGB', 'COLOR')
         for name in wanted_layers(renderlayer):
             self.register_pass(scene, renderlayer, name, 4, 'RGBA', 'COLOR')
         for kind in crypto.wanted_kinds(renderlayer):
@@ -4621,6 +4675,12 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         except Exception as error:
             self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
             return {}, None
+
+    def _warn_once(self, key, text):
+        warned = self.__dict__.setdefault('warned', set())  # animation renders come through here every frame
+        if key not in warned:
+            warned.add(key)
+            self.report({'WARNING'}, text)
 
     def _game_size(self, scene):
         """Has the game draw this render at the size scene.dlr_game_render_size asks for."""
@@ -4726,15 +4786,32 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         layer_names = wanted_layers(layer)
+        linear = scene.dlr_game_colour == 'LINEAR'
+        views = {name: mode for name, mode, on in (('Normal', NORMAL_VIEW, layer.use_pass_normal),
+                                                   ('Emit', EMISSION_VIEW, layer.use_pass_emit)) if on and characters}
         want_depth = (use_dof or layer.use_pass_z or layer.use_pass_mist or bool(layer_names)
-                      or bool(crypto.wanted_kinds(layer)))
+                      or bool(crypto.wanted_kinds(layer)) or linear or bool(views))
         z = None
         game_layers = {}
         masks = {}
+        debug = {}
         self.characters = None
         if want_depth and isinstance(lk.stream, BridgeFrames) and lk.bridge:
             with lk.shot_lock:
-                frame, z = capture_with_depth(lk, view)
+                frame = None
+                if linear:
+                    try:
+                        _display, z, frame = capture_with_depth(lk, view, hdr=True)
+                    except OSError as error:
+                        self._warn_once('hdr', f'Deadlock (game): the game\'s picture instead of Scene Linear: {error}')
+                if frame is None:
+                    frame, z = capture_with_depth(lk, view)
+                for name, mode in views.items():
+                    try:
+                        debug[name] = capture_debug_view(lk, view, mode)
+                    except (OSError, TimeoutError) as error:
+                        label = 'Emission' if name == 'Emit' else name
+                        self._warn_once(name, f'Deadlock (game): no {label} pass: {error}')
                 if layer_names:
                     try:
                         game_layers = capture_layers(lk, view, layer_names, z, masks)
@@ -4754,8 +4831,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             finally:
                 os.remove(path)
         if want_depth and z is None:
-            self.report({'WARNING'}, 'Deadlock (game): depth of field, the Z, Mist and Cryptomatte passes and the '
-                                     'layers need the bridge\'s frame capture (no game depth in this session)')
+            self.report({'WARNING'}, 'Deadlock (game): depth of field, Scene Linear, the Z, Mist, Normal, Emission '
+                                     'and Cryptomatte passes and the layers need the bridge\'s frame capture (no '
+                                     'game depth in this session)')
         pixels = _resample(frame, view, proj, width, height)
         if z is None:
             return pixels, None, None, {}
@@ -4764,6 +4842,15 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         pixels, z = _clip_far(pixels, z, far, transparent)
         if 'Characters' in masks:
             self.characters = _resample_nearest(masks['Characters'], view, proj, width, height)
+        for name, (colour, debug_z) in debug.items():
+            if name == 'Normal':
+                colour = np.concatenate((normals_from_view(colour, debug_z), colour[..., 3:]), axis=-1)
+            rgb = _resample(colour, view, proj, width, height)[:, :3].copy()
+            if name == 'Normal':
+                length = np.linalg.norm(rgb, axis=-1, keepdims=True)
+                rgb = np.where(length > 1e-4, rgb / np.maximum(length, 1e-4), np.float32(0))
+            rgb[~(z.reshape(-1) <= np.float32(far))] = 0.0
+            self.extra_passes[name] = rgb.astype(np.float32)
         layers = {}
         for name, (rgba, layer_z) in game_layers.items():
             rgba = _resample(rgba, view, proj, width, height)
@@ -5091,17 +5178,49 @@ def camera_frame(context, width, height):
     return _resample(lk.capture_stream(view), view, proj, width, height)
 
 
-def capture_with_depth(lk, view):
-    """A bridge frame of this view and the game depth of the same camera (game units, view axis, inf for sky)."""
+def capture_with_depth(lk, view, hdr=False):
+    """A bridge frame of this view and the game depth of the same camera (game units, view axis, inf for sky);
+    hdr: (frame, depth, the HDR scene colour of the depth's frame)."""
     # Held across both: a Rendered viewport's view thread placing its camera between the frame and the depth grab
     # gave the depth of the viewport's view (its seq then also passed the tag check).
     with lk.shot_lock:
         for _ in range(3):
             rgb = lk.capture_stream(view)
-            z, tags = lk.stream.depth()
+            if hdr:
+                z, tags, colour = lk.stream.depth(hdr=True)
+            else:
+                (z, tags), colour = lk.stream.depth(), None
             if tags['camera'] == lk.bridge.seq:
-                return rgb, z
+                return (rgb, z, colour) if hdr else (rgb, z)
     raise TimeoutError('the game depth never showed this camera')
+
+
+def capture_debug_view(lk, view, mode):
+    """The HDR scene colour of this view drawn in a mat_fullbright debug view (NORMAL_VIEW, EMISSION_VIEW), and
+    its depth; the game's own setting again after."""
+    before = lk.con.read_cvars(['mat_fullbright']).get('mat_fullbright', '0')
+    lk.con.printed(f'mat_fullbright {mode}')
+    try:
+        time.sleep(LAYER_SETTLE)
+        _rgb, z, colour = capture_with_depth(lk, view, hdr=True)
+    finally:
+        try:
+            lk.con.printed(f'mat_fullbright {before}')
+        except TimeoutError:
+            pass
+        time.sleep(LAYER_SETTLE)
+    return colour, z
+
+
+def normals_from_view(colour, z):
+    """World-space unit normals (Blender's axes are the game's) out of NORMAL_VIEW's colour, 0 for the sky."""
+    c = np.clip(colour[..., :3], 0.0, 1.0)
+    encoded = np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+    n = encoded * np.float32(2) - np.float32(1)
+    length = np.linalg.norm(n, axis=-1, keepdims=True)
+    n = np.where(length > 1e-4, n / np.maximum(length, 1e-4), 0.0)
+    n[~np.isfinite(z)] = 0.0
+    return n.astype(np.float32)
 
 
 def capture_layers(lk, view, names, full_z, masks=None):
@@ -6135,6 +6254,8 @@ class DLR_PT_game_render(bpy.types.Panel):
         col.separator()
         col.label(text='Render Resolution')
         col.prop(context.scene, 'dlr_game_render_size', text='')
+        col.label(text='Colour')
+        col.prop(context.scene, 'dlr_game_colour', text='')
 
 
 def _draw_in_game(context, layout, lk):
@@ -6234,7 +6355,12 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col = layout.column()
         col.prop(context.view_layer, 'use_pass_z')
         col.prop(context.view_layer, 'use_pass_mist')
-        uitext.label(context, col, 'From the game\'s depth (F12 only). Mist settings: World tab', icon='INFO')
+        col.prop(context.view_layer, 'use_pass_normal')
+        uitext.label(context, col, 'From the game\'s depth and normals (F12 only). Mist settings: World tab',
+                     icon='INFO')
+        col = layout.column(heading='Light')
+        col.prop(context.view_layer, 'use_pass_emit', text='Emission')
+        uitext.label(context, col, 'What glows without lighting, in Scene Linear units', icon='INFO')
         col = layout.column(heading='Layers')
         for name in LAYER_CLASSES:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
@@ -6528,6 +6654,13 @@ def register():
                ('DOUBLE', 'Twice Output', 'The game draws at twice the output resolution, averaged down: smoother '
                                           'edges, slower, more video memory'),
                ('WINDOW', 'Game Window', 'The game draws at its window\'s size, scaled to the output')))
+    bpy.types.Scene.dlr_game_colour = bpy.props.EnumProperty(
+        name='Game Colour', default='DISPLAY',
+        description='What the Combined pass of F12 and animation renders holds',
+        items=(('DISPLAY', 'Game Picture', 'The frame the game shows: exposed, bloomed, vignetted and tonemapped'),
+               ('LINEAR', 'Scene Linear', 'The game\'s HDR scene before its exposure, bloom, vignette and tonemap, '
+                                          'for EXR and grading. Same scale as the add-on\'s Blender map renders: '
+                                          'the Game Look compositor turns it into the game\'s picture')))
     bpy.types.Scene.dlr_game_world = bpy.props.EnumProperty(
         name='In the Game', options={'ENUM_FLAG'}, update=_world_changed,
         items=[(gid, label, desc) for gid, label, desc, *_ in WORLD_GROUPS],
@@ -6718,6 +6851,7 @@ def unregister():
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
     del bpy.types.Scene.dlr_game_render_size
+    del bpy.types.Scene.dlr_game_colour
     for name in LAYER_DESCRIPTIONS:
         delattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}')
     del bpy.types.ViewLayer.dlr_game_viewport_layer

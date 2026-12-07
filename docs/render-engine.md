@@ -64,11 +64,18 @@ warns, since the edges would be stretched.
   Output** draws at double the output size and averages it down for smoother edges. **Game Window** scales the
   window's frames instead. Bigger sizes take more video memory (8K about 3.5 GB more than 1080p): if it doesn't
   fit, the game draws as big as fits and the render says so.
+- **Colour** (Render tab > Deadlock Game): **Game Picture** is the frame the game shows. **Scene Linear** is the
+  game's HDR scene before its exposure, bloom, vignette and tonemap, for EXR output and grading. It is on the same
+  scale as the add-on's Blender map renders: the Game Look compositor of a linked map turns it back into close to
+  the game's picture. Needs a D3D11 session (the default).
 - **Depth of field**: the camera's Depth of Field settings (focus, F-stop, blades, rotation, ratio) blur the game's
   frame by its own depth, with a preview in the viewport.
 - **Motion Blur** (Render tab): position, shutter and shutter curve as in Eevee. Eevee's Steps field sets how many
   game captures make up each frame (F12 only).
-- **Passes** (View Layer tab): Z and Mist from the game's depth, and Cryptomatte Object, Material and Asset. Blender
+- **Passes** (View Layer tab): Z and Mist from the game's depth, Normal (world space, with normal maps) from the
+  game's normals debug view, Emission (what glows without lighting: effects, flames, fire, in Scene Linear units;
+  some glowing map surfaces are missing from it), and Cryptomatte Object, Material and
+  Asset. Normal and Emission each take one more game frame per render frame. Blender
   objects get their own IDs where they line up with the game's depth; the rest of the frame is one
   "Deadlock world" ID.
 - **Layers** (View Layer tab): render only World, Characters or Effects, with soft edges and alpha, so they can be

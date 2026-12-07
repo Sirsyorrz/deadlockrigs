@@ -509,6 +509,18 @@ static struct {
     char message[64];
 } gDepth;
 
+// Scene colour snapshot: the HDR scene target (linear, before exposure, bloom and the tonemap) taken with a depth
+// snapshot when the add-on asks (DLRD flags 1), at the end of the depth's frame. "<frame file>-hdr": the depth
+// file's header with magic "DLRH", texels as the target stores them (RGBA16F, 8 bytes). D3D11 only.
+static struct {
+    volatile u32 wanted;  // the latest request's flag
+    volatile u32 copied;  // 1: the armed snapshot's colour is in the readback texture, 2: none this time
+    u32 width, height, format, texel;
+    HANDLE file, mapping;
+    u8 *view;
+    u64 view_size;
+} gHdr;
+
 static struct {
     char magic[4];  // "DLRD"
     u32 state, done, width, height, format;
@@ -635,37 +647,73 @@ static void depth_fail(const char *text) {
     gDepth.done = gDepth.request;
 }
 
+// "<frame file><suffix>" mapped at least `size` bytes (grown, never shrunk). 0 with the reason in *error.
+static u8 *snapshot_file(HANDLE *file, HANDLE *mapping, u8 **view, u64 *view_size, const char *suffix, u64 size,
+                         const char **error) {
+    if (*view && size <= *view_size)
+        return *view;
+    if (*view)
+        UnmapViewOfFile(*view);
+    if (*mapping)
+        CloseHandle(*mapping);
+    *view = 0;
+    *mapping = 0;
+    if (!*file) {
+        WCHAR path[310];
+        u32 n = 0;
+        for (; gCap.path[n]; n++)
+            path[n] = gCap.path[n];
+        for (u32 i = 0; suffix[i]; i++)
+            path[n++] = suffix[i];
+        path[n] = 0;
+        *file = CreateFileW(path, 0xC0000000, 7, 0, 4, 0x80, 0);
+        if (*file == (HANDLE)-1) {
+            *file = 0;
+            *error = "could not open a snapshot file";
+            return 0;
+        }
+    }
+    *mapping = CreateFileMappingW(*file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);
+    *view = *mapping ? MapViewOfFile(*mapping, 2, 0, 0, size) : 0;
+    if (!*view) {
+        *error = "could not map a snapshot file";
+        return 0;
+    }
+    *view_size = size;
+    return *view;
+}
+
+// Before publish_depth: the add-on reads the colour once the depth is done.
+static void publish_hdr(const u8 *texels, u32 pitch) {
+    u32 row = gHdr.width * gHdr.texel;
+    const char *error = 0;
+    u8 *view = snapshot_file(&gHdr.file, &gHdr.mapping, &gHdr.view, &gHdr.view_size, "-hdr",
+                             FILE_HEADER + (u64)row * gHdr.height, &error);
+    if (!view)
+        return log_line(error);  // the depth goes on; the add-on finds no -hdr for its present
+    struct DepthHeader *h = (struct DepthHeader *)view;
+    __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
+    memcpy(h->magic, "DLRH", 4);
+    h->version = 1;
+    h->width = gHdr.width;
+    h->height = gHdr.height;
+    h->format = gHdr.format;
+    h->stride = row;
+    h->applied_seq = gDepth.applied_seq;
+    h->step_done = gDepth.step_done;
+    h->views = gDepth.views;
+    h->present = gDepth.recorded_at;
+    for (u32 y = 0; y < gHdr.height; y++)
+        fast_copy(view + FILE_HEADER + (u64)y * row, texels + (u64)y * pitch, row);
+    __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
+}
+
 // texels: rows `pitch` bytes apart, `texel` bytes each; the depth's 4 bytes are the first of each texel.
 static void publish_depth(const u8 *texels, u32 pitch, u32 texel) {
     u64 bytes = (u64)gDepth.width * gDepth.height * 4, size = FILE_HEADER + bytes;
-    if (!gDepth.view || size > gDepth.view_size) {
-        if (gDepth.view)
-            UnmapViewOfFile(gDepth.view);
-        if (gDepth.mapping)
-            CloseHandle(gDepth.mapping);
-        gDepth.view = 0;
-        gDepth.mapping = 0;
-        if (!gDepth.file) {
-            WCHAR path[310];
-            u32 n = 0;
-            for (; gCap.path[n]; n++)
-                path[n] = gCap.path[n];
-            const char *suffix = "-depth";
-            for (u32 i = 0; suffix[i]; i++)
-                path[n++] = suffix[i];
-            path[n] = 0;
-            gDepth.file = CreateFileW(path, 0xC0000000, 7, 0, 4, 0x80, 0);
-            if (gDepth.file == (HANDLE)-1) {
-                gDepth.file = 0;
-                return depth_fail("could not open the depth file");
-            }
-        }
-        gDepth.mapping = CreateFileMappingW(gDepth.file, 0, 4, (DWORD)(size >> 32), (DWORD)size, 0);
-        gDepth.view = gDepth.mapping ? MapViewOfFile(gDepth.mapping, 2, 0, 0, size) : 0;
-        if (!gDepth.view)
-            return depth_fail("could not map the depth file");
-        gDepth.view_size = size;
-    }
+    const char *error = 0;
+    if (!snapshot_file(&gDepth.file, &gDepth.mapping, &gDepth.view, &gDepth.view_size, "-depth", size, &error))
+        return depth_fail(error);
     struct DepthHeader *h = (struct DepthHeader *)gDepth.view;
     __atomic_fetch_add(&h->seq, 1, __ATOMIC_ACQ_REL);
     memcpy(h->magic, "DLRD", 4);

@@ -875,6 +875,10 @@ static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
         dx_depth_copied(context, source);
 }
 
+static void dx_hdr_keep(void *resource);
+static void dx_hdr_copy(void);
+static void dx_hdr_publish(void);
+
 // Render thread, in the present: arm a requested snapshot, publish a recorded one once its frame has run.
 static void dx_depth_present(void) {
     if (gDepth.state == 0 && gDepth.request != gDepth.done) {
@@ -884,6 +888,8 @@ static void dx_depth_present(void) {
             return depth_fail("the D3D11 copy hooks are not installed");
         gDxD.armed_at = gCap.presents;
         gDxD.copies = gDxD.depth_copies = 0;
+        gHdr.copied = 0;
+        dx_hdr_keep(0);
         gDepth.state = 1;
     } else if (gDepth.state == 1 && gCap.presents > gDxD.armed_at + DX_DEPTH_GIVE_UP) {
         u32 expected = 1;
@@ -894,8 +900,13 @@ static void dx_depth_present(void) {
                           gDx.context && gDxD.routed && *(void ***)gDx.context == gDxD.routed, ", hook calls ",
                           gDxD.hook_calls);
             depth_fail("the game copied no scene depth");
+            dx_hdr_keep(0);
         }
+    } else if (gDepth.state == 2 && gHdr.wanted && !gHdr.copied && gCap.presents >= gDepth.recorded_at + 1) {
+        dx_hdr_copy();
     } else if (gDepth.state == 2 && gCap.presents >= gDepth.recorded_at + 2) {
+        dx_hdr_publish();
+        dx_hdr_keep(0);
         struct MappedSubresource mapped;
         if (((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
                 gDx.context, CONTEXT_MAP))(gDx.context, gDxD.staging, 0, D3D11_MAP_READ, 0, &mapped) < 0)
@@ -907,7 +918,8 @@ static void dx_depth_present(void) {
 
 // Forced scene clear: the scene pass binds the scene depth and 2+ colour targets, the HDR scene colour
 // (R16G16B16A16) first, and clears that once a frame (probe: 5 targets, ClearRenderTargetView right after binding).
-static int dx_scene_colour(void *context, void *view) {
+// keep: the target's texture, referenced, on a hit.
+static int dx_scene_colour(void *context, void *view, void **keep) {
     void *targets[8] = {0}, *depth = 0;
     ((void(__stdcall *)(void *, u32, void **, void **))VT(context, CONTEXT_OM_GET_RENDER_TARGETS))(context, 8, targets,
                                                                                                   &depth);
@@ -920,6 +932,10 @@ static int dx_scene_colour(void *context, void *view) {
         struct TextureDesc desc;
         ((void(__stdcall *)(void *, void **))VT(view, VIEW_GET_RESOURCE))(view, &resource);
         hit = dx_texture(resource, &desc) && desc.format >= 9 && desc.format <= 14;
+        if (hit && keep) {
+            *keep = resource;
+            resource = 0;
+        }
         if (resource)
             RELEASE(resource);
     }
@@ -931,13 +947,107 @@ static int dx_scene_colour(void *context, void *view) {
     return hit;
 }
 
+// The HDR scene colour of the armed depth snapshot's frame, kept from its clear until the frame's present copies it.
+static struct {
+    void *scene;
+    volatile u32 lock;
+    void *staging;
+    u32 width, height, format;
+} gDxH;
+
+static void dx_hdr_lock(void) {
+    while (__atomic_exchange_n(&gDxH.lock, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+
+static void dx_hdr_unlock(void) {
+    __atomic_store_n(&gDxH.lock, 0, __ATOMIC_RELEASE);
+}
+
+// resource 0 drops the kept one. Game threads keep only while the snapshot is armed (the last scene clear before
+// the depth copy is the depth's frame's).
+static void dx_hdr_keep(void *resource) {
+    dx_hdr_lock();
+    void *old = gDxH.scene;
+    if (resource && gDepth.state != 1) {
+        old = resource;
+    } else {
+        gDxH.scene = resource;
+    }
+    dx_hdr_unlock();
+    if (old)
+        RELEASE(old);
+}
+
+// Render thread, in a present after the depth's frame (the scene colour isn't redrawn before the next frame's scene
+// clear, which comes after this present): the scene colour into the readback texture. gHdr.copied: 1 copied,
+// 2 nothing to copy (the add-on finds no -hdr for this present).
+static void dx_hdr_copy(void) {
+    dx_hdr_lock();
+    void *scene = gDxH.scene;
+    gDxH.scene = 0;
+    dx_hdr_unlock();
+    gHdr.copied = 2;
+    if (!scene)
+        return log_line("hdr: no scene colour seen in the depth's frame");
+    struct TextureDesc desc;
+    // TYPELESS read as float: the game's is R16G16B16A16_TYPELESS viewed as FLOAT
+    if (!dx_texture(scene, &desc) || desc.format < 9 || desc.format > 11 || desc.mips != 1 || desc.array != 1) {
+        RELEASE(scene);
+        return log_line("hdr: the scene colour is not a plain RGBA16 texture");
+    }
+    if (!gDxH.staging || desc.width != gDxH.width || desc.height != gDxH.height || desc.format != gDxH.format) {
+        if (gDxH.staging)
+            RELEASE(gDxH.staging);
+        gDxH.staging = 0;
+        gDxH.width = gDxH.height = gDxH.format = 0;
+        struct TextureDesc staging = desc;
+        staging.usage = D3D11_USAGE_STAGING;
+        staging.bind = staging.misc = 0;
+        staging.cpu_access = D3D11_CPU_ACCESS_READ;
+        if (((HRESULT(__stdcall *)(void *, const struct TextureDesc *, const void *, void **))VT(
+                gDx.device, DEVICE_CREATE_TEXTURE2D))(gDx.device, &staging, 0, &gDxH.staging) < 0) {
+            gDxH.staging = 0;
+            RELEASE(scene);
+            return log_line("hdr: could not create the scene colour readback texture");
+        }
+        gDxH.width = desc.width;
+        gDxH.height = desc.height;
+        gDxH.format = desc.format;
+    }
+    ((DxCopy)dx_context_original(gDx.context, CONTEXT_COPY_RESOURCE))(gDx.context, gDxH.staging, scene);
+    RELEASE(scene);
+    gHdr.width = desc.width;
+    gHdr.height = desc.height;
+    gHdr.format = desc.format == 11 ? 91 : 97;  // Vulkan's R16G16B16A16_UNORM / _SFLOAT
+    gHdr.texel = 8;
+    gHdr.copied = 1;
+}
+
+static void dx_hdr_publish(void) {
+    if (gHdr.copied != 1)
+        return;
+    struct MappedSubresource mapped;
+    if (((HRESULT(__stdcall *)(void *, void *, u32, u32, u32, struct MappedSubresource *))VT(
+            gDx.context, CONTEXT_MAP))(gDx.context, gDxH.staging, 0, D3D11_MAP_READ, 0, &mapped) < 0)
+        return log_line("hdr: could not map the scene colour readback");
+    publish_hdr(mapped.data, mapped.row_pitch);
+    ((void(__stdcall *)(void *, void *, u32))VT(gDx.context, CONTEXT_UNMAP))(gDx.context, gDxH.staging, 0);
+}
+
 static void __stdcall dx_clear_rtv_hook(void *context, void *view, const float *color) {
     float forced[4];
-    if (gClear.enabled && view && dx_scene_colour(context, view)) {
-        for (int i = 0; i < 4; i++)
-            forced[i] = gClear.color[i];
-        color = forced;
-        __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
+    int track = gHdr.wanted && gDepth.state == 1;
+    void *scene = 0;
+    if ((gClear.enabled || track) && view && dx_scene_colour(context, view, track ? &scene : 0)) {
+        if (gClear.enabled) {
+            for (int i = 0; i < 4; i++)
+                forced[i] = gClear.color[i];
+            color = forced;
+            __atomic_fetch_add(&gClear.forced, 1, __ATOMIC_ACQ_REL);
+        }
+        if (scene)
+            dx_hdr_keep(scene);
     }
     ((DxClearView)dx_context_original(context, CONTEXT_CLEAR_RENDER_TARGET_VIEW))(context, view, color);
 }
