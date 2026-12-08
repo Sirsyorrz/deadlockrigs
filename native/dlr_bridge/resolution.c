@@ -3,8 +3,9 @@
 // area has that size, through tier0 imports swapped in the importing modules' import tables:
 // - rendersystemdx11 polls Plat_GetWindowClientSizeOsSpecific for each swapchain's window and makes the swapchain
 //   anew when the answer changes, at the mode's size, then ResizeTarget(mode) and ResizeBuffers(0, 0) it (the
-//   window's size, which DXGI reads itself: resize_buffers_hook, capture_dx11.c's probe swaps it in the swapchain
-//   class). ResizeTarget really resizes the window on Windows (a borderless window isn't held to the screen, Wine's
+//   window's size, which DXGI reads itself with GetClientRect: dxgi.dll's and d3d11.dll's imports of it are swapped
+//   for client_rect_hook). Where that can't be swapped resize_buffers_hook passes the size to ResizeBuffers instead,
+//   which on Windows sends dxgi back into ResizeBuffers until the game dies (see there). ResizeTarget really resizes the window on Windows (a borderless window isn't held to the screen, Wine's
 //   window manager does hold it) and the game then fits it back to the monitor and its buffers with it, so while the
 //   size is overridden it does nothing (resize_target_hook);
 // - engine2's frame loop sizes the views and their targets from Plat_GetWindowClientBounds, other engine2 and
@@ -22,6 +23,9 @@ static ClientSizeFn gClientSize;
 static ClientBoundsFn gClientBounds;
 static volatile u64 gRenderSize;  // width | height << 32, 0 = the window's own size
 static volatile u64 gWindowSize;  // the main window's real client size, last seen
+static volatile HANDLE gMainWindow;  // the main swapchain's window
+static BOOL(WINAPI *gGetClientRect)(HANDLE, i32 *);
+static u32 gClientRectHooks;  // import slots swapped in dxgi.dll and d3d11.dll
 
 static struct {
     char magic[4];  // "DLRR"
@@ -107,6 +111,64 @@ static int patch_import(uptr module, uptr from, const char *dll, const char *nam
     return 0;
 }
 
+// dxgi.dll / d3d11.dll: the window's client size, which ResizeBuffers(0, 0) and DXGI's present scaling read.
+static BOOL WINAPI client_rect_hook(HANDLE window, i32 *rect) {
+    BOOL ok = gGetClientRect(window, rect);
+    u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
+    if (ok && size && window && window == gMainWindow && rect) {
+        rect[0] = rect[1] = 0;
+        rect[2] = (i32)(u32)size;
+        rect[3] = (i32)(size >> 32);
+    }
+    return ok;
+}
+
+// Every slot of module's import tables (plain and delay-loaded, any DLL name: system DLLs import user32 through
+// api sets) that imports name; a delay-load slot not bound yet is taken too, our hook never goes through it. Slots
+// swapped.
+static u32 patch_import_by_name(uptr module, const char *name, void *hook) {
+    u32 pe = *(u32 *)(module + 0x3c), swapped = 0;
+    for (int kind = 0; kind < 2; kind++) {
+        u32 dir = *(u32 *)(module + pe + 24 + 112 + (kind ? 13 : 1) * 8);
+        if (!dir)
+            continue;
+        // plain: 5 dwords (names, time, chain, dll name, slots); delay: 8 dwords (attributes, dll name, handle,
+        // slots, names, ...)
+        for (const u32 *d = (const u32 *)(module + dir); kind ? d[1] : d[3]; d += kind ? 8 : 5) {
+            u32 names_rva = kind ? d[4] : (d[0] ? d[0] : d[4]), slots_rva = kind ? d[3] : d[4];
+            if (!names_rva || !slots_rva)
+                continue;
+            const u64 *names = (const u64 *)(module + names_rva);
+            u64 *slots = (u64 *)(module + slots_rva);
+            for (u64 i = 0; names[i]; i++) {
+                if (names[i] >> 63 || slen((const char *)(module + (u32)names[i] + 2)) != slen(name) ||
+                    !bytes_equal((const u8 *)(module + (u32)names[i] + 2), (const u8 *)name, slen(name)))
+                    continue;
+                DWORD old;
+                if (!VirtualProtect(&slots[i], 8, 0x04, &old))
+                    continue;
+                __atomic_store_n(&slots[i], (u64)hook, __ATOMIC_RELEASE);
+                VirtualProtect(&slots[i], 8, old, &old);
+                swapped++;
+            }
+        }
+    }
+    return swapped;
+}
+
+static void install_client_rect(void) {
+    HANDLE user32 = GetModuleHandleW(L"user32.dll");
+    gGetClientRect = user32 ? (BOOL(WINAPI *)(HANDLE, i32 *))GetProcAddress(user32, "GetClientRect") : 0;
+    if (!gGetClientRect)
+        return;
+    static const WCHAR *const modules[] = {L"dxgi.dll", L"d3d11.dll"};
+    for (int i = 0; i < 2; i++) {
+        uptr module = (uptr)GetModuleHandleW(modules[i]);
+        if (module)
+            gClientRectHooks += patch_import_by_name(module, "GetClientRect", (void *)&client_rect_hook);
+    }
+}
+
 // The renderer makes the swapchain at the mode's size, then resizes its buffers with 0 x 0 (= the window's client
 // size, which DXGI reads itself): that one gets the override too.
 // Any other size asked for while overridden is the window's (a resize the game saw), so it gets the override as well.
@@ -131,7 +193,12 @@ static HRESULT __stdcall resize_buffers_hook(void *swapchain, u32 count, u32 wid
     DWORD me = GetCurrentThreadId();
     u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
     u32 asked_width = width, asked_height = height;
-    if (size && swapchain != gTwo.dxgi) {
+    if (swapchain != gTwo.dxgi) {
+        struct SwapChainDesc desc;
+        if (((HRESULT(__stdcall *)(void *, struct SwapChainDesc *))VT(swapchain, SWAPCHAIN_GET_DESC))(swapchain, &desc) >= 0)
+            gMainWindow = desc.window;
+    }
+    if (size && swapchain != gTwo.dxgi && !gClientRectHooks) {
         width = (u32)size;
         height = (u32)(size >> 32);
     }
@@ -248,7 +315,12 @@ static void install_resolution(void) {
         }
     }
     gResStatus.state = state[0] == 1 && state[1] == 1 && state[3] == 1 && gResizeBuffers;
-    log_line(gResStatus.state ? "render size hooks installed" : "render size: imports not found, no render size override");
+    install_client_rect();
+    if (gResStatus.state)
+        dx_log_counts("render size hooks installed, GetClientRect slots in dxgi/d3d11 ", gClientRectHooks,
+                      ", ResizeBuffers gets the size itself ", !gClientRectHooks, ", tier0 imports ", n);
+    else
+        log_line("render size: imports not found, no render size override");
 }
 
 // [width u32, height u32 (0, 0: the window's size)] -> gResStatus; without a size only the status
