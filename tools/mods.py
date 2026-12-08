@@ -50,11 +50,15 @@ def search_vpks(pak):
     """Every pakNN_dir.vpk the game mounts, highest priority first (mods come before the game's own pak01)."""
     out = []
     for folder in search_folders(pak):
-        for i in range(1, 99):
-            vpk = os.path.join(folder, f'pak{i:02d}_dir.vpk')
-            if not os.path.exists(vpk):
-                break
-            if vpk not in out:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        # mod managers leave gaps (pak01, pak02, pak04, ...) and the game still mounts the ones after a gap
+        found = sorted((int(m.group(1)), n) for n in names if (m := re.fullmatch(r'pak(\d\d)_dir\.vpk', n)))
+        for i, name in found:
+            vpk = os.path.join(folder, name)
+            if 1 <= i <= 98 and vpk not in out:
                 out.append(vpk)
     if pak not in out:
         out.append(pak)
