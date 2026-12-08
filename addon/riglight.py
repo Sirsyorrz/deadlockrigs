@@ -519,7 +519,7 @@ def rig_meshes(scene):
 
 
 MAP_COLLECTION_KEYS = ('dlr_map', 'dlr_crop_of', 'dlr_npcs')
-MAP_OBJECT_KEYS = ('dlr_barn_mask', 'dlr_crop_box')
+MAP_OBJECT_KEYS = ('dlr_barn_mask', 'dlr_crop_box', 'dlr_collision')
 
 
 def other_objects(scene, rigs):
