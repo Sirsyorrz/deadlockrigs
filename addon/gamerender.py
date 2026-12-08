@@ -6628,8 +6628,9 @@ CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_
 
 
 # Blender panels list the engines they show for; a custom engine has to add itself. Output settings (format,
-# frame range, output path, encoding) and object data (camera lens, mesh, light) are engine independent.
-SHARED_PANEL_CONTEXTS = {'output', 'data'}
+# frame range, output path, encoding), object data (camera lens, mesh, light), physics (cloth, collision, fluid,
+# soft and rigid body, fields) and particles are engine independent.
+SHARED_PANEL_CONTEXTS = {'output', 'data', 'physics', 'particle'}
 
 
 # The Workbench light panel only has the light type; EEVEE's have colour, power, radius, shadow and the spot cone,
