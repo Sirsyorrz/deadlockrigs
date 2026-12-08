@@ -2,8 +2,11 @@
 // window be. Nothing touches the window (the window manager clamps it to the screen); the engine is told the client
 // area has that size, through tier0 imports swapped in the importing modules' import tables:
 // - rendersystemdx11 polls Plat_GetWindowClientSizeOsSpecific for each swapchain's window and makes the swapchain
-//   anew when the answer changes, at the mode's size, then ResizeBuffers(0, 0) it (the window's size, which DXGI
-//   reads itself: resize_buffers_hook, capture_dx11.c's probe swaps it in the swapchain class);
+//   anew when the answer changes, at the mode's size, then ResizeTarget(mode) and ResizeBuffers(0, 0) it (the
+//   window's size, which DXGI reads itself: resize_buffers_hook, capture_dx11.c's probe swaps it in the swapchain
+//   class). ResizeTarget really resizes the window on Windows (a borderless window isn't held to the screen, Wine's
+//   window manager does hold it) and the game then fits it back to the monitor and its buffers with it, so while the
+//   size is overridden it does nothing (resize_target_hook);
 // - engine2's frame loop sizes the views and their targets from Plat_GetWindowClientBounds, other engine2 and
 //   client.dll code reads Plat_GetWindowClientSize.
 // D3D11 only (sessions run -dx11). View B's hidden window keeps its real size: twoview.c makes B in the main
@@ -106,13 +109,25 @@ static int patch_import(uptr module, uptr from, const char *dll, const char *nam
 
 // The renderer makes the swapchain at the mode's size, then resizes its buffers with 0 x 0 (= the window's client
 // size, which DXGI reads itself): that one gets the override too.
+// Any other size asked for while overridden is the window's (a resize the game saw), so it gets the override as well.
 static HRESULT __stdcall resize_buffers_hook(void *swapchain, u32 count, u32 width, u32 height, u32 format, u32 flags) {
     u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
-    if (size && swapchain != gTwo.dxgi && !width && !height) {
-        width = (u32)size;
-        height = (u32)(size >> 32);
-    }
-    return gResizeBuffers(swapchain, count, width, height, format, flags);
+    if (!size || swapchain == gTwo.dxgi)
+        return gResizeBuffers(swapchain, count, width, height, format, flags);
+    if (width || height)
+        dx_log_counts("render size: ResizeBuffers asked for ", width, " x ", height, ", overridden, frame ", gCap.width);
+    width = (u32)size;
+    height = (u32)(size >> 32);
+    HRESULT hr = gResizeBuffers(swapchain, count, width, height, format, flags);
+    if (hr < 0)
+        dx_log_counts("render size: ResizeBuffers to ", width, " x ", height, " failed, hr ", (u32)hr);
+    return hr;
+}
+
+static HRESULT __stdcall resize_target_hook(void *swapchain, const u32 *mode) {
+    if (__atomic_load_n(&gRenderSize, __ATOMIC_RELAXED) && swapchain != gTwo.dxgi)
+        return 0;
+    return gResizeTarget(swapchain, mode);
 }
 
 static volatile u32 gMemoryRequest, gMemoryDone;
@@ -193,7 +208,9 @@ static void resolution_request(const u8 *packet, int set) {
         u32 width = *(const u32 *)(packet + 4), height = *(const u32 *)(packet + 8);
         if (width > 16384 || height > 16384 || !width || !height)  // 16384: D3D11's texture limit
             width = height = 0;
-        __atomic_store_n(&gRenderSize, (u64)width | (u64)height << 32, __ATOMIC_RELAXED);
+        u64 old = __atomic_exchange_n(&gRenderSize, (u64)width | (u64)height << 32, __ATOMIC_RELAXED);
+        if (old != ((u64)width | (u64)height << 32))
+            dx_log_counts("render size: ", width, " x ", height, " (0: the window's), frame now ", gCap.width);
     }
     u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED), window = __atomic_load_n(&gWindowSize, __ATOMIC_RELAXED);
     gResStatus.width = (u32)size;

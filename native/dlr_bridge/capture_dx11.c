@@ -31,6 +31,7 @@ static const GUID kIID_IDXGISwapChain1 = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3
 #define SWAPCHAIN_GET_BUFFER 9
 #define SWAPCHAIN_PRESENT1 22
 #define SWAPCHAIN_RESIZE_BUFFERS 13
+#define SWAPCHAIN_RESIZE_TARGET 14
 #define DEVICE_CREATE_BUFFER 3
 #define DEVICE_CREATE_TEXTURE2D 5
 #define DEVICE_GET_IMMEDIATE_CONTEXT 40
@@ -74,6 +75,9 @@ typedef HRESULT(__stdcall *DxPresent1)(void *, u32, u32, const void *);
 typedef HRESULT(__stdcall *ResizeBuffersFn)(void *, u32, u32, u32, u32, u32);
 static ResizeBuffersFn gResizeBuffers;  // resolution.c
 static HRESULT __stdcall resize_buffers_hook(void *, u32, u32, u32, u32, u32);
+typedef HRESULT(__stdcall *ResizeTargetFn)(void *, const u32 *);
+static ResizeTargetFn gResizeTarget;  // resolution.c
+static HRESULT __stdcall resize_target_hook(void *, const u32 *);
 static void res_present(void *swapchain);  // resolution.c
 typedef HRESULT(__stdcall *DxCreateDeviceAndSwapChain)(void *, u32, HANDLE, u32, const u32 *, u32, u32,
                                                         const struct SwapChainDesc *, void **, void **, u32 *, void **);
@@ -713,6 +717,7 @@ static void install_dx11(void) {
     void **vtable = *(void ***)swapchain;
     int ok = swap_vtable_entry(&vtable[SWAPCHAIN_PRESENT], (void *)dx_present_hook, (void **)&gDx.present);
     swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_BUFFERS], (void *)resize_buffers_hook, (void **)&gResizeBuffers);
+    swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_TARGET], (void *)resize_target_hook, (void **)&gResizeTarget);
     void *swapchain1 = 0;
     if (ok && ((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, 0))(swapchain, &kIID_IDXGISwapChain1,
                                                                                       &swapchain1) >= 0 &&

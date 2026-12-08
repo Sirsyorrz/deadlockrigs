@@ -3776,12 +3776,19 @@ class Link:
         if size is None:
             return True
         end = time.time() + timeout
+        view = None
         while time.time() < end:
             # the swapchain and every target are made anew: about a second
-            if self.bridge.status()['size'] == size and self.stream.latest is not None and self.stream.size == size:
+            view = self.bridge.status()['size']
+            if view == size and self.stream.latest is not None and self.stream.size == size:
                 return True
             time.sleep(0.05)
-        raise TimeoutError(f'the game did not switch to {size[0]} x {size[1]}')
+        status = self.bridge.render_size() or {}
+        line = (f'the game did not switch to {size[0]} x {size[1]} (view {view[0]} x {view[1]}, frames '
+                f'{status.get("frame", (0, 0))[0]} x {status.get("frame", (0, 0))[1]}, window '
+                f'{status.get("window", (0, 0))[0]} x {status.get("window", (0, 0))[1]})')
+        _log_once(line)
+        raise TimeoutError(line)
 
     def hold_viewport(self, hold):
         """Renders: while held the game draws no depth of field of its own (dof.py blurs the capture) and no
