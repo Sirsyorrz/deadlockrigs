@@ -39,7 +39,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import crypto, dof, gamelaunch, gamemodel, matbake, modelgeo, uitext
+from . import collision, crypto, dof, gamelaunch, gamemodel, matbake, modelgeo, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -6488,6 +6488,7 @@ class DLR_PT_game(bpy.types.Panel):
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
+                collision.draw(context, col)
                 col.operator('dlr.game_model_browser', icon='ADD')
                 col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
@@ -6520,6 +6521,7 @@ class DLR_PT_game(bpy.types.Panel):
                 row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
                 row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
                 row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
+            collision.draw(context, col)
             col.operator('dlr.game_model_browser', icon='ADD')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)

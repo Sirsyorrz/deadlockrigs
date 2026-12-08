@@ -52,15 +52,14 @@ to a normal game launch.
   while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
   view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
   depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
-- **Map Collision** (under Game): **Import** adds the map's own collision (what heroes and props collide with in
-  the game) as a hidden mesh that lines up with the game and with built maps. The first import of a map takes a
-  few seconds (Midtown about 10), later ones come from a cache. **Place Cursor**: click floors, walls and ledges in
-  the 3D View to put the 3D cursor there, turned to the surface; Esc or right-click stops. Add Game Model, Add
-  Game Light and Blender's Add menu then add at that spot. **Drop to Surface** moves the selected objects straight
-  down onto the first surface below them. **Show Collision** shows it as a wireframe; shown, Blender's snapping and
-  simulations (cloth, rigid bodies, fluids, particles) can use it as a collider. It is never sent to the game and
-  stays out of renders. Prop collision is simpler than the prop itself (a few cm off), and some small props have
-  none.
+- **Add Collision**: adds the chosen map's own collision (what heroes and props collide with in the game) as a mesh
+  that lines up with the game and with built maps, so Blender's own tools work against the map the game draws:
+  Shift+Right-click puts the 3D cursor on its floors and walls, snapping lands on it, and simulations (cloth, rigid
+  bodies, fluids, particles) collide with it. It can't be selected, is never sent to the game and stays out of
+  renders; hide it in the Outliner when it's in the way of Solid view (hidden, the cursor and snapping don't find
+  it). The first one of a map takes a few seconds (Midtown about 10), later ones come from a cache. **Remove
+  Collision** takes it out. Prop collision is simpler than the prop itself (a few cm off), and some small props
+  have none.
 
 ## Rendering
 
