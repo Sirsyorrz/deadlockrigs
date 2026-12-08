@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "deadlock_rigs"
-version = "1.3.0"
+version = "1.4.0"
 name = "Deadlock Rigs"
 tagline = "Build animation rigs of Deadlock heroes from your own game files"
 maintainer = "Sirsyorrz"
@@ -16,4 +16,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Read the Deadlock install and write rigs to the output folder"
-network = "Download Source2Viewer-CLI, Rhubarb Lip Sync and the match replays you ask for"
+network = "Download Source2Viewer-CLI, Rhubarb Lip Sync and match replays"
