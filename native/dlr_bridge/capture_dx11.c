@@ -530,6 +530,99 @@ static void *dx_runtime_entry(void **vtable, u32 slot, const char *name) {
     return original ? original : (void *)entry;
 }
 
+// The swapchain class's entries we swapped, so swapchain creation can put dxgi's back for a moment.
+//
+// The Steam overlay (GameOverlayRenderer64.dll, Windows only: Proton's overlay is a Vulkan layer) hooks a new
+// swapchain by detouring the code its vtable entries point to, keeping one trampoline per method. It hooked dxgi's
+// functions when the game made its first swapchain, before the bridge loaded. When the game makes a swapchain again
+// (render size changes, window or video mode changes) the entries point at our hooks, not in its list of hooked
+// code, so it detours our hooks and its trampoline now leads into them: ours -> dxgi (detoured) -> overlay -> ours
+// -> ... until the stack runs out (Windows 2026-12-08: stack overflow in gameoverlayrenderer64.dll after the
+// remake). So while a swapchain is being made the entries are dxgi's: the overlay finds them already hooked.
+static struct {
+    void **slot;
+    void *hook, *original;
+} gSwapHooks[4];
+static u32 gSwapHookCount;
+static volatile u32 gSwapCreating;
+
+static int dx_swap_hook(void **slot, void *hook, void **original) {
+    if (!swap_vtable_entry(slot, hook, original))
+        return 0;
+    if (gSwapHookCount < sizeof(gSwapHooks) / sizeof(*gSwapHooks))
+        gSwapHooks[gSwapHookCount++] = (typeof(gSwapHooks[0])){slot, hook, *original};
+    return 1;
+}
+
+static void dx_swap_hooks_set(int ours) {
+    for (u32 i = 0; i < gSwapHookCount; i++) {
+        DWORD old;
+        if (!VirtualProtect(gSwapHooks[i].slot, 8, 0x04, &old))
+            continue;
+        __atomic_store_n(gSwapHooks[i].slot, ours ? gSwapHooks[i].hook : gSwapHooks[i].original, __ATOMIC_RELEASE);
+        VirtualProtect(gSwapHooks[i].slot, 8, old, &old);
+    }
+}
+
+static void dx_creating(int start) {
+    if (start ? __atomic_fetch_add(&gSwapCreating, 1, __ATOMIC_ACQ_REL) == 0
+              : __atomic_sub_fetch(&gSwapCreating, 1, __ATOMIC_ACQ_REL) == 0)
+        dx_swap_hooks_set(!start);
+}
+
+typedef HRESULT(__stdcall *CreateSwapChainFn)(void *, void *, void *, void **);
+typedef HRESULT(__stdcall *CreateSwapChainForHwndFn)(void *, void *, HANDLE, const void *, const void *, void *, void **);
+typedef HRESULT(__stdcall *CreateSwapChainForCompositionFn)(void *, void *, const void *, void *, void **);
+static CreateSwapChainFn gCreateSwapChain;
+static CreateSwapChainForHwndFn gCreateSwapChainForHwnd;
+static CreateSwapChainForCompositionFn gCreateSwapChainForComposition;
+
+static HRESULT __stdcall dx_create_swapchain_hook(void *factory, void *device, void *desc, void **out) {
+    dx_creating(1);
+    HRESULT hr = gCreateSwapChain(factory, device, desc, out);
+    dx_creating(0);
+    return hr;
+}
+
+static HRESULT __stdcall create_swapchain_for_hwnd_hook(void *factory, void *device, HANDLE window, const void *desc,
+                                                       const void *fullscreen, void *output, void **out) {
+    dx_creating(1);
+    HRESULT hr = gCreateSwapChainForHwnd(factory, device, window, desc, fullscreen, output, out);
+    dx_creating(0);
+    return hr;
+}
+
+static HRESULT __stdcall create_swapchain_for_composition_hook(void *factory, void *device, const void *desc,
+                                                              void *restrict_to, void **out) {
+    dx_creating(1);
+    HRESULT hr = gCreateSwapChainForComposition(factory, device, desc, restrict_to, out);
+    dx_creating(0);
+    return hr;
+}
+
+static const GUID kIID_IDXGIFactory2 = {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+#define OBJECT_GET_PARENT 6
+#define FACTORY_CREATE_SWAPCHAIN 10
+#define FACTORY2_CREATE_SWAPCHAIN_FOR_HWND 15
+#define FACTORY2_CREATE_SWAPCHAIN_FOR_COMPOSITION 24
+
+// The factory class of the probe swapchain (the game's is the same class).
+static void dx_hook_factory(void *swapchain) {
+    void *factory = 0;
+    if (((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, OBJECT_GET_PARENT))(
+            swapchain, &kIID_IDXGIFactory2, &factory) < 0 ||
+        !factory)
+        return log_line("capture: no IDXGIFactory2, swapchain creation not watched");
+    void **vtable = *(void ***)factory;
+    int ok = swap_vtable_entry(&vtable[FACTORY_CREATE_SWAPCHAIN], (void *)dx_create_swapchain_hook, (void **)&gCreateSwapChain) &&
+             swap_vtable_entry(&vtable[FACTORY2_CREATE_SWAPCHAIN_FOR_HWND], (void *)create_swapchain_for_hwnd_hook,
+                               (void **)&gCreateSwapChainForHwnd) &&
+             swap_vtable_entry(&vtable[FACTORY2_CREATE_SWAPCHAIN_FOR_COMPOSITION],
+                               (void *)create_swapchain_for_composition_hook, (void **)&gCreateSwapChainForComposition);
+    RELEASE(factory);
+    log_line(ok ? "capture: swapchain creation watched" : "capture: could not hook swapchain creation");
+}
+
 static void dx_fail(const char *text) {
     cap_fail(text);
     gDx.failed = 1;
@@ -824,20 +917,22 @@ static void install_dx11(void) {
     }
     void **vtable = *(void ***)swapchain;
     gDx.present_runtime = (DxPresent)dx_runtime_entry(vtable, SWAPCHAIN_PRESENT, "Present");
-    int ok = swap_vtable_entry(&vtable[SWAPCHAIN_PRESENT], (void *)dx_present_hook, (void **)&gDx.present);
+    int ok = dx_swap_hook(&vtable[SWAPCHAIN_PRESENT], (void *)dx_present_hook, (void **)&gDx.present);
     gResizeBuffersRuntime = (ResizeBuffersFn)dx_runtime_entry(vtable, SWAPCHAIN_RESIZE_BUFFERS, "ResizeBuffers");
-    swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_BUFFERS], (void *)resize_buffers_hook, (void **)&gResizeBuffers);
+    dx_swap_hook(&vtable[SWAPCHAIN_RESIZE_BUFFERS], (void *)resize_buffers_hook, (void **)&gResizeBuffers);
     gResizeTargetRuntime = (ResizeTargetFn)dx_runtime_entry(vtable, SWAPCHAIN_RESIZE_TARGET, "ResizeTarget");
-    swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_TARGET], (void *)resize_target_hook, (void **)&gResizeTarget);
+    dx_swap_hook(&vtable[SWAPCHAIN_RESIZE_TARGET], (void *)resize_target_hook, (void **)&gResizeTarget);
     void *swapchain1 = 0;
     if (ok && ((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, 0))(swapchain, &kIID_IDXGISwapChain1,
                                                                                       &swapchain1) >= 0 &&
         swapchain1) {
         void **vtable1 = *(void ***)swapchain1;
         gDx.present1_runtime = (DxPresent1)dx_runtime_entry(vtable1, SWAPCHAIN_PRESENT1, "Present1");
-        swap_vtable_entry(&vtable1[SWAPCHAIN_PRESENT1], (void *)dx_present1_hook, (void **)&gDx.present1);
+        dx_swap_hook(&vtable1[SWAPCHAIN_PRESENT1], (void *)dx_present1_hook, (void **)&gDx.present1);
         RELEASE(swapchain1);
     }
+    if (ok)
+        dx_hook_factory(swapchain);
     if (ok && device)
         dx_hook_create(*(void ***)device);
     if (ok && device && context)
