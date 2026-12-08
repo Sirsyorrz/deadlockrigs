@@ -183,10 +183,80 @@ static struct {
     void *swapchain;
 } gResizing;
 
+IMPORT u16 WINAPI RtlCaptureStackBackTrace(DWORD, DWORD, void **, DWORD *);
+IMPORT void *WINAPI AddVectoredExceptionHandler(u32, long(WINAPI *)(void *));
+
+// "  name.dll+0x1234" for address into line at *n.
+static void append_code_address(char *line, u32 *n, u32 room, uptr address) {
+    u32 size;
+    uptr base = image_of(address, &size);
+    WCHAR wide[260];
+    DWORD len = base ? GetModuleFileNameW((HANDLE)base, wide, 260) : 0, from = len;
+    while (from && wide[from - 1] != '\\' && wide[from - 1] != '/')
+        from--;
+    if (*n + 2 < room)
+        line[(*n)++] = ' ';
+    for (DWORD i = from; i < len && *n + 1 < room; i++)
+        line[(*n)++] = wide[i] < 128 ? (char)wide[i] : '?';
+    uptr value = base ? address - base : address;
+    const char *prefix = base ? "+0x" : "0x";
+    for (; *prefix && *n + 1 < room; prefix++)
+        line[(*n)++] = *prefix;
+    int shift = 60;
+    while (shift > 0 && !((value >> shift) & 15))
+        shift -= 4;
+    for (; shift >= 0 && *n + 1 < room; shift -= 4)
+        line[(*n)++] = "0123456789abcdef"[(value >> shift) & 15];
+    line[*n] = 0;
+}
+
+static void log_stack(const char *title, u32 skip) {
+    void *frames[14];
+    u16 count = RtlCaptureStackBackTrace(skip + 1, 14, frames, 0);
+    char line[1024];
+    u32 n = 0;
+    for (const char *t = title; *t && n + 1 < sizeof(line); t++)
+        line[n++] = *t;
+    line[n] = 0;
+    for (u16 i = 0; i < count; i++)
+        append_code_address(line, &n, sizeof(line), (uptr)frames[i]);
+    log_line(line);
+}
+
 static void resize_log_nested(void *swapchain, u32 width, u32 height, const char *what) {
     static volatile u32 logged;
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4)
+    u32 seen = __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED);
+    if (seen < 4)
         dx_log_counts("render size: nested ResizeBuffers ", width, " x ", height, what, swapchain == gResizing.swapchain);
+    if (seen < 2)
+        log_stack("render size: nested ResizeBuffers called from", 1);
+}
+
+// While a render size is set (and for a few seconds after): the game's fatal exceptions, with where they happened.
+static volatile u32 gCrashLogs;
+
+static long WINAPI crash_logger(void *pointers) {
+    const u32 *record = *(const u32 **)pointers;  // EXCEPTION_POINTERS.ExceptionRecord
+    u32 code = record[0];
+    if (!__atomic_load_n(&gRenderSize, __ATOMIC_RELAXED) ||
+        (code != 0xC0000005u && code != 0xC00000FDu && code != 0xC0000409u && code != 0xC000001Du && code != 0xC0000374u) ||
+        __atomic_fetch_add(&gCrashLogs, 1, __ATOMIC_RELAXED) >= 3)
+        return 0;  // EXCEPTION_CONTINUE_SEARCH
+    char line[256];
+    u32 n = 0;
+    const char *t = "render size: exception ";
+    while (*t)
+        line[n++] = *t++;
+    for (int shift = 28; shift >= 0; shift -= 4)
+        line[n++] = "0123456789abcdef"[(code >> shift) & 15];
+    for (t = " at"; *t;)
+        line[n++] = *t++;
+    line[n] = 0;
+    append_code_address(line, &n, sizeof(line), *(const uptr *)((const u8 *)record + 16));  // ExceptionAddress
+    log_line(line);
+    if (code != 0xC00000FDu)  // no stack left to walk one with
+        log_stack("render size: exception stack", 0);
+    return 0;
 }
 
 static HRESULT __stdcall resize_buffers_hook(void *swapchain, u32 count, u32 width, u32 height, u32 format, u32 flags) {
@@ -316,6 +386,7 @@ static void install_resolution(void) {
     }
     gResStatus.state = state[0] == 1 && state[1] == 1 && state[3] == 1 && gResizeBuffers;
     install_client_rect();
+    AddVectoredExceptionHandler(1, crash_logger);
     if (gResStatus.state)
         dx_log_counts("render size hooks installed, GetClientRect slots in dxgi/d3d11 ", gClientRectHooks,
                       ", ResizeBuffers gets the size itself ", !gClientRectHooks, ", tier0 imports ", n);

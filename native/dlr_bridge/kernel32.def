@@ -26,3 +26,5 @@ UnmapViewOfFile
 ReadFile
 MultiByteToWideChar
 GetCurrentThreadId
+RtlCaptureStackBackTrace
+AddVectoredExceptionHandler
