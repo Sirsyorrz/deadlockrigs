@@ -4492,8 +4492,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             obj = inst.object
             if inst.is_instance or obj.type not in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}:
                 continue
-            if _is_map_object(obj.original):
-                continue
+            if _is_map_object(obj.original) or obj.original.get(collision.KEY):
+                continue  # the game draws the map; its collision is only there for Blender's clicks and snapping
             # The game draws posed rigs and game models itself.
             owner = puppet_armature(obj.original)
             if (owner is not None and owner.name in puppets) or obj.original.name in puppets:
@@ -6488,7 +6488,7 @@ class DLR_PT_game(bpy.types.Panel):
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
-                collision.draw(context, col)
+                collision.draw(context, col, True)
                 col.operator('dlr.game_model_browser', icon='ADD')
                 col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
@@ -6521,7 +6521,7 @@ class DLR_PT_game(bpy.types.Panel):
                 row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
                 row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
                 row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
-            collision.draw(context, col)
+            collision.draw(context, col, False)
             col.operator('dlr.game_model_browser', icon='ADD')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)

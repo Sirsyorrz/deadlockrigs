@@ -52,14 +52,14 @@ to a normal game launch.
   while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
   view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
   depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
-- **Add Collision**: adds the chosen map's own collision (what heroes and props collide with in the game) as a mesh
-  that lines up with the game and with built maps, so Blender's own tools work against the map the game draws:
-  Shift+Right-click puts the 3D cursor on its floors and walls, snapping lands on it, and simulations (cloth, rigid
-  bodies, fluids, particles) collide with it. It can't be selected, is never sent to the game and stays out of
-  renders; hide it in the Outliner when it's in the way of Solid view (hidden, the cursor and snapping don't find
-  it). The first one of a map takes a few seconds (Midtown about 10), later ones come from a cache. **Remove
-  Collision** takes it out. Prop collision is simpler than the prop itself (a few cm off), and some small props
-  have none.
+- **Add Collision** (once connected): adds the collision of the map the game has loaded (what heroes and props
+  collide with) as a mesh that lines up with the game. The game view doesn't show it, but Blender's own tools work
+  against it: Shift+Right-click on the game's floors and walls puts the 3D cursor there, snapping lands on them, and
+  simulations (cloth, rigid bodies, fluids, particles) collide with them. It can't be selected, is never sent to the
+  game and stays out of renders (in Solid view it shows as a grey shell of the map). The first one of a map takes a
+  few seconds (Midtown about 10), later ones come from a cache. After a map change, Add Collision swaps it for the
+  new map's. **Remove Collision** takes it out. Prop collision is simpler than the prop itself (a few cm off), and
+  some small props have none.
 
 ## Rendering
 

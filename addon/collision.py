@@ -21,8 +21,7 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CACHE_VERSION = 1
 KEY = 'dlr_collision'  # on the collision object: its map (riglight.MAP_OBJECT_KEYS keeps it out of the game)
 COLLECTION = 'Deadlock Collision'
-MAPS = (('dl_hideout', 'Hideout', "The collision of the game's Hideout"),
-        ('dl_midtown', 'Midtown', "The collision of the match map, Midtown"))
+TITLES = {'dl_hideout': 'Hideout', 'dl_midtown': 'Midtown'}
 # Physics groups that aren't surfaces anyone stands on: invisible walls (player/NPC clip, sky clip), line-of-sight
 # blockers and foliage volumes heroes walk through.
 SKIP = ('clip', 'sky', 'obscured', 'citadel_foliage')
@@ -133,7 +132,7 @@ def _collection(scene):
 
 
 def make_object(scene, map_name, positions, triangles):
-    title = dict((m, t) for m, t, _d in MAPS).get(map_name, map_name)
+    title = TITLES.get(map_name, map_name)
     mesh = bpy.data.meshes.new(f'{title} collision')
     mesh.vertices.add(len(positions))
     mesh.vertices.foreach_set('co', positions.ravel())
@@ -145,8 +144,9 @@ def make_object(scene, map_name, positions, triangles):
     obj = bpy.data.objects.new(f'{title} collision', mesh)
     obj[KEY] = map_name
     _collection(scene).objects.link(obj)
-    # visible and drawn as a surface: Shift+Right-click finds the cursor's spot in the viewport's depth, which a
-    # hidden or wireframe object doesn't write (in the game-drawn view it still does, but not in Solid)
+    # Visible and drawn as a surface: Shift+Right-click finds the cursor's spot in the viewport's depth, which a
+    # hidden or wireframe object doesn't write. The game view doesn't draw it (gamerender skips KEY objects), so
+    # there the clicks land on the game's floors without the mesh showing.
     obj.hide_render = True
     obj.hide_select = True
     return obj
@@ -155,17 +155,28 @@ def make_object(scene, map_name, positions, triangles):
 class DLR_OT_collision_import(bpy.types.Operator):
     bl_idname = 'dlr.collision_import'
     bl_label = 'Add Collision'
-    bl_description = ("Add the map's own collision (what heroes and props collide with in the game) as a mesh that "
-                      'lines up with the game: Shift+Right-click puts the 3D cursor on its floors and walls, '
-                      'snapping lands on it and simulations collide with it. It is never sent to the game and stays '
-                      'out of renders. The first one of a map takes a few seconds (Midtown about 10), later ones '
-                      'come from a cache')
+    bl_description = ("Add the collision of the map the game has loaded (what heroes and props collide with) as a "
+                      'mesh the game view doesn\'t show: Shift+Right-click on the game\'s floors and walls puts the '
+                      '3D cursor there, snapping lands on them and simulations collide with them. Never sent to the '
+                      'game, out of renders. The first one of a map takes a few seconds (Midtown about 10), later '
+                      'ones come from a cache')
     bl_options = {'UNDO'}
+
+    map_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})  # empty: ask the game
+
+    @classmethod
+    def poll(cls, context):
+        from . import gamerender
+        lk = gamerender._link
+        return lk is not None and lk.running
 
     def execute(self, context):
         from . import gamerender
         scene = context.scene
-        map_name = scene.dlr_collision_map
+        map_name = self.map_name or gamerender._link.map_name()
+        if not map_name:
+            self.report({'ERROR'}, 'Could not tell which map the game has loaded')
+            return {'CANCELLED'}
         for old in collision_objects(scene):
             if old.get(KEY) == map_name:
                 self.report({'INFO'}, f'{old.name} is already in the scene')
@@ -180,7 +191,7 @@ class DLR_OT_collision_import(bpy.types.Operator):
         finally:
             context.window.cursor_set('DEFAULT')
         for old in collision_objects(scene):
-            remove(old)
+            remove(old)  # another map's, from before a map change
         obj = make_object(scene, map_name, positions, triangles)
         self.report({'INFO'}, f'{obj.name}: {len(triangles):,} triangles ({time.time() - t:.1f} s)')
         return {'FINISHED'}
@@ -212,13 +223,11 @@ class DLR_OT_collision_remove(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def draw(context, layout):
-    """Game panel rows, above Add Game Model: the map to add and Add Collision, then Remove when one is in."""
-    scene = context.scene
-    row = layout.row(align=True)
-    row.prop(scene, 'dlr_collision_map', text='')
-    row.operator(DLR_OT_collision_import.bl_idname, icon='MOD_PHYSICS')
-    if collision_object(scene) is not None:
+def draw(context, layout, connected):
+    """Game panel rows above Add Game Model: Add Collision while connected, Remove Collision once one is in."""
+    if connected:
+        layout.operator(DLR_OT_collision_import.bl_idname, icon='MOD_PHYSICS')
+    if collision_object(context.scene) is not None:
         layout.operator(DLR_OT_collision_remove.bl_idname, icon='X')
 
 
@@ -226,9 +235,6 @@ CLASSES = (DLR_OT_collision_import, DLR_OT_collision_remove)
 
 
 def register():
-    bpy.types.Scene.dlr_collision_map = bpy.props.EnumProperty(
-        name='Map', items=MAPS, default='dl_hideout',
-        description='The map whose collision Add Collision adds')
     for c in CLASSES:
         bpy.utils.register_class(c)
 
@@ -236,4 +242,3 @@ def register():
 def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
-    del bpy.types.Scene.dlr_collision_map
