@@ -75,8 +75,9 @@ typedef HRESULT(__stdcall *DxPresent1)(void *, u32, u32, const void *);
 typedef HRESULT(__stdcall *ResizeBuffersFn)(void *, u32, u32, u32, u32, u32);
 static ResizeBuffersFn gResizeBuffers;  // resolution.c
 static HRESULT __stdcall resize_buffers_hook(void *, u32, u32, u32, u32, u32);
+static ResizeBuffersFn gResizeBuffersRuntime;  // dxgi's own: for calls that come back around through the vtable
 typedef HRESULT(__stdcall *ResizeTargetFn)(void *, const u32 *);
-static ResizeTargetFn gResizeTarget;  // resolution.c
+static ResizeTargetFn gResizeTarget, gResizeTargetRuntime;  // resolution.c
 static HRESULT __stdcall resize_target_hook(void *, const u32 *);
 static void res_present(void *swapchain);  // resolution.c
 typedef HRESULT(__stdcall *DxCreateDeviceAndSwapChain)(void *, u32, HANDLE, u32, const u32 *, u32, u32,
@@ -126,6 +127,11 @@ static struct {
     void *device, *context;
     volatile u32 inside;  // the original Present may call Present1 through the same vtable
     volatile u32 failed;
+    // dxgi's own Present/Present1, for calls that come back around through the vtable while ours runs on that thread
+    // (an overlay hooked before us that hooks again on top: see resize_buffers_hook)
+    DxPresent present_runtime;
+    DxPresent1 present1_runtime;
+    volatile DWORD present_thread;
 } gDx;
 
 #define VT(object, slot) ((*(void ***)(object))[slot])
@@ -371,17 +377,27 @@ static int dx_is_swapchain(void *object) {
 }
 
 static HRESULT __stdcall dx_present_hook(void *swapchain, u32 sync, u32 flags) {
+    DWORD me = GetCurrentThreadId();
+    if (__atomic_load_n(&gDx.present_thread, __ATOMIC_ACQUIRE) == me)
+        return gDx.present_runtime(swapchain, sync, flags);
     dx_present_common(swapchain, flags);
     gDx.inside++;
+    __atomic_store_n(&gDx.present_thread, me, __ATOMIC_RELEASE);
     HRESULT hr = gDx.present(swapchain, sync, flags);
+    __atomic_store_n(&gDx.present_thread, 0, __ATOMIC_RELEASE);
     gDx.inside--;
     return hr;
 }
 
 static HRESULT __stdcall dx_present1_hook(void *swapchain, u32 sync, u32 flags, const void *parameters) {
+    DWORD me = GetCurrentThreadId();
+    if (__atomic_load_n(&gDx.present_thread, __ATOMIC_ACQUIRE) == me)
+        return gDx.present1_runtime(swapchain, sync, flags, parameters);
     dx_present_common(swapchain, flags);
     gDx.inside++;
+    __atomic_store_n(&gDx.present_thread, me, __ATOMIC_RELEASE);
     HRESULT hr = gDx.present1(swapchain, sync, flags, parameters);
+    __atomic_store_n(&gDx.present_thread, 0, __ATOMIC_RELEASE);
     gDx.inside--;
     return hr;
 }
@@ -420,6 +436,97 @@ static int swap_vtable_entry(void **entry, void *hook, void **original) {
     __atomic_store_n(entry, hook, __ATOMIC_RELEASE);
     VirtualProtect(entry, 8, old, &old);
     return 1;
+}
+
+// The image (base, size) holding address, 0 if none.
+static uptr image_of(uptr address, u32 *size) {
+    struct {
+        u64 base, allocation_base;
+        u32 allocation_protect, partition;
+        u64 size;
+        u32 state, protect, type, pad;
+    } info;
+    if (!VirtualQuery((const void *)address, &info, sizeof(info)) || info.type != 0x1000000)  // MEM_IMAGE
+        return 0;
+    uptr base = info.allocation_base;
+    if (*(const u16 *)base != 0x5a4d)
+        return 0;
+    *size = *(const u32 *)(base + *(const u32 *)(base + 0x3c) + 24 + 56);  // SizeOfImage
+    return address - base < *size ? base : 0;
+}
+
+// The pointer at address as its image's file on disk has it, relocated to where the image is loaded: a vtable entry
+// before anything patched it in memory. 0 if it can't be read.
+static void *image_disk_pointer(uptr address) {
+    u32 size;
+    uptr base = image_of(address, &size);
+    WCHAR path[520];
+    if (!base || !GetModuleFileNameW((HANDLE)base, path, 520))
+        return 0;
+    HANDLE file = CreateFileW(path, 0x80000000, 7, 0, 3, 0x80, 0);  // GENERIC_READ, share all, OPEN_EXISTING
+    if (file == (HANDLE)-1)
+        return 0;
+    static u8 head[4096];
+    struct {
+        u64 internal, internal_high;
+        u32 offset, offset_high;
+        HANDLE event;
+    } at = {0};
+    DWORD got = 0;
+    uptr value = 0;
+    u32 rva = (u32)(address - base);
+    if (ReadFile(file, head, sizeof(head), &got, &at) && got == sizeof(head)) {
+        u32 pe = *(const u32 *)(head + 0x3c);
+        u32 sections = pe < 3800 ? *(const u16 *)(head + pe + 6) : 0;
+        u32 first = pe + 24 + *(const u16 *)(head + pe + 20);
+        u64 preferred = pe < 3800 ? *(const u64 *)(head + pe + 24 + 24) : 0;
+        for (u32 i = 0; i < sections && first + 40 * (i + 1) <= sizeof(head); i++) {
+            const u8 *s = head + first + 40 * i;
+            u32 va = *(const u32 *)(s + 12), raw_size = *(const u32 *)(s + 16), raw = *(const u32 *)(s + 20);
+            if (rva < va || rva + 8 > va + raw_size)
+                continue;
+            at.offset = raw + rva - va;
+            u64 stored = 0;
+            if (ReadFile(file, &stored, 8, &got, &at) && got == 8 && stored - preferred < size)
+                value = base + (stored - preferred);
+            break;
+        }
+    }
+    CloseHandle(file);
+    return (void *)value;
+}
+
+// The runtime's own function in a vtable slot. Another hook already in the slot (an overlay's) is logged; the
+// original then comes from the file.
+static void *dx_runtime_entry(void **vtable, u32 slot, const char *name) {
+    u32 size, entry_size;
+    uptr entry = (uptr)vtable[slot], base = image_of((uptr)&vtable[slot], &size);
+    if (!base || entry - base < size)
+        return (void *)entry;
+    WCHAR wide[260];
+    char line[200], *p = line;
+    for (const char *t = "capture: "; *t; t++)
+        *p++ = *t;
+    for (const char *t = name; *t; t++)
+        *p++ = *t;
+    for (const char *t = " was hooked before the bridge, by "; *t; t++)
+        *p++ = *t;
+    uptr other = image_of(entry, &entry_size);
+    DWORD n = other ? GetModuleFileNameW((HANDLE)other, wide, 260) : 0;
+    DWORD from = n;
+    while (from && wide[from - 1] != '\\' && wide[from - 1] != '/')
+        from--;
+    for (DWORD i = from; i < n && p < line + sizeof(line) - 2; i++)
+        *p++ = wide[i] < 128 ? (char)wide[i] : '?';
+    if (!n)
+        for (const char *t = "unknown code"; *t; t++)
+            *p++ = *t;
+    *p = 0;
+    log_line(line);
+    void *original = image_disk_pointer((uptr)&vtable[slot]);
+    if (!original)
+        log_line("capture: its original could not be read from the file");
+    return original ? original : (void *)entry;
 }
 
 static void dx_fail(const char *text) {
@@ -715,14 +822,18 @@ static void install_dx11(void) {
         return dx_fail("D3D11: could not create the probe swapchain");
     }
     void **vtable = *(void ***)swapchain;
+    gDx.present_runtime = (DxPresent)dx_runtime_entry(vtable, SWAPCHAIN_PRESENT, "Present");
     int ok = swap_vtable_entry(&vtable[SWAPCHAIN_PRESENT], (void *)dx_present_hook, (void **)&gDx.present);
+    gResizeBuffersRuntime = (ResizeBuffersFn)dx_runtime_entry(vtable, SWAPCHAIN_RESIZE_BUFFERS, "ResizeBuffers");
     swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_BUFFERS], (void *)resize_buffers_hook, (void **)&gResizeBuffers);
+    gResizeTargetRuntime = (ResizeTargetFn)dx_runtime_entry(vtable, SWAPCHAIN_RESIZE_TARGET, "ResizeTarget");
     swap_vtable_entry(&vtable[SWAPCHAIN_RESIZE_TARGET], (void *)resize_target_hook, (void **)&gResizeTarget);
     void *swapchain1 = 0;
     if (ok && ((HRESULT(__stdcall *)(void *, const GUID *, void **))VT(swapchain, 0))(swapchain, &kIID_IDXGISwapChain1,
                                                                                       &swapchain1) >= 0 &&
         swapchain1) {
         void **vtable1 = *(void ***)swapchain1;
+        gDx.present1_runtime = (DxPresent1)dx_runtime_entry(vtable1, SWAPCHAIN_PRESENT1, "Present1");
         swap_vtable_entry(&vtable1[SWAPCHAIN_PRESENT1], (void *)dx_present1_hook, (void **)&gDx.present1);
         RELEASE(swapchain1);
     }

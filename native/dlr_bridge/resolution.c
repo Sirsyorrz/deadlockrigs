@@ -110,24 +110,48 @@ static int patch_import(uptr module, uptr from, const char *dll, const char *nam
 // The renderer makes the swapchain at the mode's size, then resizes its buffers with 0 x 0 (= the window's client
 // size, which DXGI reads itself): that one gets the override too.
 // Any other size asked for while overridden is the window's (a resize the game saw), so it gets the override as well.
+// Windows 2026-12-08 (1.4.1): right after the swapchain was remade ResizeBuffers came back into this hook 10000 times
+// with the same size and the game died (stack overflow). Likely another hook (an overlay) that sat in the slot before
+// ours and hooks the new swapchain again on top, so each one's original is the other; dx_runtime_entry logs it. A
+// call that comes back around goes to dxgi's own function.
+static volatile DWORD gResizeThread;
+
 static HRESULT __stdcall resize_buffers_hook(void *swapchain, u32 count, u32 width, u32 height, u32 format, u32 flags) {
+    DWORD me = GetCurrentThreadId();
+    if (__atomic_load_n(&gResizeThread, __ATOMIC_ACQUIRE) == me) {
+        static volatile u32 logged;
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+            log_line("render size: ResizeBuffers came back through the vtable, calling dxgi's own");
+        return gResizeBuffersRuntime(swapchain, count, width, height, format, flags);
+    }
     u64 size = __atomic_load_n(&gRenderSize, __ATOMIC_RELAXED);
-    if (!size || swapchain == gTwo.dxgi)
-        return gResizeBuffers(swapchain, count, width, height, format, flags);
-    if (width || height)
-        dx_log_counts("render size: ResizeBuffers asked for ", width, " x ", height, ", overridden, frame ", gCap.width);
-    width = (u32)size;
-    height = (u32)(size >> 32);
+    if (size && swapchain != gTwo.dxgi) {
+        if ((width || height) && (width != (u32)size || height != (u32)(size >> 32)))
+            dx_log_counts("render size: ResizeBuffers asked for ", width, " x ", height, ", overridden, frame ",
+                          gCap.width);
+        width = (u32)size;
+        height = (u32)(size >> 32);
+    }
+    __atomic_store_n(&gResizeThread, me, __ATOMIC_RELEASE);
     HRESULT hr = gResizeBuffers(swapchain, count, width, height, format, flags);
+    __atomic_store_n(&gResizeThread, 0, __ATOMIC_RELEASE);
     if (hr < 0)
         dx_log_counts("render size: ResizeBuffers to ", width, " x ", height, " failed, hr ", (u32)hr);
     return hr;
 }
 
+static volatile DWORD gTargetThread;
+
 static HRESULT __stdcall resize_target_hook(void *swapchain, const u32 *mode) {
+    DWORD me = GetCurrentThreadId();
+    if (__atomic_load_n(&gTargetThread, __ATOMIC_ACQUIRE) == me)
+        return gResizeTargetRuntime(swapchain, mode);
     if (__atomic_load_n(&gRenderSize, __ATOMIC_RELAXED) && swapchain != gTwo.dxgi)
         return 0;
-    return gResizeTarget(swapchain, mode);
+    __atomic_store_n(&gTargetThread, me, __ATOMIC_RELEASE);
+    HRESULT hr = gResizeTarget(swapchain, mode);
+    __atomic_store_n(&gTargetThread, 0, __ATOMIC_RELEASE);
+    return hr;
 }
 
 static volatile u32 gMemoryRequest, gMemoryDone;
