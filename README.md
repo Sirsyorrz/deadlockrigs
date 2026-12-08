@@ -23,8 +23,15 @@ the game's animations onto them, with the particle effects the animations play, 
 skeletons.
 
 Most heroes also get a face rig: on-face controls for the brows, eyelids, eyes, mouth and jaw, built on
-ARKit-style shape keys, with one-click expressions (smile, angry, surprised...) and lip sync from the heroes' own
-voice lines (filtered by type, conversations included), your audio or plain text. A few heroes have a partial face or none; the [Rigs guide](docs/rigs.md#faces) lists them.
+ARKit-style shape keys, with one-click expressions (smile, angry, surprised...). A few heroes have a partial face or
+none; the [Rigs guide](docs/rigs.md#faces) lists them.
+
+- Hand-made faces for Billy, Rem, Solomon, The Doorman, Venator, Victor, Vindicta, Violet, Warden, Wraith and
+  Yamato, and a cleanup pass over the rest: the tongue opens the jaw and rests on the lip, sneers and jaw keys keep
+  the lips shut, lashes and brow cards follow the lids and skin, cigars and toothpicks ride the mouth
+- Lip sync from the heroes' own voice lines (filtered by type, conversations included), your own audio or plain
+  text, keyed on its own NLA track with the sound in the Video Sequencer
+- Heroes with a model swap mod can be built from the mod (body rig only, the game's face doesn't fit another mesh)
 
 **[Rigs guide](docs/rigs.md)**
 
@@ -47,14 +54,25 @@ A separate part of the add-on. Instead of rebuilding things in Blender, it start
 as the renderer: Blender drives the game's camera, and your rigs, game models and lights are drawn and lit by the
 game. Runs as a local offline session (no matchmaking, no VAC).
 
-- F12 and animation renders from the game, with depth of field, motion blur, Z/Mist and Cryptomatte passes, and
-  separate World, Characters and Effects layers with alpha
+- F12 and animation renders from the game, with depth of field and motion blur
+- Renders bigger than your screen: the game draws at the output size (8K, 16K), with optional 2x supersampling
+- EXR-ready output: Scene Linear colour (the game's HDR before tonemap), Z, Mist, Normal, Emission and Cryptomatte
+  passes, and separate World, Characters and Effects layers with alpha
 - Your own Blender meshes and materials drawn and lit in the game (Mesh in Game), plus game models and lights
 - Replays: play a `.dem`, download one by match ID or watch a live match, scrubbed from the Blender timeline, with
   your rigs and props in it
 - Start the game with or without your installed mods
 
 **[Render engine guide](docs/render-engine.md)**
+
+### 16K screenshots
+
+Midtown rendered by the game at 16384 x 9216. Click one for the full PNG (about 140 MB each).
+
+| | |
+|---|---|
+| [![Chinatown](docs/img/render_chinatown.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/chinatown_16k.png) | [![Blue lane](docs/img/render_bluelane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/blue_lane_16k.png) |
+| [![Yellow lane](docs/img/render_yellowlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/yellow_lane_16k.png) | [![Green lane](docs/img/render_greenlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/green_lane_16k.png) |
 
 ## Help
 
