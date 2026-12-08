@@ -3322,7 +3322,8 @@ class Link:
             return
         if self.replay is not None:
             self._sync_replay(depsgraph)
-        self._sync_meshes(depsgraph, mesh_settle)
+        if not sim_baking(depsgraph.scene):
+            self._sync_meshes(depsgraph, mesh_settle)
         if self.late:
             self._check_late(depsgraph)
         for puppet in list(self.puppets.values()):
@@ -4442,6 +4443,28 @@ def _second_texture(lk, region_width):
     return _second_tex
 
 
+def sim_baking(scene):
+    """A simulation bake (fluid, cloth, soft body, particles, rigid bodies) is running. Its job thread rewrites the
+    baked object's mesh while it runs: reading evaluated meshes from the main thread meanwhile corrupted memory
+    (Blender crashed part way through a Mantaflow bake while connected). ~2.5 ms on Midtown's 7700 objects."""
+    world = scene.rigidbody_world
+    if world is not None and world.point_cache is not None and world.point_cache.is_baking:
+        return True
+    for obj in scene.objects:
+        modifiers = getattr(obj, 'modifiers', None)
+        if not modifiers:
+            continue
+        for m in modifiers:
+            if m.type == 'FLUID':
+                if m.fluid_type == 'DOMAIN' and m.domain_settings.is_cache_baking_any:
+                    return True
+            elif m.type in ('CLOTH', 'SOFT_BODY') and m.point_cache.is_baking:
+                return True
+            elif m.type == 'PARTICLE_SYSTEM' and m.particle_system.point_cache.is_baking:
+                return True
+    return False
+
+
 def _is_map_object(obj):
     """Objects of a built map: the game already draws them."""
     data = obj.data
@@ -4482,6 +4505,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         lk = _link
         if lk:
             lk.sync_puppets(depsgraph)
+        if sim_baking(depsgraph.scene):
+            return  # the stand-ins keep their last shape until the bake is done (sim_baking)
         puppets = set(lk.puppets) | set(lk.props) if lk else set()
         if lk and puppets and not lk.stream and any(
                 isinstance(u.id, bpy.types.Object) and u.id.original.name in puppets for u in depsgraph.updates):
