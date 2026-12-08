@@ -2147,6 +2147,7 @@ class Link:
         self.toggled_at = None  # last TurnOff/TurnOn sent, until a capture has given the game a tick for it
         self.late = {}  # object name -> LateSpawn: timed out, but the game may still create it
         self.render_frame = None  # last frame rendered while the game clock is frozen
+        self.render_nudged = 0.0  # game seconds nudge(spawning) ticked on since the last render frame's advance
         self.render_size = None  # (w, h) the game draws at for a render; None: its window's size
         self.paused = False  # the user's Pause Game: the clock stays frozen outside renders too
         self.thawed_until = 0.0  # paused, but running until entities near the moved hero have streamed in
@@ -2578,8 +2579,8 @@ class Link:
             self.con.send(f'prop_dynamic_create {model[len("models/"):] if model.startswith("models/") else model}')
         end = time.time() + 5.0
         while time.time() < end:
-            # A paused game only creates it on a server tick.
-            self.nudge()
+            # A paused game, or one frozen between render frames, only creates it on a server tick.
+            self.nudge(spawning=True)
             time.sleep(0.1)
             new = self.poses.entities(model) - before
             if new:
@@ -2738,8 +2739,8 @@ class Link:
         end = time.time() + 5.0
         asked = 0.0
         while time.time() < end:
-            # A paused game only creates it on a server tick.
-            self.nudge()
+            # A paused game, or one frozen between render frames, only creates it on a server tick.
+            self.nudge(spawning=True)
             # A busy game can take longer than one poll to answer: ask again now and then, but keep the lines
             # (clearing them for each ask threw away late answers, and the light then leaked).
             if time.time() - asked > 0.5:
@@ -3935,11 +3936,13 @@ class Link:
             self.render_frame = frame
             self.replay_seek(self.replay.game_time(frame, fps))
             return
-        if self.render_frame is None or frame <= self.render_frame:
+        step = None if self.render_frame is None else (frame - self.render_frame) / fps - self.render_nudged
+        self.render_nudged = 0.0
+        if step is None or frame <= self.render_frame or step <= 0:
             state = self.poses.time(True, self.time_step)
         else:
             self.time_step += 1
-            state = self.poses.time(True, self.time_step, (frame - self.render_frame) / fps)
+            state = self.poses.time(True, self.time_step, step)
             end = time.time() + 2.0
             while state['step_done'] != self.time_step and time.time() < end:
                 time.sleep(0.005)
@@ -4114,10 +4117,18 @@ class Link:
             self.settle_nudges -= 1
             self.nudge()
 
-    def nudge(self):
-        """One server tick for a paused game: ent_setpos only lands on a tick, and a frozen game ticks rarely."""
-        if not (self.paused and self.render_frame is None and not self.thawed_until and self.poses) or self.replay:
+    def nudge(self, spawning=False):
+        """One server tick for a paused game: ent_setpos only lands on a tick, and a frozen game ticks rarely.
+        spawning: also between the frames of a render, where the game only creates an entity on a tick (a liquid's
+        new model each frame timed out and landed a frame late); advance() takes the ticks back off the next step,
+        so the frame still shows the right game time."""
+        if not self.poses or self.replay:
             return
+        rendering = spawning and self.render_frame is not None and not self.thawed_until
+        if not (rendering or (self.paused and self.render_frame is None and not self.thawed_until)):
+            return
+        if rendering:
+            self.render_nudged += SERVER_TICK
         self.time_step += 1
         try:
             self.poses.time(True, self.time_step, SERVER_TICK)
