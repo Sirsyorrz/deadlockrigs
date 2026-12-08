@@ -47,12 +47,21 @@ rebuild" under the hero list. Rebuild Rig keeps the previous one as `<hero>_rig.
 
 ## Faces
 
-Most heroes have a full face rig. A few have less:
+Full face rigs (brows, lids, eyes, cheeks, nose, mouth, jaw and tongue, with expressions and lip sync):
+
+Abrams, Apollo, Baba, Billy, Calico, Celeste, Drifter, Graves, Grey Talon, Haze, Holliday, Infernus, Ivy, Kelvin,
+Lady Geist, Lash, McGinnis, Mina, Mirage, Mo (riding Krill), Nurse Harrow, Paige, Pocket, Rat King, Rem, Shiv,
+Silver, Solomon, The Doorman, Venator, Victor, Vindicta, Violet, Viscous, Vyper, Warden, Wraith and Yamato.
+
+A few have less:
 
 - Bebop and Paradox: parts instead of a face (Bebop's jaw and monocle, Paradox's hourglass)
 - Deadman Danny: jaw only
-- Krill and Baba's pigeon: no face yet
+- Krill: snout only
+- The transformed forms (Silver's werewolf, Calico's cat, Baba's pigeon, Ivy's stone form): no face yet
 - Dynamo, Seven and Sinclair: no face
+
+Props on the face (cigars, toothpicks, straps) move with the skin under them.
 
 ![Violet's expressions](img/faces_violet.png)
 ![Abrams' expressions](img/faces_abrams.png)

@@ -26,9 +26,6 @@ Most heroes also get a face rig: on-face controls for the brows, eyelids, eyes, 
 ARKit-style shape keys, with one-click expressions (smile, angry, surprised...). A few heroes have a partial face or
 none; the [Rigs guide](docs/rigs.md#faces) lists them.
 
-- Hand-made faces for Billy, Rem, Solomon, The Doorman, Venator, Victor, Vindicta, Violet, Warden, Wraith and
-  Yamato, and a cleanup pass over the rest: the tongue opens the jaw and rests on the lip, sneers and jaw keys keep
-  the lips shut, lashes and brow cards follow the lids and skin, cigars and toothpicks ride the mouth
 - Lip sync from the heroes' own voice lines (filtered by type, conversations included), your own audio or plain
   text, keyed on its own NLA track with the sound in the Video Sequencer
 - Heroes with a model swap mod can be built from the mod (body rig only, the game's face doesn't fit another mesh)
@@ -67,12 +64,13 @@ game. Runs as a local offline session (no matchmaking, no VAC).
 
 ### 16K screenshots
 
-Midtown rendered by the game at 16384 x 9216. Click one for the full PNG (about 140 MB each).
+Midtown rendered by the game at 16384 x 9216, scaled to 12288 x 6912. Click one for the full PNG (55 to 70 MB
+each).
 
 | | |
 |---|---|
-| [![Chinatown](docs/img/render_chinatown.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/chinatown_16k.png) | [![Blue lane](docs/img/render_bluelane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/blue_lane_16k.png) |
-| [![Yellow lane](docs/img/render_yellowlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/yellow_lane_16k.png) | [![Green lane](docs/img/render_greenlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/releases/download/screenshots/green_lane_16k.png) |
+| [![Chinatown](docs/img/render_chinatown.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/chinatown_12k.png) | [![Blue lane](docs/img/render_bluelane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/bluelane_12k.png) |
+| [![Yellow lane](docs/img/render_yellowlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/yellowlane_12k.png) | [![Green lane](docs/img/render_greenlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/greenlane_12k.png) |
 
 ## Help
 
