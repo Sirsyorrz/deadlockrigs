@@ -677,6 +677,10 @@ def material_reader(obj=None, depsgraph=None, bakes=None):
         render = next((layer for layer in layers if layer.active_render), active)
         uv_names = (active.name if active else None, render.name if render else None)
     texels_cache = {}
+    # a mesh the game gets without uvs (a liquid, geometry nodes output) can only take one value per map: its
+    # material is baked on a stand-in plane and averaged (matbake.lookup flat)
+    flat = (obj is not None and depsgraph is not None
+            and not getattr(obj.evaluated_get(depsgraph).data, 'uv_layers', True))
 
     def reader(material):
         slots = tuple(i for i, slot in enumerate(getattr(obj, 'material_slots', ())) if slot.material == material)
@@ -690,7 +694,7 @@ def material_reader(obj=None, depsgraph=None, bakes=None):
             return texels_cache[key]
 
         mat = nodecolor.Material(_load_image, MAX_TEXTURE, texels, uv_names)
-        mat.bake = (lambda: bakes(obj, material)) if bakes is not None and obj is not None else None
+        mat.bake = (lambda: bakes(obj, material, flat)) if bakes is not None and obj is not None else None
         return mat
 
     return reader

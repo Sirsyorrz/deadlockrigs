@@ -37,7 +37,10 @@ to a normal game launch.
   (directly or through Separate Color). An emission image glows in the base colour. Untick **Mesh in Game** on one
   to keep it out. Edits are sent once the mesh has been still for a moment. No collision yet.
   Full node trees are followed (Hue/Saturation, Mix and group nodes, Ambient Occlusion, UDIM tiles); materials
-  the export can't follow are baked with Cycles. **Hero Shading** lights the selected meshes like a hero (toon
+  the export can't follow are baked with Cycles. Displacement becomes bumps in the baked normal map, and
+  Light Path tricks are baked as the game shows the surface (glass and water as seen through about 1 m of them).
+  A mesh without a UV map (a fluid sim's surface, Geometry Nodes output) gets the material's average colour and
+  settings. **Hero Shading** lights the selected meshes like a hero (toon
   light, rim light, dark outline) instead of like map props.
 - **Rig Meshes in Game** (on by default): the game draws a rig's own meshes with the hero's game materials, so the
   face rig (shape keys, face bones, mouth) shows live. Off: the game's hero model, posed by the body bones only.

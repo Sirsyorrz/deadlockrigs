@@ -2,8 +2,9 @@
 """Run by matbake in a background Blender: blender -b --factory-startup <blend> --python matbake_job.py -- <mesh>
 <material> <out dir> <size>. Bakes the material on the mesh's faces that use it into its active uv layout with
 Cycles: every shader node is swapped for an Emission of the input wanted (so Mix and Add Shaders, groups and any
-procedural setup come out as Blender computes them), plus a tangent-space normal bake. Writes <channel>.npy
-(float16, top row first) and then done (or error with the reason)."""
+procedural setup come out as Blender computes them), plus a tangent-space normal bake (displacement as bumps).
+An empty <mesh> bakes on a stand-in plane (matbake averages it). Writes <channel>.npy (float16, top row first) and
+then done (or error with the reason)."""
 import os
 import sys
 import traceback
@@ -42,6 +43,19 @@ CHANNELS = {
     'cover': ({}, 1.0),  # which texels the faces cover, not saved
 }
 EMISSION_STRENGTH = {'BSDF_PRINCIPLED': 'Emission Strength', 'EMISSION': 'Strength'}
+
+# Light Path and Backfacing have no meaning in a bake (its rays come from nowhere): they are set to what the game
+# shows of the surface. An opaque one as a camera sees it; a transmissive one (glass, water) as light that came
+# through THICKNESS metres of it, since the game draws it see-through: water shaders tint by the length travelled
+# inside ("Ray Length") and leave the surface the camera hits white.
+THICKNESS = 1.0
+CAMERA_DISTANCE = 10.0
+SEEN = {
+    'camera': {'Is Camera Ray': 1.0, 'Ray Length': CAMERA_DISTANCE, 'Backfacing': 0.0},
+    'through': {'Is Transmission Ray': 1.0, 'Ray Length': THICKNESS, 'Ray Depth': 1.0, 'Transmission Depth': 1.0,
+                'Backfacing': 1.0},
+}
+TRANSMISSIVE = ('BSDF_GLASS', 'BSDF_REFRACTION')
 
 
 def shader_nodes(tree):
@@ -95,6 +109,61 @@ def swap_shaders(trees, channel):
                 tree.links.new(emit.outputs[0], link.to_socket)
 
 
+def transmissive(trees):
+    for tree in trees:
+        for node in tree.nodes:
+            if node.type in TRANSMISSIVE:
+                return True
+            if node.type == 'BSDF_PRINCIPLED':
+                weight = node.inputs.get('Transmission Weight') or node.inputs.get('Transmission')
+                if weight is not None and (weight.is_linked or weight.default_value > 0.01):
+                    return True
+    return False
+
+
+def fix_ray_context(trees, seen):
+    """Light Path outputs and Geometry's Backfacing as constants (SEEN)."""
+    for tree in trees:
+        for node in list(tree.nodes):
+            if node.type not in ('LIGHT_PATH', 'NEW_GEOMETRY'):
+                continue
+            for out in node.outputs:
+                if not out.links or (node.type == 'NEW_GEOMETRY' and out.name != 'Backfacing'):
+                    continue
+                value = tree.nodes.new('ShaderNodeValue')
+                value.outputs[0].default_value = seen.get(out.name, 0.0)
+                for link in list(out.links):
+                    tree.links.new(value.outputs[0], link.to_socket)
+
+
+def displacement_as_bump(tree, out):
+    """The output's Displacement node as a Bump on every shader's normal, so the normal bake has its ripples
+    (the game has no displacement)."""
+    if not out.inputs['Displacement'].is_linked:
+        return
+    disp = out.inputs['Displacement'].links[0].from_node
+    if disp.type != 'DISPLACEMENT':
+        return
+    bump = tree.nodes.new('ShaderNodeBump')
+    height = disp.inputs['Height']
+    if height.is_linked:
+        tree.links.new(height.links[0].from_socket, bump.inputs['Height'])
+    else:
+        bump.inputs['Height'].default_value = height.default_value
+    scale = disp.inputs['Scale']
+    if scale.is_linked:
+        tree.links.new(scale.links[0].from_socket, bump.inputs['Distance'])
+    else:
+        bump.inputs['Distance'].default_value = scale.default_value
+    for node in shader_nodes(tree):
+        normal = node.inputs.get('Normal')
+        if normal is None or not normal.enabled:
+            continue
+        if normal.is_linked:
+            tree.links.new(normal.links[0].from_socket, bump.inputs['Normal'])
+        tree.links.new(bump.outputs['Normal'], normal)
+
+
 def add_target(mat, image):
     node = mat.node_tree.nodes.new('ShaderNodeTexImage')
     node.image = image
@@ -107,9 +176,12 @@ def add_target(mat, image):
 def bake(obj, source, channel, image):
     mat = source.copy()
     trees = own_trees(mat)
+    fix_ray_context(trees, SEEN['through' if transmissive(trees) else 'camera'])
+    out = mat.node_tree.get_output_node('CYCLES')
+    if channel == 'normal' and out is not None:
+        displacement_as_bump(mat.node_tree, out)
     if channel != 'normal':
         swap_shaders(trees, channel)
-    out = mat.node_tree.get_output_node('CYCLES')
     if out is not None and out.inputs['Displacement'].is_linked:
         mat.node_tree.links.remove(out.inputs['Displacement'].links[0])
     add_target(mat, image)
@@ -127,10 +199,21 @@ def bake(obj, source, channel, image):
     return px
 
 
+def stand_in():
+    """A 2 m plane filling the uv square, for a material whose mesh has no uvs."""
+    mesh = bpy.data.meshes.new('dlr_stand_in')
+    bm = bmesh.new()
+    bm.loops.layers.uv.new('UVMap')
+    bmesh.ops.create_grid(bm, x_segments=8, y_segments=8, size=1.0, calc_uvs=True)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
 def main():
     mesh_name, mat_name, out_dir, size = sys.argv[sys.argv.index('--') + 1:][:4]
     size = int(size)
-    mesh = bpy.data.meshes[mesh_name]
+    mesh = bpy.data.meshes[mesh_name] if mesh_name else stand_in()
     material = bpy.data.materials[mat_name]
     if not mesh.uv_layers:
         raise RuntimeError('the mesh has no uv map')

@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 JOB = os.path.join(HERE, 'matbake_job.py')
 CHANNELS = ('color', 'roughness', 'metallic', 'transparency', 'transmission', 'emission', 'normal')
 MIN_SIZE, MAX_SIZE = 1024, 2048
+FLAT_SIZE = 64  # a stand-in plane's bake, averaged
 
 _root = None
 _queue = {}  # key -> (mesh name, material name, size)
@@ -108,27 +109,37 @@ def _size(material):
     return size
 
 
-def lookup(obj, material):
+def lookup(obj, material, flat=False):
     """The baked maps {channel: float32 array, top row first} of material on obj's mesh (its own data, without
-    modifiers), or None while it is queued, baking, or failed."""
+    modifiers), or None while it is queued, baking, or failed. flat (the game gets the mesh without uvs), or a
+    mesh with no uv map: baked on a stand-in plane and averaged, one value per map."""
     mesh = obj.data
-    if not isinstance(mesh, bpy.types.Mesh) or not mesh.uv_layers or material.node_tree is None:
+    if material.node_tree is None:
         return None
+    flat = flat or not isinstance(mesh, bpy.types.Mesh) or not mesh.uv_layers
     h = hashlib.sha1(material.name.encode())
     _tree_digest(material.node_tree, h, set())
-    _mesh_digest(mesh, h)
+    if flat:
+        h.update(b'flat')
+    else:
+        _mesh_digest(mesh, h)
     key = h.hexdigest()[:20]
     if key in _loaded:
         return _loaded[key]
     path = _dir(key)
     if os.path.exists(os.path.join(path, 'done')):
         maps = {c: np.load(os.path.join(path, c + '.npy')).astype(np.float32) for c in CHANNELS}
+        if flat:
+            maps = {c: np.broadcast_to(m.reshape(-1, m.shape[-1]).mean(axis=0), (4, 4, m.shape[-1])).copy()
+                    for c, m in maps.items()}
+            # the stand-in's bumps don't line up with the real mesh; their mean would tilt the whole surface
+            maps['normal'][:] = (0.5, 0.5, 1.0)
         if len(_loaded) >= 4:
             _loaded.pop(next(iter(_loaded)))
         _loaded[key] = maps
         return maps
     if not os.path.exists(os.path.join(path, 'error')) and (_job is None or _job[0] != key):
-        _queue[key] = (mesh.name, material.name, _size(material))
+        _queue[key] = ('' if flat else mesh.name, material.name, FLAT_SIZE if flat else _size(material))
     return None
 
 
@@ -156,12 +167,12 @@ def pump():
         key = next(iter(_queue))
         mesh_name, mat_name, size = _queue.pop(key)
         mesh, material = bpy.data.meshes.get(mesh_name), bpy.data.materials.get(mat_name)
-        if mesh is None or material is None:
+        if (mesh is None and mesh_name) or material is None:
             continue
         path = _dir(key)
         os.makedirs(path, exist_ok=True)
         blend = os.path.join(path, 'in.blend')
-        bpy.data.libraries.write(blend, {mesh, material}, path_remap='ABSOLUTE', compress=False)
+        bpy.data.libraries.write(blend, {mesh, material} - {None}, path_remap='ABSOLUTE', compress=False)
         log = open(os.path.join(path, 'log.txt'), 'w')
         proc = subprocess.Popen([bpy.app.binary_path, '-b', '--factory-startup', blend, '--python', JOB, '--',
                                  mesh_name, mat_name, path, str(size)], stdout=log, stderr=subprocess.STDOUT)
