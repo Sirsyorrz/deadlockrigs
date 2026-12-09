@@ -31,22 +31,14 @@ to a normal game launch.
   one to take it out, **Pose in Game** to bring it back.
 - **Add Game Model**: opens a thumbnail browser of the game's models. The chosen model is placed at the 3D cursor as
   an empty; move, rotate and scale the empty and the game follows.
-- **Meshes**: your own meshes (and curves, text...) are in the game too, lit and shadowed by the map. From each
-  Principled BSDF the game takes base colour, roughness, metallic, a tangent-space Normal Map, alpha (cut out when
-  the alpha image is only on or off, see-through otherwise) and emission; each as a value or an Image Texture
-  (directly or through Separate Color). An emission image glows in the base colour. Untick **Mesh in Game** on one
-  to keep it out. Edits are sent once the mesh has been still for a moment. Meshes that get new faces every frame
-  (a liquid simulation, particle instances, geometry that grows) play in the game without a new export per frame.
-  No collision yet.
-  Full node trees are followed (Hue/Saturation, Mix and group nodes, Ambient Occlusion, UDIM tiles); materials
-  the export can't follow are baked with Cycles. Displacement becomes bumps in the baked normal map, and
-  Light Path tricks are baked as the game shows the surface (glass and water as seen through about 1 m of them).
-  The game has no refraction: Transmission draws as a faint see-through surface. For water that looks like the
-  game's own, use Metallic 1, Roughness about 0.1, a light blue-grey Base Color and Alpha about 0.5 with
-  Transmission at 0 (the game's water materials are made the same way: it reflects the room and shows the floor).
-  A mesh without a UV map (a fluid sim's surface, Geometry Nodes output) gets the material's average colour and
-  settings. **Hero Shading** lights the selected meshes like a hero (toon
-  light, rim light, dark outline) instead of like map props.
+- **Meshes**: your own meshes (and curves, text...) show in the game, lit and shadowed by the map. Untick
+  **Mesh in Game** on one to keep it out. Edits show once the mesh stops changing for a moment; simulations and
+  other animated meshes play live. No collision yet.
+  - Materials carry over from Blender.
+  - Glass and water: the game has no refraction, so Transmission looks faint. For water like the game's, use
+    Metallic 1, Roughness 0.1, a light blue-grey Base Color and Alpha 0.5, with Transmission at 0.
+  - A mesh without a UV map gets the material's average colour.
+  - **Hero Shading** lights the selected meshes like a hero (toon light, rim light, outline) instead of like a prop.
 - **Rig Meshes in Game** (on by default): the game draws a rig's own meshes with the hero's game materials, so the
   face rig (shape keys, face bones, mouth) shows live. Off: the game's hero model, posed by the body bones only.
 - **Add Game Light**: a spot light the game draws, shadows included (also in match maps). Any spot or point light
@@ -60,15 +52,12 @@ to a normal game launch.
   while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
   view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
   depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
-- **Add Collision** (once connected): adds the collision of the map the game has loaded (what heroes and props
-  collide with) as a mesh that lines up with the game. The game view doesn't show it, but Blender's own tools work
-  against it: Shift+Right-click on the game's floors and walls puts the 3D cursor there, snapping lands on them, and
-  simulations (cloth, rigid bodies, fluids, particles) collide with them. A rig can push a fluid as well: give its meshes a
-  Fluid modifier of type Effector before baking. It can't be selected, is never sent to the
-  game and stays out of renders (in Solid view it shows as a grey shell of the map). The first one of a map takes a
-  few seconds (Midtown about 10), later ones come from a cache. After a map change, Add Collision swaps it for the
-  new map's. **Remove Collision** takes it out. Prop collision is simpler than the prop itself (a few cm off), and
+- **Add Collision** (once connected): adds the loaded map's collision as a hidden mesh that lines up with the game.
+  Shift+Right-click and snapping land on the game's floors and walls, and simulations (cloth, rigid bodies,
+  fluids, particles) collide with them. It never goes to the game or into renders. The first one of a map takes a
+  few seconds (Midtown about 10). **Remove Collision** takes it out. Prop collision is a few cm off the prop, and
   some small props have none.
+- **Fluids**: to make a rig push a fluid, give its meshes a Fluid modifier of type Effector before baking.
 
 ## Rendering
 
