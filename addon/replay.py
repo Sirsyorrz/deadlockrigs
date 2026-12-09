@@ -326,8 +326,9 @@ def _hold(lk, replay):
     lk.demo_paused = None
     lk.demo_hold(True)
     lk._hold_clock()
-    # a roaming spectator follows no hero, so photomode hides none (the bridge places the view, not this position)
-    lk.con.send('spec_setpos 0 0 0')
+    # the link's setup turned photomode on again; roaming keeps the spectator out of a hero's eyes (the bridge places
+    # the view, not this position)
+    lk.con.send(*gamerender.REPLAY_SETUP, 'spec_setpos 0 0 0')
 
 
 def _pawn_models(lk):
@@ -440,7 +441,7 @@ def play_demo(path, game_time=None):
     lk = gamerender._link
     lk.replay = None
     lk.remove_spawned()
-    lk.con.send('citadel_hud_visible 0', 'citadel_photomode_enabled 1', f'playdemo "{game_path(path)}"')
+    lk.con.send('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playdemo "{game_path(path)}"')
     time.sleep(0.5)
     gamerender.replay_loading = True
     gamerender.reconnect_after_load(lk, f'replay {os.path.basename(path)}', setup=())
@@ -757,7 +758,7 @@ def _watch_poll():
             return None
         lk.replay = None
         lk.remove_spawned()
-        lk.con.send('citadel_hud_visible 0', 'citadel_photomode_enabled 1', f'playcast "{w.relay.url}"')
+        lk.con.send('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playcast "{w.relay.url}"')
         time.sleep(0.5)
         gamerender.replay_loading = True
         gamerender.reconnect_after_load(lk, f'live match {w.match_id}', setup=())
