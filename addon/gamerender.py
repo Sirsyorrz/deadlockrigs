@@ -2160,6 +2160,7 @@ class Link:
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
+        self.folded = {}  # (entity, slot) of the two above -> the bind it was folded with
         self.classes_hidden = set()  # scene classes a render layer (capture or viewport) has hidden
         # The viewport's render layer (LAYER_CLASSES name, None = everything): the view thread hides the other
         # classes; renders hold it off (they show everything, then capture their own layers).
@@ -3365,13 +3366,31 @@ class Link:
         self._fold_hidden()
 
     def _fold_hidden(self):
-        for entity, slot in list(self.replay_hidden.items()) + list(self.replay_stale.items()):
+        """Only a slot's first bind asks with active=False (for the bone count): the game draws a frame between that
+        and the fold now and then, and a ragdoll released for it flashes."""
+        items = list(self.replay_hidden.items()) + list(self.replay_stale.items())
+        for key in set(self.folded) - set(items):
+            del self.folded[key]
+        for entity, slot in items:
+            was = self.folded.get((entity, slot))
+            if was:
+                now = self._fold(slot, entity, was)
+                if now and now['count'] and now['model'] == was['model']:
+                    was['origin'] = now['origin']
+                    continue
+                del self.folded[(entity, slot)]
             bound = self.poses.pose(slot, '', entity=entity, active=False)
-            if bound and bound['count']:
-                folded = struct.pack('<3ff4f', *bound['origin'], 0.0, 0.0, 0.0, 0.0, 1.0) * bound['count']
-                self.poses.pose(slot, '', folded, bound['count'], entity=entity)
+            # a stale ragdoll's index taken by another model: the ragdoll is gone
+            reused = was and bound and bound['model'] != was['model']
+            if bound and bound['count'] and not (reused and entity in self.replay_stale):
+                self._fold(slot, entity, bound)
+                self.folded[(entity, slot)] = dict(bound)
             elif entity in self.replay_stale:
                 del self.replay_stale[entity]  # gone (ragdolls fade)
+
+    def _fold(self, slot, entity, bound):
+        folded = struct.pack('<3ff4f', *bound['origin'], 0.0, 0.0, 0.0, 0.0, 1.0) * bound['count']
+        return self.poses.pose(slot, '', folded, bound['count'], entity=entity)
 
     def _ragdolls(self):
         found = set()
