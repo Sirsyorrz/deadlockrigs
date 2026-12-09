@@ -61,7 +61,8 @@ to a normal game launch.
 - **Add Collision** (once connected): adds the collision of the map the game has loaded (what heroes and props
   collide with) as a mesh that lines up with the game. The game view doesn't show it, but Blender's own tools work
   against it: Shift+Right-click on the game's floors and walls puts the 3D cursor there, snapping lands on them, and
-  simulations (cloth, rigid bodies, fluids, particles) collide with them. It can't be selected, is never sent to the
+  simulations (cloth, rigid bodies, fluids, particles) collide with them. A rig can push a fluid as well: give its meshes a
+  Fluid modifier of type Effector before baking. It can't be selected, is never sent to the
   game and stays out of renders (in Solid view it shows as a grey shell of the map). The first one of a map takes a
   few seconds (Midtown about 10), later ones come from a cache. After a map change, Add Collision swaps it for the
   new map's. **Remove Collision** takes it out. Prop collision is simpler than the prop itself (a few cm off), and
