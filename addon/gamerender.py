@@ -5718,6 +5718,10 @@ def _poll_frames():
     """Load a new frame and redraw Deadlock viewports. Here, not in view_draw: Blender forbids writing data-blocks
     while drawing, and the worker thread can't touch Blender at all. Never raises: Blender drops a timer that does
     (after an F12 render the viewport then never updated again)."""
+    if bpy.context.window_manager.is_interface_locked:
+        # A bake job (fluid, cloth, ...) runs: evaluating the depsgraph or writing images from a timer meanwhile
+        # crashed Blender in the middle of a Mantaflow bake (heap corruption in the bake thread).
+        return 0.25
     try:
         return _poll_frames_once()
     except Exception:
@@ -6945,6 +6949,8 @@ def _render_finished(*_args):
 def _show_render_hidden():
     """What the render hid shows again in the viewport."""
     lk = _link
+    if bpy.context.window_manager.is_interface_locked:
+        return 0.25  # _poll_frames
     if lk and lk.running and lk.render_shown is None:
         try:
             lk.sync_puppets(bpy.context.evaluated_depsgraph_get())
