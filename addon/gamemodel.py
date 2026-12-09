@@ -1191,14 +1191,19 @@ def model_name(obj):
     return re.sub(r'[^a-z0-9_]+', '_', obj.name.lower()).strip('_') or 'mesh'
 
 
-def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None, npr=False, bakes=None):
+def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=None, npr=False, bakes=None,
+           soup=False, soup_room=0):
     """Write an object's mesh as a game model into the session overlay: its path ('models/dlrigs/custom/x.vmdl')
     and Layout, ('', None) when it has no faces. scale (signed, as Matrix.to_scale gives it) is baked in: an entity
     only scales uniformly. The path changes with the mesh or its materials: the game keeps a loaded model, so an
     edit needs a new name (or, same topology, live_vertices into the loaded one). salt goes into the name: a model
     whose vertices were rewritten in the game no longer holds its file's, so a new link must not reuse it.
     game_materials (model_materials): materials drawn with the game's own vmat of the same name, not rebuilt.
-    npr: the materials written are lit like a hero's (write_material). bakes: material_reader's."""
+    npr: the materials written are lit like a hero's (write_material). bakes: material_reader's.
+    soup: the mesh changes topology as it moves (a liquid): written as a triangle soup with room to grow, so
+    live_vertices can carry every frame (one material, no skin or game materials, else a plain export).
+    soup_room: the triangles its last soup model had room for, kept while the mesh fits and doubled once it
+    outgrows them, so a mesh that keeps growing (particles) is exported again only now and then."""
     root = overlay_root(game)
     skin = skin_of(obj, depsgraph)
     try:
@@ -1206,8 +1211,17 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
     except NoFaces:
         return '', None
     corners = corner_arrays(obj, depsgraph, lp=lp)
-    arrays = _dedupe(corners)
-    pos, frames, uv, indices, mat, corner_of = arrays[:6]
+    soup_tris = 0
+    if soup and skin is None and not game_materials and np.all(corners.mat == corners.mat[0]):
+        tris = len(corners.mat)
+        soup_tris = max(soup_capacity(tris), 2 * soup_room if tris > soup_room else soup_room)
+        pos, frames, uv = _soup(corners, soup_tris)
+        indices = np.arange(soup_tris * 3, dtype=np.uint32)
+        mat = np.full(soup_tris, corners.mat[0], np.int32)
+        corner_of = np.arange(len(corners.pos))
+    else:
+        arrays = _dedupe(corners)
+        pos, frames, uv, indices, mat, corner_of = arrays[:6]
     skin_data = _skin_data(skin, pos, *arrays[6]) if skin else None
     colors = None
     if game_materials:
@@ -1234,14 +1248,51 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
     if skin_data:
         digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
-    bounds = live_bounds(pos) if skin is None and may_deform(obj) else None
+    bounds = live_bounds(corners.pos if soup_tris else pos) if skin is None and (soup_tris or may_deform(obj)) else None
     pos = _stamp(pos, model_path)
     data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds, colors)
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
-                              _vertex_rows(pos, frames, uv, skin_data, colors), _topology(lp), bounds,
+                              _vertex_rows(pos, frames, uv, skin_data, colors),
+                              SOUP_TOPOLOGY if soup_tris else _topology(lp), bounds,
                               frozenset(written), lp.weights, (lp.tangents, lp.bitangents),
-                              key_region(obj, lp.verts, corners.loops[corner_of]) if skin else None)
+                              key_region(obj, lp.verts, corners.loops[corner_of]) if skin else None,
+                              soup_tris, int(corners.mat[0]))
+
+
+SOUP_STEP = 4096  # triangles
+SOUP_TOPOLOGY = 'soup'
+
+
+def soup_capacity(tris):
+    """Triangles a soup model has room for: a quarter more than now, so a growing liquid keeps its model a while."""
+    return -(-int(tris * 1.25) // SOUP_STEP) * SOUP_STEP
+
+
+def _soup(corners, tris):
+    """(positions, frames, uvs) of a soup model of `tris` triangles: one vertex per triangle corner, the triangles
+    past the mesh's collapsed onto its first corner (no area, nothing drawn)."""
+    n, used = tris * 3, len(corners.pos)
+    pos = np.empty((n, 3), np.float32)
+    pos[:used], pos[used:] = corners.pos, corners.pos[0]
+    frames = np.zeros(n, corners.frames.dtype)
+    frames[:used] = corners.frames
+    uv = np.zeros((n, 2), np.float32)
+    uv[:used] = corners.uv
+    return pos, frames, uv
+
+
+def moves_topology(obj):
+    """The mesh is remade with other faces as it moves: a liquid's surface, particle instances."""
+    for m in getattr(obj, 'modifiers', ()):
+        if not (m.show_viewport or m.show_render):
+            continue
+        if m.type == 'PARTICLE_INSTANCE':
+            return True
+        if (m.type == 'FLUID' and m.fluid_type == 'DOMAIN' and m.domain_settings.domain_type == 'LIQUID'
+                and m.domain_settings.use_mesh):
+            return True
+    return False
 
 
 def _stamp(pos, model_path):
@@ -1286,6 +1337,8 @@ class Layout:
     weights: Weights = None  # as exported, reused while only shape keys move the mesh
     frames: tuple = None  # (tangents, bitangents) per loop as exported, likewise
     region: Region = None
+    soup: int = 0  # triangles a soup model (export's soup) has room for
+    soup_mat: int = 0  # its one material slot
 
     @property
     def size(self):
@@ -1325,6 +1378,8 @@ def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0), edited=True, cu
     (export it again). Not edited (only shape key values or the pose changed): the exported weights and tangents
     are reused, a fraction of the time; with its Region and current (the bytes in the game now) only the rows shape
     keys move are made."""
+    if layout.soup:
+        return _soup_vertices(obj, depsgraph, layout, scale)
     reuse = not edited
     if reuse and layout.region is not None and layout.weights is not None and current is not None:
         return _region_vertices(obj, depsgraph, layout, current)
@@ -1339,6 +1394,24 @@ def live_vertices(obj, depsgraph, layout, scale=(1.0, 1.0, 1.0), edited=True, cu
         return None  # the game would cull it by the old box
     rows = layout.rows.copy()
     rows['pos'], rows['normal'] = pos, _pack(lp, layout.loops, layout.sign)
+    return rows.tobytes()
+
+
+def _soup_vertices(obj, depsgraph, layout, scale):
+    """live_vertices of a soup model: the mesh's triangles as they are now, or None when they don't fit (more
+    than it has room for, another material, out of its culling box)."""
+    rows = layout.rows.copy()
+    try:
+        corners = corner_arrays(obj, depsgraph, lp=loop_arrays(obj, depsgraph, scale))
+    except NoFaces:
+        rows['pos'] = rows['pos'][0]
+        return rows.tobytes()
+    if len(corners.mat) > layout.soup or np.any(corners.mat != layout.soup_mat):
+        return None
+    lo, hi = layout.bounds if layout.bounds is not None else (-np.inf, np.inf)
+    if np.any(corners.pos < lo) or np.any(corners.pos > hi):
+        return None
+    rows['pos'], rows['normal'], rows['uv'] = _soup(corners, layout.soup)
     return rows.tobytes()
 
 

@@ -69,6 +69,9 @@ RENDER_BYTES_PER_PIXEL = 128
 RENDER_MEMORY_SHARE = 0.9
 RENDER_PIXELS_UNKNOWN = 7680 * 4320
 LIVE_FIND_FOR = 5.0  # s after an export to find its model's vertex buffer before giving up on live vertices
+# a mesh whose faces changed with the frame on this many exports (geometry nodes, caches) is exported as a triangle
+# soup from then on, which live vertices carry (gamemodel.export's soup)
+SOUP_CHURN = 2
 _BRIDGE_COMMAND = struct.Struct('<4sII3f3fff')
 _BRIDGE_STATUS = struct.Struct('<4sIIIIii3f3fff96s')
 # View B, the second live view (native/dlr_bridge/twoview.c): seq, flags (1: draw it), origin, angles, fov, aspect
@@ -1126,6 +1129,8 @@ class GameMesh:
         self.keys = None
         self.stale = frozenset()  # buffers of its size from before the export: not this model's
         self.edited = False  # its mesh was edited since: live vertices read weights and tangents afresh
+        self.frame = None  # the scene frame it was exported at
+        self.churn = 0  # exports whose topology changed with the frame (SOUP_CHURN)
 
 
 class GameProp:
@@ -3190,10 +3195,14 @@ class Link:
                     continue
             game = game or game_dir()
             owner = rig_mesh_owner(orig)
+            soup = self.verts is not None and (gamemodel.moves_topology(orig) or (
+                mesh is not None and mesh.churn >= SOUP_CHURN))
+            room = mesh.layout.soup if mesh is not None and mesh.layout is not None and mesh.layout.soup else 0
             try:
                 materials = gamemodel.model_materials(game, _arm_model(owner) or '') if owner else None
                 model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '',
-                                                 materials, getattr(orig, NPR_KEY, False), matbake.lookup)
+                                                 materials, getattr(orig, NPR_KEY, False), matbake.lookup, soup,
+                                                 room)
             except (OSError, ValueError, KeyError) as error:
                 self.declined.add(orig.name)
                 self.error = f'{orig.name}: {error}'
@@ -3202,6 +3211,11 @@ class Link:
             old = self.meshes.get(orig.name)
             mesh = GameMesh(model, scale, mod.object.name if mod else None, layout, _slot_materials(orig))
             mesh.keys = _shape_key_values(orig, depsgraph)
+            mesh.frame = depsgraph.scene.frame_current
+            if old is not None:
+                remade = (old.layout is not None and layout is not None and old.frame != mesh.frame
+                          and old.layout.topology != layout.topology)
+                mesh.churn = old.churn + 1 if remade else old.churn
             live = self.live_models.get(model)
             if live is not None:
                 mesh.handle, mesh.twins, mesh.current = live

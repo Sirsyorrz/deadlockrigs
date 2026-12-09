@@ -35,7 +35,9 @@ to a normal game launch.
   Principled BSDF the game takes base colour, roughness, metallic, a tangent-space Normal Map, alpha (cut out when
   the alpha image is only on or off, see-through otherwise) and emission; each as a value or an Image Texture
   (directly or through Separate Color). An emission image glows in the base colour. Untick **Mesh in Game** on one
-  to keep it out. Edits are sent once the mesh has been still for a moment. No collision yet.
+  to keep it out. Edits are sent once the mesh has been still for a moment. Meshes that get new faces every frame
+  (a liquid simulation, particle instances, geometry that grows) play in the game without a new export per frame.
+  No collision yet.
   Full node trees are followed (Hue/Saturation, Mix and group nodes, Ambient Occlusion, UDIM tiles); materials
   the export can't follow are baked with Cycles. Displacement becomes bumps in the baked normal map, and
   Light Path tricks are baked as the game shows the surface (glass and water as seen through about 1 m of them).
