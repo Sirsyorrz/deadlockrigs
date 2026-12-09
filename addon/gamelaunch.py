@@ -37,6 +37,11 @@ OVERLAY_STYLE_EDITS = (
      b'#ClientServerDebugStats{horizontal-align: right;vertical-align: bottom;margin: 0px 10px 5px 0px;',
      b'#ClientServerDebugStats{horizontal-align: right;vertical-align: bottom;opacity: 0.0;            '),
 )
+# Screen-space particles of the hero the spectator follows (red edges at low health, hit and death flashes): they
+# have nothing to do with where the camera is. The session VPK maps them to the game's own empty particle.
+SCREEN_EFFECTS = tuple(f'particles/generic/player_{name}.vpcf_c' for name in (
+    'low_health_screen', 'low_health_screen_lv', 'damage_screen', 'damage_screen_lv', 'death_screen'))
+EMPTY_PARTICLE = 'particles/empty.vpcf_c'
 # Launch to console: ~60 s, plus a stall of ~95 s that some launches sit through after "Game started".
 READY_DRAWING = 8.0  # seconds of steady drawing before the first console client
 CONSOLE_TIMEOUT = 300
@@ -384,7 +389,8 @@ class Session:
 
     def hide_client_status(self):
         """Mount the overlay stylesheets with the watermark, status notes and debug stats invisible. A stylesheet
-        whose rule the game no longer has is left out (logged): that text then shows, nothing else changes."""
+        whose rule the game no longer has is left out (logged): that text then shows, nothing else changes. The
+        followed hero's screen effects go in the same VPK."""
         files = {}
         for path, old, new in OVERLAY_STYLE_EDITS:
             assert len(old) == len(new)
@@ -397,12 +403,25 @@ class Session:
                 log(f'{path}: rule not found, it stays visible')
                 continue
             files[path] = data.replace(old, new)
+        files.update(self._screen_effects_off())
         if not files:
             return
         try:
             vpk_write(self.client_status_path(), files)
         except OSError as error:
             log(f'overlay styles not written: {error}')
+
+    def _screen_effects_off(self):
+        pak = os.path.join(self.game, 'citadel', 'pak01_dir.vpk')
+        try:
+            empty = vpk_read(pak, EMPTY_PARTICLE)
+        except (OSError, ValueError, struct.error) as error:
+            log(f'{EMPTY_PARTICLE} not read: {error}')
+            return {}
+        if empty is None:
+            log(f'{EMPTY_PARTICLE} not in the game, screen effects stay')
+            return {}
+        return {path: empty for path in SCREEN_EFFECTS}
 
     # launch ---------------------------------------------------------------------------------------------------
     def args(self):
