@@ -279,6 +279,81 @@ class DLRIG_OT_hand(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def asset_libraries(self, context):
+    # create_pose_asset names a user library by its name
+    items = [('LOCAL', 'Current File', 'Keep the pose in this .blend')]
+    items += [(lib.name, lib.name, lib.path) for lib in context.preferences.filepaths.asset_libraries]
+    return items
+
+
+class DLRIG_OT_save_pose_asset(bpy.types.Operator):
+    """Save the face and the selected bones (fingers, body) as a pose asset, to apply from the Pose Library
+    on any rig of this hero"""
+    bl_idname = 'dlrig.save_pose_asset'
+    bl_label = 'Save as Pose Asset'
+    bl_options = {'REGISTER', 'UNDO'}
+    pose_name: bpy.props.StringProperty(name='Name', default='Pose')
+    library: bpy.props.EnumProperty(name='Library', items=asset_libraries)
+    face: bpy.props.BoolProperty(name='Include Face', default=True,
+                                 description='Save every face slider and face control, not only selected bones')
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, 'pose_name')
+        col.prop(self, 'library')
+        if FACE in rig(context).pose.bones:
+            col.prop(self, 'face')
+
+    def execute(self, context):
+        ob = rig(context)
+        face = self.face and FACE in ob.pose.bones
+        old_active = context.view_layer.objects.active
+        switch = old_active is not ob or context.mode != 'POSE'
+        if switch:
+            if context.mode != 'OBJECT':
+                self.report({'ERROR'}, 'Switch to Object Mode or to Pose Mode on the rig')
+                return {'CANCELLED'}
+            context.view_layer.objects.active = ob
+            bpy.ops.object.mode_set(mode='POSE')
+        selected = {b.name for b in ob.pose.bones if b.select}
+        face_bones = [b for b in ob.pose.bones if b.name == FACE or b.name.startswith(FACE_CTRLS)] if face else []
+        if not selected and not face_bones:
+            self.report({'ERROR'}, 'Select the bones to save')
+            return {'CANCELLED'}
+        ad = ob.animation_data or ob.animation_data_create()
+        if ad.use_tweak_mode:
+            self.report({'ERROR'}, 'Leave NLA tweak mode first')
+            return {'CANCELLED'}
+        # create_pose_asset only takes custom properties that are keyed, so the face sliders get keyed into a
+        # throwaway action instead of the user's animation
+        old_action, old_slot = ad.action, ad.action_slot
+        tmp = bpy.data.actions.new('dlrig_pose_tmp')
+        ad.action = tmp
+        try:
+            for b in face_bones:
+                b.select = True
+                if b.name == FACE:
+                    for k in rig_data(ob)['ARKIT']:
+                        b.keyframe_insert(f'["{k}"]', group='Face')
+                elif 'seal' in b:
+                    b.keyframe_insert('["seal"]', group=b.name)
+            bpy.ops.poselib.create_pose_asset(pose_name=self.pose_name, asset_library_reference=self.library)
+        finally:
+            ad.action = old_action
+            if old_action and old_slot:
+                ad.action_slot = old_slot
+            bpy.data.actions.remove(tmp)
+            for b in ob.pose.bones:
+                b.select = b.name in selected
+            if switch:
+                bpy.ops.object.mode_set(mode='OBJECT')
+                context.view_layer.objects.active = old_active
+        return {'FINISHED'}
+
+
 class DLRIG_OT_reset_pose(bpy.types.Operator):
     """Clear every bone transform (body, IK controls and face controls) and the face sliders"""
     bl_idname = 'dlrig.reset_pose'
@@ -1930,6 +2005,7 @@ class DLRIG_PT_expressions(bpy.types.Panel):
             op.name = name
             op.viseme = True
         self.layout.label(text='Shift-click adds to the current face', icon='INFO')
+        self.layout.operator('dlrig.save_pose_asset', icon='ASSET_MANAGER').face = True
 
 
 class DLRIG_PT_parts(bpy.types.Panel):
@@ -2140,6 +2216,7 @@ class DLRIG_PT_hands(bpy.types.Panel):
                 op = row.operator('dlrig.hand', text=label)
                 op.name = name
                 op.side = side
+        self.layout.operator('dlrig.save_pose_asset', icon='ASSET_MANAGER').face = False
 
 
 def make_group_panel(title):
@@ -2166,7 +2243,8 @@ def make_group_panel(title):
     return P
 
 
-classes = [DLRIG_OT_expression, DLRIG_OT_reset_face, DLRIG_OT_key_face, DLRIG_OT_hand, DLRIG_OT_reset_pose,
+classes = [DLRIG_OT_expression, DLRIG_OT_reset_face, DLRIG_OT_key_face, DLRIG_OT_hand, DLRIG_OT_save_pose_asset,
+           DLRIG_OT_reset_pose,
            DLRIG_OT_idle_pose, DLRIG_OT_snap, DLRIG_OT_mech_snap, DLRIG_OT_bake_ik, DLRIG_OT_bake_fk, DLRIG_OT_switch_parent, DLRIG_OT_switch_follow,
            DLRIG_OT_game_anim, DLRIG_OT_idle_layer, DLRIG_OT_remove_idle,
            DLRIG_OT_bake_physics, DLRIG_OT_clear_physics, DLRIG_OT_body_group, DLRIG_OT_part_set, DLRIG_OT_stage,
