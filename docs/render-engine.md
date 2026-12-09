@@ -39,6 +39,9 @@ to a normal game launch.
   Full node trees are followed (Hue/Saturation, Mix and group nodes, Ambient Occlusion, UDIM tiles); materials
   the export can't follow are baked with Cycles. Displacement becomes bumps in the baked normal map, and
   Light Path tricks are baked as the game shows the surface (glass and water as seen through about 1 m of them).
+  The game has no refraction: Transmission draws as a faint see-through surface. For water that looks like the
+  game's own, use Metallic 1, Roughness about 0.1, a light blue-grey Base Color and Alpha about 0.5 with
+  Transmission at 0 (the game's water materials are made the same way: it reflects the room and shows the floor).
   A mesh without a UV map (a fluid sim's surface, Geometry Nodes output) gets the material's average colour and
   settings. **Hero Shading** lights the selected meshes like a hero (toon
   light, rim light, dark outline) instead of like map props.
