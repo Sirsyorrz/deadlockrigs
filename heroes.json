@@ -2114,5 +2114,12 @@
   "codename": "ratking_minion",
   "model": "models/heroes_wip/ratking/ratking_minion.vmdl",
   "npc": true
+ },
+ {
+  "slug": "graves_zombie",
+  "name": "Graves Zombie",
+  "codename": "necro_shambler",
+  "model": "models/heroes_wip/necro/necro_shambler.vmdl",
+  "npc": true
  }
 ]
