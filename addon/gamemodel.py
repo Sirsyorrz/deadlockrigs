@@ -65,6 +65,11 @@ def _linear_to_srgb(c):
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
 
 
+def _srgb_to_linear(c):
+    c = np.clip(c, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
 def _octahedral_bits(n):
     p = n / np.maximum(np.abs(n).sum(axis=1, keepdims=True), 1e-12)
     x, y, z = p[:, 0].copy(), p[:, 1].copy(), p[:, 2]
@@ -928,6 +933,16 @@ def _set_param(root, kind, name, value):
 
 # Blender emission strength 1 to self illumination scale, matched by eye against EEVEE
 EMISSION_SCALE = 1.0
+# The rig build's tongue is lit like a prop, not like the hero's skin: in the shade of the lips it drew near black.
+# Glowing in its own colour keeps it reading as a tongue.
+TONGUE_GLOW = 1.0
+
+
+def _generated_tongue(material):
+    """tools/tongue_mesh.py's tongue (its materials carry dlr_rim; game tongues have a vmat of their own)."""
+    return material is not None and 'dlr_rim' in material and material_key(material.name) == 'tongue'
+
+
 # Hero shading: the NPR light as the hero vmats set it (hazev2_head, abrams_book), with the game's default masks
 # (outline everywhere, no transmissive colour, tint and rim light everywhere).
 NPR_INTS = {'F_USE_NPR_LIGHTING': 1, 'F_NO_SPECULAR_AT_FULL_ROUGHNESS': 1, 'F_SOLID_COLOR_OUTLINE': 1}
@@ -971,6 +986,8 @@ def write_material(game, root, material, reader=None, npr=False):
     """A material's vmat_c (and textures), named for its contents: 'models/dlrigs/custom/mat_<hash>.vmat'.
     npr: lit like a hero (NPR light, rim, outline) instead of like a prop."""
     surf = surface(material, reader)
+    if _generated_tongue(material) and not isinstance(surf.color, np.ndarray):
+        surf.emission = tuple(float(c) * TONGUE_GLOW for c in _srgb_to_linear(np.array(surf.color)))
     mode = alpha_mode(surf)
     res = _template(game, MATERIAL_TEMPLATE)
     res.drop('RED2')
