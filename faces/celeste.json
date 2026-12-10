@@ -34,6 +34,8 @@
   "brow_in_{s}": {"all": ["brow_{s}", {"half": [46, 0, 0], "n": [-1, 0, 0], "soft": 24}]},
   "brow_out_{s}": {"all": ["brow_{s}", {"half": [38, 0, 0], "n": [1, 0, 0], "soft": 26}]},
   "cheek_{s}": {"all": ["upper_skin", {"box": [44, -80, 8], "size": [18, 18, 18], "soft": 1.0}]},
+  "smirk": {"all": [{"piece": "skin"}, {"smooth": 6, "of": {"box": [31, -78, -18], "size": [8, 16, 9], "soft": 1.5}}]},
+  "hook_{s}": {"all": [{"piece": "skin"}, {"sphere": [25.5, -79, -22.5], "r": 3, "soft": 6}]},
   "corner_{s}": {"all": [{"piece": "skin"}, {"box": [23, -80, -23], "size": [9, 16, 9], "soft": 1.8}]},
   "lip_up_{s}": {"all": ["upper_skin", {"box": [10, -92, -19], "size": [12, 10, 5], "soft": 0.8}]},
   "lip_lo_{s}": {"all": ["lower_skin", {"box": [10, -88, -31], "size": [12, 10, 6], "soft": 0.8}]},
@@ -55,6 +57,7 @@
                     {"box": [0, -105, 15], "size": [22, 32, 35], "soft": 0.3},
                     {"half": [0, 0, -12], "n": [0, 0, 1], "soft": 5}]}
  },
+ "rest": [{"move": "smirk", "by": [-3.7, 0, -4.9]}, {"move": "hook_{s}", "by": [0, 0, -2], "sym": true}],
  "hold": "seam",
  "ride": [{"region": "brow_cards", "on": "brow_skin", "near": 6, "smooth": 4}],
  "tongue": {"tip": -84, "root": -70, "top": -28, "width": 28, "height": 6, "gap": 0.3, "lift": -26, "reach": 15, "droop": 5, "spread": 0.9, "hold": 0.5,

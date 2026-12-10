@@ -821,6 +821,16 @@ def main():
         keys_mod.LIP_MID = arrays['bone_head'] + np.asarray(spec['lip_mid'], float) / 1000
     if 'lip_path' in spec:
         keys_mod.LIP_PATH = arrays['bone_head'] + np.asarray(spec['lip_path'], float) / 1000
+    # spec "rest": ops that reshape the head's rest (Celeste's smirk), each on the rest the ops before it left; every
+    # key, region, bag and bone is then built on the moved rest, and build.py adds the same move to the mesh through
+    # keys_rest.npy
+    co0 = arrays['co']
+    for o in spec.get('rest', []):
+        h0 = fg.from_arrays(arrays)
+        f0 = Face(h0, spec, arrays, painted)
+        d = f0.op(o, 'L', False) + f0.op(o, 'R', True) if o.get('sym') else f0.op(o, None, False)
+        arrays['co'] = arrays['co'] + d[h0.weld].astype(co0.dtype)
+    rest0 = arrays['co'] - co0
     n_head, cut, split, bag_mesh = len(arrays['co']), None, None, None
     if spec.get('open'):
         floor = spec.get('bag_floor')
@@ -839,8 +849,9 @@ def main():
               'keys_rest.npy'):
         if os.path.exists(os.path.join(hero.data, f)):
             os.remove(os.path.join(hero.data, f))
-    if face.rest.any():
-        np.save(os.path.join(hero.data, 'keys_rest.npy'), face.rest[h.weld][:n_head].astype(np.float32))
+    rest = face.rest[h.weld][:n_head] + rest0
+    if rest.any():
+        np.save(os.path.join(hero.data, 'keys_rest.npy'), rest.astype(np.float32))
     if 'tongue_piece' in spec:
         np.save(os.path.join(hero.data, 'keys_tongue_piece.npy'), (face.region(spec['tongue_piece']) > 0.5)[h.weld][:n_head])
     if cut is not None:
