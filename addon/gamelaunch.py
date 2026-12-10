@@ -339,12 +339,14 @@ class Session:
         fullscreen renders at defaultres into a screen-sized swapchain, so it is used for screen-sized sessions
         only (smaller ones would be upscaled into it: 4x the pixels to copy for nothing). Render scale 1: below it
         the game draws into a corner of its depth buffer and upscales only the colour, so the depth the DOF, Mist and
-        Cryptomatte read no longer lines up with the frame."""
+        Cryptomatte read no longer lines up with the frame. Upscaling off: Windows DLSS kept writing at the window's
+        size after a render size change (spenzo 2026-12-09, 8K frame with the picture in its top-left quarter)."""
         w, h = self.size
         want = {'setting.fullscreen': '0', 'setting.coop_fullscreen': '1' if self.borderless else '0',
                 'setting.defaultres': str(w),
                 'setting.defaultresheight': str(h),
-                'setting.mat_viewportscale': '1'}
+                'setting.mat_viewportscale': '1',
+                'setting.r_citadel_upscaling': '0'}
         for path in self._user_cfgs():
             if os.path.basename(path) != 'video.txt':
                 continue
