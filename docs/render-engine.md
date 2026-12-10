@@ -31,6 +31,8 @@ to a normal game launch.
   one to take it out, **Pose in Game** to bring it back.
 - **Add Game Model**: opens a thumbnail browser of the game's models. The chosen model is placed at the 3D cursor as
   an empty; move, rotate and scale the empty and the game follows.
+- **Add Game Effect**: opens a thumbnail browser of the game's particle effects. The chosen effect is placed at the 3D
+  cursor as an empty; the game plays it from its Start Frame for its Length (set in the Game panel).
 - **Meshes**: your own meshes (and curves, text...) show in the game, lit and shadowed by the map. Untick
   **Mesh in Game** on one to keep it out. Edits show once the mesh stops changing for a moment; simulations and
   other animated meshes play live. No collision yet.
@@ -42,7 +44,12 @@ to a normal game launch.
 - **Rig Meshes in Game** (on by default): the game draws a rig's own meshes with the hero's game materials, so the
   face rig (shape keys, face bones, mouth) shows live. Off: the game's hero model, posed by the body bones only.
 - **Add Game Light**: a spot light the game draws, shadows included (also in match maps). Any spot or point light
-  with **Light in Game** on works the same way.
+  with **Light in Game** on works the same way. **Light Fog** makes it shine in the game's volumetric fog, for
+  visible beams (only where there is fog). A moved light is put back in the game once it stops, so its shadows
+  fit where it is.
+- **Add Game Fog**: a box of volumetric fog the game draws, lit like the map's own fog. Scale the empty to size it; a
+  Sphere display makes it a ball. **Fog Strength** is how quickly it thickens inside the box; how thick it gets at
+  most is the map's. Changes show once the empty stops for a moment.
 - **Map**: choose what of the map is in the game (Patrons, Walkers, Guardians, Mid-boss, troopers, neutral camps and
   more), then **Reload Map** to apply it. Reloading brings everything back as at the start of a match (10 to 15
   seconds).
