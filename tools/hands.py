@@ -176,11 +176,13 @@ class Hand:
         k = self.k
         if mode == 'fist':
             return (mid('index') * 0.45 + mid('middle') * 0.55) + n * (FINGER_R + THUMB_R) * k, True
+        # Silver's wolf paw has no ring finger: its pinky stands in
+        ring = 'ring' if 'ring' in fingers else self.outer
         if mode == 'over_middle':
-            return (mid('middle') * 0.6 + mid('ring') * 0.4) + n * (FINGER_R + THUMB_R) * k, True
+            return (mid('middle') * 0.6 + mid(ring) * 0.4) + n * (FINGER_R + THUMB_R) * k, True
         if mode == 'over_ring':
-            beside = mid('pinky') if 'pinky' in fingers else mid('ring')
-            return (mid('ring') * 0.6 + beside * 0.4) + n * (FINGER_R + THUMB_R) * k, True
+            beside = mid('pinky') if 'pinky' in fingers else mid(ring)
+            return (mid(ring) * 0.6 + beside * 0.4) + n * (FINGER_R + THUMB_R) * k, True
         if mode == 'grip':
             return (mid('index') + fingers['index'][2]) * 0.5 + n * (FINGER_R + THUMB_R + 0.004) * k, True
         if mode == 'up':
@@ -292,9 +294,10 @@ def tip_points(arm, meshes, side, pre=''):
 
 def has_hand(arm, side, pre=''):
     names = {b.name for b in arm.data.bones}
-    need = [f'{pre}hand_{side}'] + [f'{pre}finger_{f}_{k}_{side}' for f in FINGERS[:3] for k in ('meta', '0', '1', '2')] \
-        + [f'{pre}finger_thumb_{i}_{side}' for i in range(3)]
-    if not all(n in names for n in need):
+    chain = lambda f: [f'{pre}finger_{f}_{k}_{side}' for k in ('meta', '0', '1', '2')]  # noqa: E731
+    need = [f'{pre}hand_{side}'] + chain('index') + chain('middle') + [f'{pre}finger_thumb_{i}_{side}' for i in range(3)]
+    # Rem has no pinky, Silver's wolf no ring finger
+    if not all(n in names for n in need) or not any(all(n in names for n in chain(f)) for f in ('ring', 'pinky')):
         return False
     # the fingers hang off that hand (the Puppeteer's fingers belong to a floating hand, not to hand_R)
     roots = (arm.data.bones[f'{pre}finger_{f}_{side}'] for f in ('index_meta', 'thumb_0'))
