@@ -159,11 +159,13 @@ def _ngon_tangents(mesh, uvmap):
 class Skin:
     """A mesh deformed by a Deadlock rig (an Armature modifier): sent in the rig's rest shape with bone weights,
     the game skins it to the bones the rig poses. space: object to armature space; deform: bone -> pose @ rest^-1
-    (armature space), what Blender deformed the evaluated mesh with; rest: bone -> rest matrix (armature space)."""
+    (armature space), what Blender deformed the evaluated mesh with; rest: bone -> rest matrix (armature space);
+    scale: the armature's largest world scale."""
     arm_name: str
     space: np.ndarray
     deform: dict
     rest: dict
+    scale: float = 1.0
 
 
 def skin_modifier(obj, render=False):
@@ -205,7 +207,7 @@ def skin_of(obj, depsgraph):
             rest[bone.name] = rests[i]
             deform[bone.name] = deforms[i]
     space = np.linalg.inv(_np(arm_eval.matrix_world)) @ _np(obj.evaluated_get(depsgraph).matrix_world)
-    return Skin(arm.name, space, deform, rest)
+    return Skin(arm.name, space, deform, rest, max(abs(s) for s in arm_eval.matrix_world.to_scale()))
 
 
 @dataclass
@@ -1246,11 +1248,13 @@ def export(obj, depsgraph, game, scale=(1.0, 1.0, 1.0), salt='', game_materials=
     if colors is not None:
         digest.append(colors.tobytes())
     if skin_data:
-        digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes()]
+        digest += [SKIN_FORMAT, skin_data.names, skin_data.bones.tobytes(), skin_data.weights.tobytes(),
+                   round(skin.scale, 3)]
     model_path = f'{FOLDER}/{model_name(obj)}_{_short_hash(*digest)}.vmdl'
     bounds = live_bounds(corners.pos if soup_tris else pos) if skin is None and (soup_tris or may_deform(obj)) else None
     pos = _stamp(pos, model_path)
-    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data, bounds, colors)
+    data = model_file(game, model_path, pos, frames, uv, indices, groups, skin_data,
+                      skinned_bounds(pos, skin.scale) if skin else bounds, colors)
     _write(root, model_path, data)
     return model_path, Layout(corners.loops[corner_of], corners.sign[corner_of],
                               _vertex_rows(pos, frames, uv, skin_data, colors),
@@ -1314,6 +1318,14 @@ def may_deform(obj):
         return True
     data = obj.data
     return getattr(data, 'shape_keys', None) is not None or getattr(data, 'animation_data', None) is not None
+
+
+def skinned_bounds(pos, scale):
+    """The culling box of a skinned model. Its entity is unrotated and unscaled at the armature's origin while the
+    bones carry the armature's rotation and scale, so the rest-shape box would miss a scaled (or turned) rig and the
+    game would cull it whenever the camera frames only its upper part."""
+    reach = float(np.linalg.norm(np.abs(np.stack([pos.min(0), pos.max(0)])).max(0))) * scale
+    return np.full(3, -reach), np.full(3, reach)
 
 
 def live_bounds(pos):

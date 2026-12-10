@@ -3183,8 +3183,10 @@ class Link:
             mod = gamemodel.skin_modifier(orig, depsgraph.mode == 'RENDER')
             if mod is not None:
                 # where it sits on the rig, which the model holds
-                rel = mod.object.evaluated_get(depsgraph).matrix_world.inverted() @ obj.matrix_world
-                scale = tuple(v for row in rel for v in row)
+                arm_world = mod.object.evaluated_get(depsgraph).matrix_world
+                rel = arm_world.inverted() @ obj.matrix_world
+                # the rig's scale sizes the model's culling box (gamemodel.skinned_bounds)
+                scale = (*(v for row in rel for v in row), round(max(abs(s) for s in arm_world.to_scale()), 3))
             else:
                 scale = tuple(round(s, 5) for s in obj.matrix_world.to_scale())
             mesh = self.meshes.get(orig.name)
