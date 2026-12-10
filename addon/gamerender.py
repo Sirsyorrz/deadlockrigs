@@ -1353,6 +1353,39 @@ class GameLight:
         return out
 
 
+FOG_KEY = 'dlr_game_fog'  # Object.dlr_game_fog (empties): the game draws a volumetric fog volume in its box or sphere
+FOG_NAME = 'dlrfog'  # targetname prefix of the fog volumes Blender spawns
+FOG_CLASS = 'env_volumetric_fog_volume'
+# A fog volume stays where it was spawned (ent_setpos moves the entity, not its fog): spawned again once it has been
+# still this long.
+FOG_SETTLE = 0.3
+
+
+def wants_game_fog(obj):
+    return obj is not None and obj.type == 'EMPTY' and getattr(obj, FOG_KEY, False)
+
+
+def fog_entity(obj):
+    """(origin, angles, keyvalues) of the fog volume an evaluated empty stands for: its box (Cube and other displays)
+    or sphere (Sphere display), display size times its scale, in game units."""
+    orig = obj.original
+    eye, rot, scale = (GAME_FROM_BLENDER @ obj.matrix_world).decompose()
+    roll, pitch, yaw = rot.to_matrix().to_euler('XYZ')
+    half = [obj.empty_display_size * abs(v) for v in scale]
+    keys = {'box_mins': ' '.join(f'{-h:.2f}' for h in half), 'box_maxs': ' '.join(f'{h:.2f}' for h in half),
+            'fogstrength': f'{orig.dlr_game_fog_strength:.4f}', 'falloffexponent': f'{orig.dlr_game_fog_falloff:.3f}',
+            'shape': '1' if obj.empty_display_type == 'SPHERE' else '0'}
+    angles = (round(math.degrees(pitch), 3), round(math.degrees(yaw), 3), round(math.degrees(roll), 3))
+    return tuple(round(v, 2) for v in eye), angles, keys
+
+
+class GameFog:
+    def __init__(self, obj_name, entity, spec):
+        self.obj_name, self.entity, self.spec = obj_name, entity, spec
+        self.changed_at = None  # when its empty last changed; spawned again once that is FOG_SETTLE ago
+        self.pending = None
+
+
 EFFECT_KEY = 'dlr_game_effect'  # on a Clip/Ability Effect's holder (tools/rig_effects.game_effect)
 EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
 EFFECT_ADDED_KEY = 'dlr_game_effect_added'  # an effect added on its own (gameeffects.py), not a rig's
@@ -2169,6 +2202,8 @@ class Link:
         self.pulse_lead = 0.0  # seconds a paused demo's pulse runs a new effect (_pulse_effects)
         self.effect_count = 0
         self.light_count = 0
+        self.fogs = {}  # empty name -> GameFog
+        self.fog_count = 0
         self.prop_count = 0
         self.declined = set()  # rigs the user took out of the game, or that failed to spawn
         # During an F12 / animation render: names of the objects it shows. The rest stay in the game for the
@@ -2728,6 +2763,8 @@ class Link:
             self.remove_prop(prop)
         for light in list(self.lights.values()):
             self.remove_light(light)
+        for fog in list(self.fogs.values()):
+            self.remove_fog(fog)
         for effect in list(self.effects.values()):
             self.remove_effect(effect)
         # Called on the way out, when no frame timer may tick a paused game any more: give it the ticks here.
@@ -2765,24 +2802,33 @@ class Link:
         if self.client_side:
             entity = self.poses.client_spawn(classname, values)
             return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
+        entity = self._server_spawn(classname, values)
+        if entity is not None:
+            return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
+        self.late[obj.name] = LateSpawn('light', name, (classname, keys))
+        raise TimeoutError('the game is slow to create the light: it is added if it shows up in the next minute')
+
+    def _server_spawn(self, classname, values, wait=5.0):
+        """ent_create an entity from string keyvalues (with a unique targetname); its entity index, or None when
+        the game hasn't made it in wait seconds."""
+        name = values['targetname']
         mark = self.con.mark()
         self.con.send(f'ent_create {classname} {{' + ' '.join(f'"{k}" "{v}"' for k, v in values.items()) + '}')
-        end = time.time() + 5.0
+        end = time.time() + wait
         asked = 0.0
         while time.time() < end:
             # A paused game, or one frozen between render frames, only creates it on a server tick.
             self.nudge(spawning=True)
             # A busy game can take longer than one poll to answer: ask again now and then, but keep the lines
-            # (clearing them for each ask threw away late answers, and the light then leaked).
+            # (clearing them for each ask threw away late answers, and the entity then leaked).
             if time.time() - asked > 0.5:
                 self.con.send(f'ent_find {name}')
                 asked = time.time()
             time.sleep(0.1)
             found = [e for e, _, n in self._found_entities(mark) if n == name]
             if found:
-                return self._bind_light(obj, found[0], name, (classname, keys), origin, angles)
-        self.late[obj.name] = LateSpawn('light', name, (classname, keys))
-        raise TimeoutError('the game is slow to create the light: it is added if it shows up in the next minute')
+                return found[0]
+        return None
 
     def _bind_light(self, obj, entity, name, spec, origin, angles):
         light = GameLight(obj.name, entity, name, spec)
@@ -2879,9 +2925,12 @@ class Link:
         self._remove_entity(light.entity)
 
     def remove_leftover_lights(self):
-        """Lights and game models an earlier Blender spawned and never removed."""
+        """Lights, fog volumes and game models an earlier Blender spawned and never removed."""
         for entity, classname, name in self.find_entities(LIGHT_NAME):
             if name.startswith(LIGHT_NAME) and classname.startswith('light_'):
+                self.con.send(f'ent_remove {entity}')
+        for entity, classname, name in self.find_entities(FOG_NAME):
+            if name.startswith(FOG_NAME) and classname == FOG_CLASS:
                 self.con.send(f'ent_remove {entity}')
         for entity, classname, name in self.find_entities(PROP_NAME):
             if name.startswith(PROP_NAME) and classname.startswith('prop_dynamic'):
@@ -3110,10 +3159,62 @@ class Link:
             self.setpos_at = time.time()
             self.settle_console()
 
-    def lights_settled(self):
+    def spawns_settled(self):
+        """A moved light or fog volume has been still long enough to be spawned again where it is now."""
         now = time.time()
         return any(light.moved_at is not None and now - light.moved_at >= LIGHT_SETTLE
-                   for light in self.lights.values())
+                   for light in self.lights.values()) or any(
+            fog.changed_at is not None and now - fog.changed_at >= FOG_SETTLE for fog in self.fogs.values())
+
+    def _sync_fogs(self, depsgraph):
+        """Shown empties with dlr_game_fog are fog volumes in the game; one that changed is spawned again once it
+        has been still for FOG_SETTLE (at once in a render), hidden or unmarked ones leave."""
+        wanted = {}
+        for inst in depsgraph.objects:
+            obj = inst.original
+            if wants_game_fog(obj) and shown(obj) and obj.name not in self.declined:
+                wanted[obj.name] = inst
+        for fog in list(self.fogs.values()):
+            if fog.obj_name not in wanted:
+                self.remove_fog(fog)
+        now = time.time()
+        for name, ev in wanted.items():
+            spec = fog_entity(ev)
+            fog = self.fogs.get(name)
+            if fog is not None and spec == fog.spec:
+                fog.changed_at = fog.pending = None
+                continue
+            if fog is not None:
+                if spec != fog.pending:
+                    fog.pending, fog.changed_at = spec, now
+                if self.render_frame is None and now - fog.changed_at < FOG_SETTLE:
+                    continue
+                self.remove_fog(fog)
+            try:
+                self._spawn_fog(name, spec)
+            except (OSError, ValueError, TimeoutError) as error:
+                self.declined.add(name)
+                self.error = f'{name}: {error}'
+
+    def _spawn_fog(self, obj_name, spec):
+        origin, angles, keys = spec
+        self.fog_count += 1
+        values = {'targetname': f'{FOG_NAME}{os.getpid()}_{self.fog_count}',
+                  'origin': '{:.2f} {:.2f} {:.2f}'.format(*origin), 'angles': '{:.3f} {:.3f} {:.3f}'.format(*angles),
+                  **keys}
+        if self.client_side:
+            entity = self.poses.client_spawn(FOG_CLASS, values)
+        else:
+            entity = self._server_spawn(FOG_CLASS, values)
+            if entity is None:
+                self.con.send(f'ent_remove {values["targetname"]}')  # in case it shows up later
+                raise TimeoutError('the game is slow to create the fog volume')
+            self.settle_console()
+        self.fogs[obj_name] = GameFog(obj_name, entity, spec)
+
+    def remove_fog(self, fog):
+        self.fogs.pop(fog.obj_name, None)
+        self._remove_entity(fog.entity)
 
     def _light_in_place(self, light, classname, keys):
         """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
@@ -3402,6 +3503,7 @@ class Link:
                 self.error = f'{arm.name}: {error}'
         self._sync_props(depsgraph)
         self._sync_lights(depsgraph)
+        self._sync_fogs(depsgraph)
         self._sync_effects(depsgraph)
         if self.puppets or self.props or self.lights or self.effects:
             self.send_poses(depsgraph)
@@ -3555,6 +3657,7 @@ class Link:
     def _send_poses(self, depsgraph):
         arrived = True
         self._send_lights(depsgraph)
+        self._sync_fogs(depsgraph)
         self._send_effects(depsgraph)
         for puppet in list(self.puppets.values()):
             arm = bpy.data.objects.get(puppet.arm_name)
@@ -5817,7 +5920,7 @@ def _poll_frames_once():
             if lk.puppets or lk.props:
                 lk.send_poses(bpy.context.evaluated_depsgraph_get())
             lk.reshoot()
-        elif lk.lights_settled():
+        elif lk.spawns_settled():
             lk.send_poses(bpy.context.evaluated_depsgraph_get())
             lk.reshoot()
     frame = lk.frame if lk else None
@@ -6395,6 +6498,29 @@ class DLR_OT_game_add_light(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class DLR_OT_game_add_fog(bpy.types.Operator):
+    bl_idname = 'dlr.game_add_fog'
+    bl_label = 'Add Game Fog'
+    bl_description = ('Add a box of volumetric fog at the 3D cursor that the game draws, lit like the map\'s own fog '
+                      '(Deadlock render engine). Scale the empty to size it; a Sphere display makes it a ball. Lights '
+                      'with Light Fog shine in it. Moves and changes reach the game once the empty stops for a moment')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = bpy.data.objects.new('Game Fog', None)
+        obj.empty_display_type = 'CUBE'
+        obj.empty_display_size = 1.0
+        obj.scale = (3.0, 3.0, 1.5)
+        obj.location = context.scene.cursor.location
+        setattr(obj, FOG_KEY, True)
+        context.collection.objects.link(obj)
+        for other in context.selected_objects:
+            other.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        return {'FINISHED'}
+
+
 class DLR_OT_game_pause(bpy.types.Operator):
     bl_idname = 'dlr.game_pause'
     bl_label = 'Pause Game'
@@ -6609,6 +6735,7 @@ class DLR_PT_game(bpy.types.Panel):
                 col.operator('dlr.game_model_browser', icon='ADD')
                 col.operator('dlr.game_effect_browser', icon='PARTICLES')
                 col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
+                col.operator(DLR_OT_game_add_fog.bl_idname, icon='MOD_FLUID')
             _object_toggles(context, col)
             row = uitext.buttons(context, col, DLR_OT_game_disconnect.bl_label,
                                  *([DLR_OT_game_quit.bl_label] if _session else []))
@@ -6643,6 +6770,7 @@ class DLR_PT_game(bpy.types.Panel):
             col.operator('dlr.game_model_browser', icon='ADD')
             col.operator('dlr.game_effect_browser', icon='PARTICLES')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
+            col.operator(DLR_OT_game_add_fog.bl_idname, icon='MOD_FLUID')
             _object_toggles(context, col)
         if _session and _session.error:
             uitext.label(context, col, _session.error, icon='ERROR')
@@ -6684,6 +6812,11 @@ def _object_toggles(context, col):
         return
     if obj is not None and obj.type == 'ARMATURE' and obj.get('dlrig'):
         col.prop(obj, RIG_MESH_KEY)
+        return
+    if wants_game_fog(obj):
+        col.prop(obj, FOG_KEY)
+        col.prop(obj, 'dlr_game_fog_strength')
+        col.prop(obj, 'dlr_game_fog_falloff')
         return
     if obj is not None and obj.get(EFFECT_ADDED_KEY):
         from . import gameeffects
@@ -6746,7 +6879,7 @@ def _view_menu(self, context):
 
 
 CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start, DLR_OT_game_quit,
-           DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
+           DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light, DLR_OT_game_add_fog,
            DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_motion_blur,
            DLR_PT_game_motion_blur_curve, DLR_PT_game_passes, DLR_PT_game,
            DLR_OT_game_use_engine, DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
@@ -6872,6 +7005,17 @@ def register():
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
+    bpy.types.Object.dlr_game_fog = bpy.props.BoolProperty(
+        name='Fog in Game', update=lambda obj, _context: obj.update_tag(),
+        description='The game draws volumetric fog in this empty\'s box (or sphere, with a Sphere display)')
+    bpy.types.Object.dlr_game_fog_strength = bpy.props.FloatProperty(
+        name='Fog Strength', min=0.0, soft_max=20.0, default=5.0, update=lambda obj, _context: obj.update_tag(),
+        description='How quickly the fog reaches its full thickness inside the box. The full thickness is the map\'s '
+                    '(the game caps it), so past about 20 only the edges get harder')
+    bpy.types.Object.dlr_game_fog_falloff = bpy.props.FloatProperty(
+        name='Edge Falloff', min=0.0, soft_max=8.0, default=1.0, update=lambda obj, _context: obj.update_tag(),
+        description='How the fog thins towards the edges of its box: 0 even to the edges, higher fades from further '
+                    'in')
     bpy.types.Object.dlr_game_light_fog = bpy.props.FloatProperty(
         name='Light Fog', min=0.0, soft_max=8.0, default=0.0, update=lambda obj, _context: obj.update_tag(),
         description='How strongly this light lights the game\'s volumetric fog, for visible beams (0: not at all). '
@@ -7057,6 +7201,9 @@ def unregister():
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light_fog
+    del bpy.types.Object.dlr_game_fog_falloff
+    del bpy.types.Object.dlr_game_fog_strength
+    del bpy.types.Object.dlr_game_fog
     del bpy.types.Object.dlr_game_light
     del bpy.types.Object.dlr_game_mesh
     del bpy.types.Object.dlr_game_rig_meshes
