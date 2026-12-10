@@ -1610,7 +1610,9 @@ SELF_ILLUM_MIN = 0.5 / 255
 # Measured through the depth copy against the hideout floor (r_nearz 10 scaled the fit exactly). The cvar reads -1
 # (auto) until set; the link sets it to the Clip Start of the camera or view (Link.set_near).
 NEAR_Z = 7.0
-NEAR_Z_MIN = 0.1
+# The game takes r_nearz only from 1 up: below it (0.1-0.902 measured) the cvar reads back as set but frames are
+# drawn with the auto near (faces cut ~13 cm out) and depth would decode with the wrong near.
+NEAR_Z_MIN = 1.0
 _FRAME_HEADER = struct.Struct('<IIIIIIIIQQQQ')  # seq, w, h, format, stride, camera seq, clock step, views, present,
                                                 # data offset, capacity, time
 _BGRA_FORMATS = (44, 50)  # VK_FORMAT_B8G8R8A8_UNORM / _SRGB
