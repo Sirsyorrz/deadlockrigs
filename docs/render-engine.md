@@ -43,8 +43,9 @@ to a normal game launch.
   - **Hero Shading** lights the selected meshes like a hero (toon light, rim light, outline) instead of like a prop.
 - **Rig Meshes in Game** (on by default): the game draws a rig's own meshes with the hero's game materials, so the
   face rig (shape keys, face bones, mouth) shows live. Off: the game's hero model, posed by the body bones only.
-- **Add Game Light**: a spot light the game draws, shadows included (also in match maps). Any spot or point light
-  with **Light in Game** on works the same way. **Light Fog** makes it shine in the game's volumetric fog, for
+- **Add Game Light**: a spot light the game draws, shadows included (also in match maps). Any spot, point or area
+  light with **Light in Game** on works the same way (disk and ellipse area lights become rectangles of the same
+  area). **Light Fog** makes it shine in the game's volumetric fog, for
   visible beams (only where there is fog). A moved light is put back in the game once it stops, so its shadows
   fit where it is.
 - **Add Game Fog**: a box of volumetric fog the game draws, lit like the map's own fog. Scale the empty to size it; a

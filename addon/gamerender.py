@@ -1220,7 +1220,7 @@ LIGHT_REFERENCE = 100.0
 LIGHT_WATTS = 4 * math.pi ** 2 * (UNIT * LIGHT_REFERENCE) ** 2
 LIGHT_NAME = 'dlrlight'  # targetname prefix of the lights Blender spawns
 PROP_NAME = 'dlrprop'  # and of its game models (Add Game Model)
-GAME_LIGHT_TYPES = ('SPOT', 'POINT')
+GAME_LIGHT_TYPES = ('SPOT', 'POINT', 'AREA')
 
 
 def wants_game_light(obj):
@@ -1235,9 +1235,9 @@ def _linear_to_srgb(c):
 
 def light_entity(obj):
     """The game light an evaluated Blender light stands for: (classname, keyvalues, origin, angles), positions in
-    game units, angles (pitch, yaw, roll). Both become light_omni2, a spot's with its cone (an omni2's outer_angle
-    is a half angle and defaults to a narrow cone, hence a point's 180s). Range: the light's custom distance, else
-    where it has faded to 1/256 of its brightness at 100 units."""
+    game units, angles (pitch, yaw, roll). Spots and points become light_omni2, a spot's with its cone (an omni2's
+    outer_angle is a half angle and defaults to a narrow cone, hence a point's 180s), area lights light_rect.
+    Range: the light's custom distance, else where it has faded to 1/256 of its brightness at 100 units."""
     light = obj.data
     world = GAME_FROM_BLENDER @ obj.matrix_world
     eye, rot, _ = world.decompose()
@@ -1247,6 +1247,10 @@ def light_entity(obj):
     roll, pitch, yaw = Matrix((forward, left, up)).transposed().to_euler('XYZ')
     angles = (math.degrees(pitch), math.degrees(yaw), math.degrees(roll))
     linear = max(light.energy, 1e-6) * 2 ** light.exposure / LIGHT_WATTS
+    if light.type == 'AREA':
+        # Blender's area light is 4x as bright straight ahead as a point light of the same power (map_environment
+        # brings rects in at a quarter of a point's watts)
+        linear *= 4
     color = Vector(light.color)
     if light.use_temperature:
         color *= Vector(light.temperature_color)
@@ -1266,6 +1270,17 @@ def light_entity(obj):
     if fog > 0:
         # a base 2 logarithm, like brightness (map lights: VRF SceneLight.BarnFogIntensity)
         keys.update({'fogstrength': f'{math.log2(fog):.4f}', 'fogscale': '1'})
+    if light.type == 'AREA':
+        # a rect's size_params are its half width and half height along the game light's +Y and +Z (Blender's -X
+        # and +Y). It lights the half space in front of it. Its shape key isn't an outline: shape 1 drops the cosine
+        # falloff (twice as bright at grazing angles, any size), so a disk goes out as a rect of the same area.
+        scale = obj.matrix_world.to_scale()
+        round_area = math.sqrt(math.pi / 4) if light.shape in {'DISK', 'ELLIPSE'} else 1.0
+        wide = light.size * abs(scale.x) * round_area
+        high = (light.size_y if light.shape in {'RECTANGLE', 'ELLIPSE'} else light.size) * abs(scale.y) * round_area
+        keys.update({'size_params': f'{max(wide / 2 / UNIT, 0.05):.2f} {max(high / 2 / UNIT, 0.05):.2f} 0.05',
+                     'shape': '0', 'brightness': f'{math.log2(linear):.4f}'})
+        return 'light_rect', keys, tuple(eye), angles
     radius = light.shadow_soft_size / UNIT
     size = max(2 * radius, 0.1)
     keys['size_params'] = f'{size:.2f} {size:.2f} {size:.2f}'
@@ -3103,7 +3118,7 @@ class Link:
                 continue
             if obj.data.type not in GAME_LIGHT_TYPES:
                 self.declined.add(obj.name)
-                self.error = f'{obj.name}: only spot and point lights go to the game'
+                self.error = f'{obj.name}: only spot, point and area lights go to the game'
                 continue
             try:
                 self.add_light(obj, depsgraph)
@@ -3220,7 +3235,9 @@ class Link:
         """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
         first change of a session checks the game's fields are where the bridge expects them."""
         old_class, old_keys = light.spec
+        # the bridge's fields are C_OmniLight2's: a rect keeps other things where the cone angles are
         if (light.entity < CLIENT_ONLY or not self.light_in_place or classname != old_class
+                or classname != 'light_omni2'
                 or keys.get('enabled') != old_keys.get('enabled')
                 or {k: v for k, v in keys.items() if k not in LIGHT_STRUCT_KEYS}
                 != {k: v for k, v in old_keys.items() if k not in LIGHT_STRUCT_KEYS}
@@ -6477,9 +6494,9 @@ class DLR_OT_game_add_model(bpy.types.Operator):
 class DLR_OT_game_add_light(bpy.types.Operator):
     bl_idname = 'dlr.game_add_light'
     bl_label = 'Add Game Light'
-    bl_description = ('Add a spot light at the 3D cursor that the game draws too, shadows included. Any spot or '
-                      'point light with "Light in Game" on works the same way. Moves reach the game a server tick '
-                      'later; other changes (energy, colour, cone, shadow) spawn the game light again')
+    bl_description = ('Add a spot light at the 3D cursor that the game draws too, shadows included. Any spot, point '
+                      'or area light with "Light in Game" on works the same way. Moves reach the game a server tick '
+                      'later; other changes (energy, colour, cone, size, shadow) spawn the game light again')
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -7004,7 +7021,7 @@ def register():
                     'and its ticked layers either way')
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
-        description='The game draws this spot or point light too (Deadlock Game render engine)')
+        description='The game draws this spot, point or area light too (Deadlock Game render engine)')
     bpy.types.Object.dlr_game_fog = bpy.props.BoolProperty(
         name='Fog in Game', update=lambda obj, _context: obj.update_tag(),
         description='The game draws volumetric fog in this empty\'s box (or sphere, with a Sphere display)')
