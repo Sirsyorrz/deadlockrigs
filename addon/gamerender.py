@@ -176,6 +176,7 @@ MOTION_BLUR_STEPS = 8  # captures per blurred frame while EEVEE's Steps field is
 CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or removal (a puppet's took ~7)
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
 LIGHT_KEY = 'dlr_game_light'  # Object.dlr_game_light: the game draws a light at this Blender light
+LIGHT_FOG_KEY = 'dlr_game_light_fog'  # Object.dlr_game_light_fog: how strongly that light lights the game's fog
 MESH_KEY = 'dlr_game_mesh'  # Object.dlr_game_mesh (on by default): the game draws this object's mesh as a model
 NPR_KEY = 'dlr_game_npr'  # Object.dlr_game_npr: that model's materials are lit like a hero's (NPR), not a prop's
 # Object.dlr_game_rig_meshes (armatures, on by default): the rig's own meshes are drawn as models (face rig: shape
@@ -1258,9 +1259,13 @@ def light_entity(obj):
         reach = light.cutoff_distance / UNIT
     else:
         reach = min(max(LIGHT_REFERENCE * math.sqrt(256 * linear), 64.0), 16384.0)
+    fog = getattr(obj.original, LIGHT_FOG_KEY, 0.0)
     keys = {'color': ' '.join(str(round(255 * _linear_to_srgb(c))) for c in color), 'colormode': '0',
             'directlight': '2', 'enabled': '1', 'castshadows': '1' if light.use_shadow else '0',
-            'range': f'{reach:.1f}', 'skirt': '0.1', 'fog': '0'}
+            'range': f'{reach:.1f}', 'skirt': '0.1', 'fog': '1' if fog > 0 else '0'}
+    if fog > 0:
+        # a base 2 logarithm, like brightness (map lights: VRF SceneLight.BarnFogIntensity)
+        keys.update({'fogstrength': f'{math.log2(fog):.4f}', 'fogscale': '1'})
     radius = light.shadow_soft_size / UNIT
     size = max(2 * radius, 0.1)
     keys['size_params'] = f'{size:.2f} {size:.2f} {size:.2f}'
@@ -1297,6 +1302,9 @@ class LateSpawn:
 
 
 _LIGHT_KEYS = struct.Struct('<4B4i8f')  # bridge.c struct LightKeys
+# what light_struct carries: a change to any other key (the fog strength) spawns the light again
+LIGHT_STRUCT_KEYS = {'color', 'colormode', 'directlight', 'castshadows', 'fog', 'brightness', 'skirt', 'size_params',
+                     'range', 'inner_angle', 'outer_angle'}
 
 
 def light_struct(keys):
@@ -3113,6 +3121,8 @@ class Link:
         old_class, old_keys = light.spec
         if (light.entity < CLIENT_ONLY or not self.light_in_place or classname != old_class
                 or keys.get('enabled') != old_keys.get('enabled')
+                or {k: v for k, v in keys.items() if k not in LIGHT_STRUCT_KEYS}
+                != {k: v for k, v in old_keys.items() if k not in LIGHT_STRUCT_KEYS}
                 or float(keys['range']) < float(light.spawn_range)):
             return False
         try:
@@ -6662,6 +6672,8 @@ def _object_toggles(context, col):
     obj = context.active_object
     if obj is not None and obj.type == 'LIGHT':
         col.prop(obj, LIGHT_KEY)
+        if getattr(obj, LIGHT_KEY):
+            col.prop(obj, LIGHT_FOG_KEY)
         return
     if obj is not None and obj.type in MESH_TYPES:
         if 'dl_effect' in obj:
@@ -6860,6 +6872,10 @@ def register():
     bpy.types.Object.dlr_game_light = bpy.props.BoolProperty(
         name='Light in Game',
         description='The game draws this spot or point light too (Deadlock Game render engine)')
+    bpy.types.Object.dlr_game_light_fog = bpy.props.FloatProperty(
+        name='Light Fog', min=0.0, soft_max=8.0, default=0.0, update=lambda obj, _context: obj.update_tag(),
+        description='How strongly this light lights the game\'s volumetric fog, for visible beams (0: not at all). '
+                    'Shows only where the map has fog')
     bpy.types.Object.dlr_game_mesh = bpy.props.BoolProperty(
         name='Mesh in Game', default=True, update=_mesh_toggled,
         description='The game draws this object\'s mesh too, with its materials\' base colour or image (Deadlock '
@@ -7040,6 +7056,7 @@ def unregister():
     del bpy.types.ViewLayer.dlr_game_viewport_layer
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
+    del bpy.types.Object.dlr_game_light_fog
     del bpy.types.Object.dlr_game_light
     del bpy.types.Object.dlr_game_mesh
     del bpy.types.Object.dlr_game_rig_meshes
