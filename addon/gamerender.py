@@ -190,7 +190,9 @@ MESH_SETTLE = 0.4
 # near the camera (a long lens up close loses the hero); the near opacities at 1 turn that off (Dolly's opacity fix).
 # Photomode also hides the local hero, which in a replay is the one the spectator follows, and the game gives the
 # spectator a hero again after a demo seek even with the auto-director off: replays use REPLAY_SETUP instead.
-SETUP_COMMON = ('citadel_hud_visible 0', 'citadel_photomode_enabled 1', 'cl_drawhud 0', 'spec_autodirector 0',
+# fps_max 60: unfocused (engine_no_focus_sleep 0) and uncapped the game draws hundreds of frames a second nobody
+# sees. Renders lose nothing: the bridge caps a frozen clock at 60 anyway (FROZEN_FPS).
+SETUP_COMMON = ('fps_max 60', 'citadel_hud_visible 0', 'citadel_photomode_enabled 1', 'cl_drawhud 0', 'spec_autodirector 0',
                 'citadel_camera_fade_viewed_near_opacity 1', 'citadel_camera_fade_other_near_opacity 1',
                 'cl_hud_telemetry_frametime_show 0', 'cl_hud_telemetry_ping_show 0',
                 'engine_no_focus_sleep 0', 'jpeg_quality 95')
@@ -249,7 +251,7 @@ SETUP = (
     'citadel_camera_override_y_offset 0', 'citadel_camera_override_z_offset 0',
     'citadel_camera_override_x_worst_case_offset 0', 'citadel_camera_override_y_worst_case_offset 0',
     'citadel_camera_override_z_worst_case_offset 0', 'citadel_hud_visible 0', 'cl_hud_telemetry_frametime_show 0',
-    'cl_hud_telemetry_ping_show 0', 'engine_no_focus_sleep 0', 'jpeg_quality 95',
+    'cl_hud_telemetry_ping_show 0', 'engine_no_focus_sleep 0', 'jpeg_quality 95', 'fps_max 60',
 )
 # What photomode hid, without it: health bars and names over units, the own health panel, the replay icon.
 REPLAY_SETUP = ('citadel_photomode_enabled 0', 'citadel_unit_status_enabled 0', 'citadel_hud_hide_own_health 1',
