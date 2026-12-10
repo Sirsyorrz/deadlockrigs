@@ -9,6 +9,7 @@ import os
 import re
 import struct
 import time
+import uuid
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
@@ -22,6 +23,8 @@ LIMBS = {
 UI_TEXT = 'dlrig_ui.py'
 PHYS_TEXT = 'dlrig_physics.json'
 CATEGORY = 'Hero Rig'
+# the asset library the add-on registers (addon/__init__.py POSE_LIBRARY)
+POSE_LIBRARY = 'Deadlock Rigs'
 
 
 def rigs():
@@ -332,11 +335,42 @@ def set_preview(action, pixels):
     prv.image_pixels_float = pixels
 
 
-def add_library_preview(library, since, pixels):
-    # a library save writes <lib>/Saved/Actions/<name>.asset.blend and keeps no local action, so the preview is
-    # added to that file
+def ensure_catalog(folder, path):
+    """The UUID of catalog path ("Rem/Saved") in the library at folder, added to its blender_assets.cats.txt if
+    it isn't there yet."""
+    cat_file = os.path.join(folder, 'blender_assets.cats.txt')
+    lines = []
+    if os.path.exists(cat_file):
+        with open(cat_file, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    known = {}
+    for line in lines:
+        parts = line.split(':')
+        if len(parts) >= 2 and not line.startswith('#'):
+            known[parts[1]] = parts[0]
+    if not lines:
+        lines = ['VERSION 1', '']
+    # parents too: Blender otherwise makes them itself and shows them as unsaved ("* Rem")
+    steps = path.split('/')
+    added = False
+    for i in range(1, len(steps) + 1):
+        sub = '/'.join(steps[:i])
+        if sub not in known:
+            known[sub] = str(uuid.uuid5(uuid.NAMESPACE_URL, 'deadlockrigs/' + sub))
+            lines.append(f"{known[sub]}:{sub}:{sub.replace('/', '-')}")
+            added = True
+    if added:
+        with open(cat_file, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+    return known[path]
+
+
+def finish_library_save(library, since, pixels, catalog):
+    # a library save writes <lib>/Saved/Actions/<name>.asset.blend and keeps no local action, so the preview and
+    # catalog are added to that file
     lib = bpy.context.preferences.filepaths.asset_libraries.get(library)
-    folder = os.path.join(bpy.path.abspath(lib.path), 'Saved', 'Actions') if lib else ''
+    root = bpy.path.abspath(lib.path) if lib else ''
+    folder = os.path.join(root, 'Saved', 'Actions')
     if not os.path.isdir(folder):
         return
     files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith('.asset.blend')]
@@ -344,13 +378,16 @@ def add_library_preview(library, since, pixels):
     if not files:
         return
     path = max(files, key=os.path.getmtime)
+    cat_id = ensure_catalog(root, catalog)
     tmp = path + '.tmp'
     with bpy.data.temp_data() as data:
         with data.libraries.load(path) as (src, dst):
             dst.actions = src.actions
         for a in data.actions:
             if a.asset_data:
-                set_preview(a, pixels)
+                a.asset_data.catalog_id = cat_id
+                if pixels:
+                    set_preview(a, pixels)
         data.libraries.write(tmp, set(data.actions), path_remap='NONE')
     if mark_asset_edit_file(tmp):
         os.replace(tmp, path)
@@ -385,11 +422,18 @@ def mark_asset_edit_file(path):
     return True
 
 
+_library_items = []
+
+
 def asset_libraries(self, context):
-    # create_pose_asset names a user library by its name
-    items = [('LOCAL', 'Current File', 'Keep the pose in this .blend')]
-    items += [(lib.name, lib.name, lib.path) for lib in context.preferences.filepaths.asset_libraries]
-    return items
+    # create_pose_asset names a user library by its name. The first item is the default, so the add-on's own
+    # library comes first. Blender needs the item strings kept alive after this returns.
+    libs = sorted(context.preferences.filepaths.asset_libraries, key=lambda lib: lib.name != POSE_LIBRARY)
+    items = [(lib.name, lib.name, lib.path) for lib in libs]
+    items.insert(1 if libs and libs[0].name == POSE_LIBRARY else 0,
+                 ('LOCAL', 'Current File', 'Keep the pose in this .blend'))
+    _library_items[:] = items
+    return _library_items
 
 
 class DLRIG_OT_save_pose_asset(bpy.types.Operator):
@@ -456,8 +500,8 @@ class DLRIG_OT_save_pose_asset(bpy.types.Operator):
                 for a in set(bpy.data.actions) - old_actions:
                     if a.asset_data:
                         set_preview(a, pixels)
-            elif pixels:
-                add_library_preview(self.library, since, pixels)
+            elif self.library != 'LOCAL':
+                finish_library_save(self.library, since, pixels, f"{rig_data(ob).get('HERO', ob['dlrig'])}/Saved")
         finally:
             ad.action = old_action
             if old_action and old_slot:

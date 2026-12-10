@@ -126,6 +126,29 @@ def default_output():
     return os.path.join(os.path.expanduser('~'), 'Documents', 'DeadlockRigs')
 
 
+# the Asset Browser library for pose assets (rig_ui.py POSE_LIBRARY). Saved poses go to its Saved/ (Blender's own
+# folder for create_pose_asset), poses we ship will go to Shipped/ so an update never touches the user's
+POSE_LIBRARY = 'Deadlock Rigs'
+
+
+def ensure_pose_library(context=None):
+    folder = os.path.join(output_dir(context), 'Poses')
+    os.makedirs(folder, exist_ok=True)
+    libs = (context or bpy.context).preferences.filepaths.asset_libraries
+    lib = libs.get(POSE_LIBRARY)
+    if lib is None:
+        libs.new(name=POSE_LIBRARY, directory=folder)
+    elif os.path.normcase(bpy.path.abspath(lib.path)) != os.path.normcase(folder):
+        lib.path = folder
+
+
+def _ensure_pose_library_later():
+    try:
+        ensure_pose_library()
+    except Exception as e:
+        print('Deadlock Rigs: could not add the pose library:', e)
+
+
 def rig_path(slug, context=None):
     return os.path.join(output_dir(context), slug, f'{slug}_rig.blend')
 
@@ -254,6 +277,7 @@ class DLR_Preferences(bpy.types.AddonPreferences):
 
     output_dir: bpy.props.StringProperty(
         name='Output Folder', subtype='DIR_PATH', default=default_output(),
+        update=lambda self, context: ensure_pose_library(context),
         description='Each hero is saved in its own folder here')
     deadlock_dir: bpy.props.StringProperty(
         name='Deadlock Folder', subtype='DIR_PATH', default='',
@@ -934,6 +958,8 @@ def _register():
         description="Build this hero from your installed mods (Deadlock's addons folders) as the game shows it: "
                     'replaced textures, materials or model. Off: the hero as Valve ships it. Remembered per hero')
     bpy.app.handlers.load_post.append(on_load)
+    # persistent: Blender drops other timers when it opens the startup file
+    bpy.app.timers.register(_ensure_pose_library_later, first_interval=0.1, persistent=True)
     for m in SUBMODULES:
         m.register()
 
