@@ -224,11 +224,11 @@ class DLR_OT_collision_remove(bpy.types.Operator):
 
 
 def draw(context, layout, connected):
-    """Game panel rows above Add Game Model: Add Collision while connected, Remove Collision once one is in."""
-    if connected:
-        layout.operator(DLR_OT_collision_import.bl_idname, icon='MOD_PHYSICS')
+    """Game panel row above Add Game Model: Add Collision while connected, Remove Collision once one is in."""
     if collision_object(context.scene) is not None:
         layout.operator(DLR_OT_collision_remove.bl_idname, icon='X')
+    elif connected:
+        layout.operator(DLR_OT_collision_import.bl_idname, icon='MOD_PHYSICS')
 
 
 CLASSES = (DLR_OT_collision_import, DLR_OT_collision_remove)
