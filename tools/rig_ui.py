@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import struct
 import time
 
 import bpy
@@ -343,13 +344,45 @@ def add_library_preview(library, since, pixels):
     if not files:
         return
     path = max(files, key=os.path.getmtime)
+    tmp = path + '.tmp'
     with bpy.data.temp_data() as data:
         with data.libraries.load(path) as (src, dst):
             dst.actions = src.actions
         for a in data.actions:
             if a.asset_data:
                 set_preview(a, pixels)
-        data.libraries.write(path, set(data.actions), path_remap='NONE', compress=True)
+        data.libraries.write(tmp, set(data.actions), path_remap='NONE')
+    if mark_asset_edit_file(tmp):
+        os.replace(tmp, path)
+    else:
+        os.remove(tmp)
+
+
+ASSET_EDIT_FILE = 1 << 29
+
+
+def mark_asset_edit_file(path):
+    """Sets G_FILE_ASSET_EDIT_FILE in an uncompressed .blend's FileGlobal. Blender only lets the Pose Library delete
+    or adjust assets in files written with it, and libraries.write() can't set it. False if the file isn't laid out
+    as expected."""
+    with open(path, 'r+b') as f:
+        head = f.read(17)
+        if head[:9] == b'BLENDER17':
+            start, bhead = 17, 32
+        elif head[:9] == b'BLENDER-v':
+            start, bhead = 12, 24
+        else:
+            return False
+        f.seek(start)
+        if f.read(4) != b'GLOB':
+            return False
+        # FileGlobal: subvstr[4], 3 shorts, pad[6], 4 pointers, then int fileflags
+        at = start + bhead + 48
+        f.seek(at)
+        flags = struct.unpack('<i', f.read(4))[0]
+        f.seek(at)
+        f.write(struct.pack('<i', flags | ASSET_EDIT_FILE))
+    return True
 
 
 def asset_libraries(self, context):
