@@ -279,6 +279,79 @@ class DLRIG_OT_hand(bpy.types.Operator):
         return {'FINISHED'}
 
 
+PREVIEW_SIZE = 256
+
+
+def view3d(context):
+    areas = [context.area] if context.area and context.area.type == 'VIEW_3D' else []
+    areas += [a for a in context.window.screen.areas if a.type == 'VIEW_3D']
+    for a in areas:
+        region = next((r for r in a.regions if r.type == 'WINDOW'), None)
+        if region:
+            return a.spaces.active, region
+    return None, None
+
+
+def pose_preview(context, ob, bones):
+    """Flat RGBA floats of the bones' area seen from the rig's front, drawn like the 3D View without overlays,
+    or None when there is no 3D View to draw with"""
+    import gpu
+    space, region = view3d(context)
+    if not space or not bones:
+        return None
+    m = ob.matrix_world
+    right, up, back = (m.col[0].xyz.normalized(), m.col[2].xyz.normalized(), -m.col[1].xyz.normalized())
+    pts = [m @ p for b in bones for p in (b.head, b.tail)]
+    xs, ys, zs = ([p.dot(ax) for p in pts] for ax in (right, up, back))
+    half = max(max(xs) - min(xs), max(ys) - min(ys), 0.02 * m.median_scale) * 0.8
+    depth = max(zs) - min(zs) + 4 * half
+    center = right * (max(xs) + min(xs)) / 2 + up * (max(ys) + min(ys)) / 2 + back * (max(zs) + 2 * half)
+    cam = Matrix((right, up, back)).transposed().to_4x4()
+    cam.translation = center
+    near, far = 0.001, depth + 4 * half
+    proj = Matrix(((1 / half, 0, 0, 0), (0, 1 / half, 0, 0),
+                   (0, 0, -2 / (far - near), -(far + near) / (far - near)), (0, 0, 0, 1)))
+    off = gpu.types.GPUOffScreen(PREVIEW_SIZE, PREVIEW_SIZE, format='RGBA16F')
+    overlays = space.overlay.show_overlays
+    space.overlay.show_overlays = False
+    try:
+        off.draw_view3d(context.scene, context.view_layer, space, region, cam.inverted(), proj,
+                        do_color_management=True)
+        buf = off.texture_color.read()
+    finally:
+        space.overlay.show_overlays = overlays
+        off.free()
+    buf.dimensions = PREVIEW_SIZE * PREVIEW_SIZE * 4
+    return list(buf)
+
+
+def set_preview(action, pixels):
+    prv = action.preview_ensure()
+    prv.image_size = (PREVIEW_SIZE, PREVIEW_SIZE)
+    prv.image_pixels_float = pixels
+
+
+def add_library_preview(library, since, pixels):
+    # a library save writes <lib>/Saved/Actions/<name>.asset.blend and keeps no local action, so the preview is
+    # added to that file
+    lib = bpy.context.preferences.filepaths.asset_libraries.get(library)
+    folder = os.path.join(bpy.path.abspath(lib.path), 'Saved', 'Actions') if lib else ''
+    if not os.path.isdir(folder):
+        return
+    files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith('.asset.blend')]
+    files = [f for f in files if os.path.getmtime(f) >= since]
+    if not files:
+        return
+    path = max(files, key=os.path.getmtime)
+    with bpy.data.temp_data() as data:
+        with data.libraries.load(path) as (src, dst):
+            dst.actions = src.actions
+        for a in data.actions:
+            if a.asset_data:
+                set_preview(a, pixels)
+        data.libraries.write(path, set(data.actions), path_remap='NONE', compress=True)
+
+
 def asset_libraries(self, context):
     # create_pose_asset names a user library by its name
     items = [('LOCAL', 'Current File', 'Keep the pose in this .blend')]
@@ -327,6 +400,11 @@ class DLRIG_OT_save_pose_asset(bpy.types.Operator):
         if ad.use_tweak_mode:
             self.report({'ERROR'}, 'Leave NLA tweak mode first')
             return {'CANCELLED'}
+        framed = [b for b in ob.pose.bones if b.name.startswith(FACE_CTRLS)] if face else []
+        framed += [b for b in ob.pose.bones if b.name in selected]
+        pixels = pose_preview(context, ob, framed)
+        old_actions = set(bpy.data.actions)
+        since = time.time() - 1
         # create_pose_asset only takes custom properties that are keyed, so the face sliders get keyed into a
         # throwaway action instead of the user's animation
         old_action, old_slot = ad.action, ad.action_slot
@@ -341,6 +419,12 @@ class DLRIG_OT_save_pose_asset(bpy.types.Operator):
                 elif 'seal' in b:
                     b.keyframe_insert('["seal"]', group=b.name)
             bpy.ops.poselib.create_pose_asset(pose_name=self.pose_name, asset_library_reference=self.library)
+            if pixels and self.library == 'LOCAL':
+                for a in set(bpy.data.actions) - old_actions:
+                    if a.asset_data:
+                        set_preview(a, pixels)
+            elif pixels:
+                add_library_preview(self.library, since, pixels)
         finally:
             ad.action = old_action
             if old_action and old_slot:

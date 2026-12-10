@@ -70,7 +70,7 @@ Props on the face (cigars, toothpicks, straps) move with the skin under them.
 
 **Save as Pose Asset** (under Expressions and Hands) saves the face (every slider and face control) and the
 selected bones, such as the fingers, as a pose asset in the current file or one of your asset libraries. Apply it
-from Blender's Pose Library (the asset shelf in Pose Mode) on any rig of the same hero. Like any pose asset, it only
+from Blender's Pose Library (the asset shelf in Pose Mode) on any rig of the same hero. The thumbnail is drawn from the front of the rig, framed on the face and the selected bones, as the 3D View shows it (overlays off). Like any pose asset, it only
 changes the selected bones when some are selected, so deselect all to get the whole saved pose.
 
 ### Lip sync
