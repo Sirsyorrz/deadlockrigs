@@ -268,7 +268,7 @@ class Grid:
         self.status = 24 * s
         self.bar = 10 * s
         self.thumb = thumb * s
-        self.text = 32 * s
+        self.text = 45 * s  # two lines of name, one of folder
         self.width, self.height = width, height
         inner = width - 2 * self.pad - self.bar
         self.cols = max(1, int(inner // (self.thumb + 10 * s)))
@@ -345,6 +345,17 @@ def _fit(text, width):
     return text[:lo] + '…'
 
 
+def _two_lines(text, width):
+    """A name that doesn't fit the cell split after an underscore (or anywhere) into two lines; only a name too long
+    for two is cut."""
+    if blf.dimensions(0, text)[0] <= width:
+        return [text]
+    breaks = [i + 1 for i, c in enumerate(text) if c in '_-.'] or list(range(1, len(text)))
+    fitting = [i for i in breaks if blf.dimensions(0, text[:i])[0] <= width]
+    cut = fitting[-1] if fitting else max(1, len(_fit(text, width)) - 1)
+    return [text[:cut], text[cut:]]
+
+
 def _text(text, x, y, width, color, centre=True):
     text = _fit(text, width)
     w = blf.dimensions(0, text)[0]
@@ -394,8 +405,10 @@ def _draw():
             _image(image, tex[1], tx, ty, grid.thumb, grid.thumb)
             flat.bind()
         name, folder = model.rsplit('/', 1)[-1], model.rsplit('/', 1)[0] if '/' in model else ''
-        _text(name, x + 4 * s, ty - 14 * s, grid.cell_w - 8 * s, TEXT)
-        _text(folder, x + 4 * s, ty - 27 * s, grid.cell_w - 8 * s, TEXT_DIM)
+        lines = _two_lines(name, grid.cell_w - 8 * s)
+        for n, line in enumerate(lines):
+            _text(line, x + 4 * s, ty - (14 + 13 * n) * s, grid.cell_w - 8 * s, TEXT)
+        _text(folder, x + 4 * s, ty - (14 + 13 * len(lines)) * s, grid.cell_w - 8 * s, TEXT_DIM)
     if grid.max_scroll:
         track, knob = grid.knob()
         pos = (track - knob) * _browser.scroll / grid.max_scroll
@@ -422,9 +435,12 @@ def _load_texture(model, png):
     try:
         w, h = img.size
         pixels = np.empty(w * h * 4, np.float32)
-        img.pixels.foreach_get(pixels)
+        if w and h:
+            img.pixels.foreach_get(pixels)
     finally:
         bpy.data.images.remove(img)
+    if not (w and h):
+        return  # still being written by the thumbnail worker: loaded on a later tick
     tex = gpu.types.GPUTexture((w, h), format='RGBA8', data=gpu.types.Buffer('FLOAT', w * h * 4, pixels))
     _textures.pop(model, None)
     _textures[model] = (_stamp(png), tex)
@@ -770,13 +786,9 @@ def _hide_text_panels(hide):
             pass
 
 
-class DLR_OT_game_model_browser(bpy.types.Operator):
-    bl_idname = 'dlr.game_model_browser'
-    bl_label = 'Add Game Model'
-    bl_description = ('Open a window with a grid of thumbnails of the game\'s models to add one at the 3D cursor: '
-                      'an empty the game draws the model at, with the model\'s meshes and materials imported under '
-                      'it outside the Deadlock render engine. Thumbnails are made for the models in view the first '
-                      'time they are shown (grey first, textured a few seconds later) and kept')
+class BrowserWindow:
+    """Opens the browser window on kind. Not an operator itself: Blender loses a registered operator's Python
+    class when another registered operator subclasses it."""
 
     kind = 'MODELS'
 
@@ -822,7 +834,17 @@ class DLR_OT_game_model_browser(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class DLR_OT_game_effect_browser(DLR_OT_game_model_browser):
+class DLR_OT_game_model_browser(BrowserWindow, bpy.types.Operator):
+    bl_idname = 'dlr.game_model_browser'
+    bl_label = 'Add Game Model'
+    bl_description = ('Open a window with a grid of thumbnails of the game\'s models to add one at the 3D cursor: '
+                      'an empty the game draws the model at, with the model\'s meshes and materials imported under '
+                      'it outside the Deadlock render engine. Thumbnails are made for the models in view the first '
+                      'time they are shown (grey first, textured a few seconds later) and kept')
+    kind = 'MODELS'
+
+
+class DLR_OT_game_effect_browser(BrowserWindow, bpy.types.Operator):
     bl_idname = 'dlr.game_effect_browser'
     bl_label = 'Add Game Effect'
     bl_description = ('Open a window listing the game\'s particle effects. Click one to preview it in the game at '
