@@ -185,6 +185,9 @@ MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}
 # A changed mesh is exported again once it has been still this long: an edit or a drag would otherwise make a model
 # (and a new entity) per step.
 MESH_SETTLE = 0.4
+# A shadowed game light keeps the shadow views of where it was spawned: moved, it shadows whatever is now further
+# away than in those views (moved up, the floor under it goes dark). It is spawned again once it stops moving.
+LIGHT_SETTLE = 0.3
 # citadel_hud_visible 0 alone leaves the own health bar (shown once the hero leaves the Hideout's main room) and the
 # health bars over units: photomode hides both, cl_drawhud 0 (cheat) the rest of the HUD layer. The game fades heroes
 # near the camera (a long lens up close loses the hero); the near opacities at 1 turn that off (Dolly's opacity fix).
@@ -1319,12 +1322,17 @@ class GameLight:
         self.spawn_range = spec[1]['range']
         self.sent = None  # (origin, angles)
         self.turned_off = False
+        self.moved_at = None  # moved away from where it was spawned, with shadows: spawn it again
 
-    def moved(self, origin, angles):
+    def differs(self, origin, angles):
         old = self.sent
-        self.sent = (origin, angles)
         return old is None or math.dist(origin, old[0]) > 0.01 or max(
             abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01
+
+    def moved(self, origin, angles):
+        differs = self.differs(origin, angles)
+        self.sent = (origin, angles)
+        return differs
 
     def commands(self, origin, angles):
         out = []
@@ -3064,7 +3072,12 @@ class Link:
                 keys['range'] = light.spawn_range
             if (classname, keys) != light.spec and self._light_in_place(light, classname, keys):
                 light.spec = (classname, keys)
-            if (classname, keys) != light.spec:
+            moving = light.differs(origin, angles)
+            if moving and keys['castshadows'] == '1':
+                light.moved_at = time.time()
+            settled = light.moved_at is not None and (
+                self.render_frame is not None or (not moving and time.time() - light.moved_at >= LIGHT_SETTLE))
+            if (classname, keys) != light.spec or settled:
                 self.remove_light(light)
                 try:
                     self._turn_off(self.add_light(obj, depsgraph), off)
@@ -3085,6 +3098,11 @@ class Link:
         if moved:
             self.setpos_at = time.time()
             self.settle_console()
+
+    def lights_settled(self):
+        now = time.time()
+        return any(light.moved_at is not None and now - light.moved_at >= LIGHT_SETTLE
+                   for light in self.lights.values())
 
     def _light_in_place(self, light, classname, keys):
         """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
@@ -5785,6 +5803,9 @@ def _poll_frames_once():
             lk.sync_puppets(bpy.context.evaluated_depsgraph_get())
             if lk.puppets or lk.props:
                 lk.send_poses(bpy.context.evaluated_depsgraph_get())
+            lk.reshoot()
+        elif lk.lights_settled():
+            lk.send_poses(bpy.context.evaluated_depsgraph_get())
             lk.reshoot()
     frame = lk.frame if lk else None
     changed = bool(lk) and lk.outside != _outside_shown
