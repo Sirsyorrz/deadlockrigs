@@ -1,6 +1,8 @@
 """The game's particle effects for the Deadlock render engine: the list the effect browser shows (child systems of
-other effects left out), Add Game Effect (an empty the game fires the effect at, from a start frame), and previews
-fired at the 3D cursor from the browser, whose frames become the browser's thumbnails.
+other effects left out), Add Game Effect (an empty the game fires the effect at, from a start frame), and the
+browser's previews and thumbnails, both made with the add-on's own particle simulation (tools/deadlock_bridge, as
+Clip Effects), so they work without the game: a click builds the effect at the 3D cursor, and a background Blender
+renders the thumbnails of the effects in view (effect_thumbs.py).
 
 Control points: an effect fired on its own has no ability to place them, so they come from the effect's first preview
 configuration (the particle editor's), as offsets in the empty's space; the rest sit at the empty."""
@@ -8,8 +10,9 @@ import importlib
 import json
 import math
 import os
+import queue
+import subprocess
 import threading
-import time
 
 import bpy
 import numpy as np
@@ -23,13 +26,11 @@ ADDED_KEY = gamerender.EFFECT_ADDED_KEY
 # +X is the effect's forward).
 FRAME3 = np.array(Matrix.Rotation(-math.pi / 2, 3, 'Z'), np.float64)
 FOREVER = 1e9
-PREVIEW_LIFE = 12.0
-# seconds after firing a preview that the thumbnail looks at; the frame that differs most from before it is kept
-THUMB_SHOTS = (0.35, 0.7, 1.1, 1.6)
-THUMB_SIZE = 192
-DIFF_MIN = 0.04  # linear difference a pixel needs to count as the effect's
-EVERY = 4  # pixel stride the shots are compared at
-MIN_CHANGED = 40  # changed pixels (at that stride) below which the effect showed nothing: no thumbnail
+THUMB_SIZE = 128
+THUMB_BATCH = 6
+THUMB_STALL = 90.0  # seconds without an effect finishing before the renderer is taken as stuck
+HERE = os.path.dirname(os.path.abspath(__file__))
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 def _addon():
@@ -267,155 +268,184 @@ class DLR_OT_game_add_effect(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class Preview:
-    """An effect fired at the 3D cursor from the browser, and the shots its thumbnail is taken from."""
-
-    def __init__(self, short, view, before, noise):
-        self.short, self.view, self.before, self.noise = short, view, before, noise
-        self.entities = []
-        self.fired = time.time()
-        self.shots = list(THUMB_SHOTS)
-        self.best = None  # (score, frame, mask)
-
-
-_preview = [None]
-
-
 def thumb_dir():
-    return _addon().user_dir('effect_thumbs')
+    return _addon().user_dir('effect_thumbnails')
 
 
 def thumb_path(short):
     return os.path.join(thumb_dir(), short.replace('/', '__') + '.png')
 
 
-def _shot(lk, view):
-    """The game frame at view as linear float RGBA, rows bottom-up, or None."""
-    try:
-        return lk.capture_stream(view)
-    except (OSError, ValueError, TimeoutError, ConnectionError, AttributeError) as error:
-        gamelaunch.log(f'effect preview: {error}')
-        return None
+def thumb_done(short):
+    png = thumb_path(short)
+    return os.path.exists(png) or os.path.exists(png + '.none')
 
 
-def preview(short, context):
-    """Fire short at the 3D cursor in the game (the last preview goes), and start its thumbnail. An error text, or
-    ''."""
-    lk = gamerender.link()
-    if lk is None or not lk.running or lk.poses is None:
-        return 'connect to the game to preview effects'
+class ThumbWorker(threading.Thread):
+    """Renders the thumbnails of the newest list of effects asked for, top first, in one background Blender kept
+    running (effect_thumbs.py) with the add-on's particle simulation."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+        self.wanted = []
+        self.running = True
+        self.busy = 0
+        self.error = ''
+        self.blender = None
+        self.lines = queue.Queue()
+        # resolved on the main thread: bpy isn't safe to call from this one
+        self.blender_path = bpy.app.binary_path
+        self.tools = _addon().tools_dir()
+        self.install = _install_dir()
+        self.textures = os.path.join(thumb_dir(), 'textures')
+
+    def want(self, shorts):
+        with self.lock:
+            if shorts == self.wanted:
+                return
+            self.wanted = list(shorts)
+        self.event.set()
+
+    def run(self):
+        while self.running:
+            self.event.wait()
+            self.event.clear()
+            while self.running:
+                with self.lock:
+                    todo = [s for s in self.wanted if not thumb_done(s)]
+                self.busy = len(todo)
+                if not todo:
+                    break
+                try:
+                    self.make(todo[:THUMB_BATCH])
+                    self.error = ''
+                except Exception as error:  # noqa: BLE001 (shown in the browser; a batch must not kill the thread)
+                    self.error = str(error)
+                    gamelaunch.log(f'effect thumbnails: {error}')
+                    for short in todo[:THUMB_BATCH]:
+                        if not thumb_done(short):
+                            open(thumb_path(short) + '.none', 'w').close()
+            self.busy = 0
+
+    def _start(self):
+        if not self.install:
+            raise FileNotFoundError('Deadlock not found (set its folder in the add-on preferences)')
+        os.makedirs(self.textures, exist_ok=True)
+        self.blender = subprocess.Popen(
+            [self.blender_path, '-b', '--factory-startup', '-P', os.path.join(HERE, 'effect_thumbs.py'), '--',
+             self.tools, self.install, self.textures],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            creationflags=NO_WINDOW)
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, args=(self.blender, self.lines), daemon=True).start()
+
+    @staticmethod
+    def _read(proc, lines):
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def make(self, shorts):
+        if self.blender is None or self.blender.poll() is not None:
+            self._start()
+        items = [[effect_path(s), thumb_path(s)] for s in shorts]
+        self.blender.stdin.write(json.dumps({'items': items, 'size': THUMB_SIZE}) + '\n')
+        self.blender.stdin.flush()
+        finished = 0
+        while True:
+            try:
+                line = self.lines.get(timeout=THUMB_STALL)
+            except queue.Empty:
+                # an effect the simulation never finishes gets no thumbnail; the rest of the batch goes again
+                self.blender.kill()
+                open(thumb_path(shorts[finished]) + '.none', 'w').close()
+                return
+            if line is None:
+                raise RuntimeError('the thumbnail renderer (background Blender) quit')
+            if line.startswith('ITEM'):
+                finished += 1
+            elif line.startswith('DONE'):
+                return
+
+    def stop(self):
+        self.running = False
+        self.event.set()
+        if self.blender and self.blender.poll() is None:
+            self.blender.kill()
+
+
+_worker = [None]
+
+
+def worker():
+    if _worker[0] is None or not _worker[0].is_alive():
+        _worker[0] = ThumbWorker()
+        _worker[0].start()
+    return _worker[0]
+
+
+def thumbs_state():
+    """(effects still to render, error) of the thumbnail worker."""
+    w = _worker[0]
+    return (w.busy, w.error) if w is not None else (0, '')
+
+
+def _particles():
+    from . import particles
+    return particles
+
+
+def _install_dir():
+    """The Deadlock folder the add-on's particle simulation reads (its preferences, else the one found)."""
+    _particles().bridge_particles()
+    return _addon().tools_module('deadlock_bridge.session').install_path()
+
+
+PREVIEW_KEY = 'dlr_effect_preview'
+_blender_preview = [None]
+
+
+def preview_in_blender(short, context):
+    """Build short at the 3D cursor with the add-on's own particle simulation (the bridge's, as Clip Effects), looping
+    with the timeline from the moment it draws the most. The last preview goes. A note for the browser, or ''."""
     end_preview()
-    view = lk.wanted
-    before = _shot(lk, view) if view is not None else None
-    # what changes without the effect (flames, flicker, NPCs) doesn't count as the effect's
-    again = _shot(lk, view) if before is not None else None
-    noise = None
-    if again is not None and again.shape == before.shape:
-        noise = np.abs(again[::EVERY, ::EVERY, :3] - before[::EVERY, ::EVERY, :3]).max(axis=2)
-    origin = gamerender.GAME_FROM_BLENDER @ context.scene.cursor.location
-    points, values = control_points(effect_path(short))
-    keys = {'effect_name': effect_path(short), 'start_active': '1',
-            'origin': '{:.3f} {:.3f} {:.3f}'.format(*origin), 'angles': '0 0 0'}
-    p = Preview(short, view, before, noise)
+    bridge = _particles().bridge_particles()
+    scene = context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    if context.window:
+        context.window.cursor_set('WAIT')
     try:
-        for cp, (offset, _turn) in sorted(points.items()):
-            if cp == 0:
-                continue
-            at = '{:.3f} {:.3f} {:.3f}'.format(*(np.asarray(origin) + offset))
-            name = f'{gamerender.EFFECT_NAME}{os.getpid()}_preview{cp}'
-            p.entities.append(lk.poses.client_spawn('info_particle_target', {'targetname': name, 'origin': at}))
-            keys[f'cpoint{cp}'] = name
-        p.entities.append(lk.poses.client_spawn('info_particle_system', keys))
-    except (OSError, ValueError, TimeoutError) as error:
-        for entity in p.entities:
-            lk._remove_entity(entity)
-        return f'the game did not fire it: {error}'
-    lk.demo_pulse()
-    p.fired = time.time()
-    _preview[0] = p
-    if os.path.exists(thumb_path(short) + '.none'):
-        os.remove(thumb_path(short) + '.none')
-    if not bpy.app.timers.is_registered(_tick):
-        bpy.app.timers.register(_tick, first_interval=0.1)
+        holder = bridge.spawn_particle_system(context, effect_path(short), scene.cursor.matrix, time=None,
+                                              playback={'loop': True, 'length': None,
+                                                        'start': scene.frame_current / fps})
+    except LookupError as error:
+        return str(error)
+    except Exception as error:  # noqa: BLE001 (an effect the simulation can't build must not break browsing)
+        gamelaunch.log(f'effect preview {short}: {error}')
+        return f'could not build it: {error}'
+    finally:
+        if context.window:
+            context.window.cursor_set('DEFAULT')
+    if holder is None:
+        return 'the add-on\'s particle simulation draws nothing for this effect'
+    holder[PREVIEW_KEY] = True
+    _blender_preview[0] = holder.name
+    if scene.render.engine == gamerender.ENGINE_ID:
+        return 'built in Blender: it shows in Solid and Material Preview, not in the game view'
     return ''
 
 
+def _end_blender_preview():
+    holder = bpy.data.objects.get(_blender_preview[0]) if _blender_preview[0] else None
+    _blender_preview[0] = None
+    if holder is not None and holder.get(PREVIEW_KEY):
+        bpy.data.batch_remove([holder, *holder.children_recursive])
+
+
 def end_preview():
-    p = _preview[0]
-    _preview[0] = None
-    lk = gamerender.link()
-    if p is None or lk is None:
-        return
-    for entity in p.entities:
-        lk._remove_entity(entity)
-
-
-def _tick():
-    p = _preview[0]
-    if p is None:
-        return None
-    lk = gamerender.link()
-    if lk is None or not lk.running:
-        _preview[0] = None
-        return None
-    age = time.time() - p.fired
-    if p.shots and age >= p.shots[0]:
-        p.shots.pop(0)
-        if p.before is not None and p.view is not None and p.view.close_to(lk.wanted):
-            _score(p, _shot(lk, p.view))
-        else:
-            p.shots = []  # the view moved: the frames don't line up
-        if not p.shots:
-            _save_thumb(p)
-    if age > PREVIEW_LIFE:
-        end_preview()
-        return None
-    return 0.05
-
-
-def _score(p, frame):
-    if frame is None or frame.shape != p.before.shape:
-        return
-    diff = np.abs(frame[::EVERY, ::EVERY, :3] - p.before[::EVERY, ::EVERY, :3]).max(axis=2)
-    if p.noise is not None:
-        diff = np.maximum(diff - 2.0 * p.noise, 0.0)
-    mask = diff > DIFF_MIN
-    score = float(diff[mask].sum())
-    if p.best is None or score > p.best[0]:
-        p.best = (score, frame, mask)
-
-
-def _save_thumb(p):
-    png = thumb_path(p.short)
-    if p.best is None or p.best[2].sum() < MIN_CHANGED:
-        open(png + '.none', 'w').close()
-        return
-    _score_, frame, mask = p.best
-    ys, xs = np.nonzero(mask)
-    h, w = frame.shape[:2]
-    # the box of what changed, a little bigger, square, inside the frame
-    y0, y1 = np.percentile(ys, (2, 98)) * EVERY
-    x0, x1 = np.percentile(xs, (2, 98)) * EVERY
-    side = max(y1 - y0, x1 - x0) * 1.2 + 16
-    side = int(min(max(side, 96), h, w))
-    cy, cx = (y0 + y1) / 2, (x0 + x1) / 2
-    top = int(min(max(cy - side / 2, 0), h - side))
-    left = int(min(max(cx - side / 2, 0), w - side))
-    crop = frame[top:top + side, left:left + side, :3]
-    idx = (np.arange(THUMB_SIZE) * side / THUMB_SIZE).astype(int)
-    small = crop[idx][:, idx]
-    srgb = np.where(small <= 0.0031308, small * 12.92, 1.055 * np.power(np.clip(small, 0.0031308, None), 1 / 2.4)
-                    - 0.055)
-    rgba = np.ones((THUMB_SIZE, THUMB_SIZE, 4), np.float32)
-    rgba[..., :3] = np.clip(srgb, 0.0, 1.0)
-    img = bpy.data.images.new('dlr_effect_thumb', THUMB_SIZE, THUMB_SIZE)
-    try:
-        img.pixels.foreach_set(rgba.ravel())
-        img.filepath_raw = png
-        img.file_format = 'PNG'
-        img.save()
-    finally:
-        bpy.data.images.remove(img)
+    _end_blender_preview()
 
 
 def draw_object(context, col, obj):
@@ -444,8 +474,9 @@ def register():
 
 def unregister():
     end_preview()
-    if bpy.app.timers.is_registered(_tick):
-        bpy.app.timers.unregister(_tick)
+    if _worker[0] is not None:
+        _worker[0].stop()
+        _worker[0] = None
     del bpy.types.Object.dlr_effect_length
     del bpy.types.Object.dlr_effect_start
     for cls in reversed(CLASSES):

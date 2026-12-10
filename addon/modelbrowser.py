@@ -3,7 +3,7 @@ effects (search, folder, sort) for Add Game Model and Add Game Effect. Effects h
 a click fires one in the game at the 3D cursor and the game's frames become its thumbnail (gameeffects.py).
 
 The window is a Text Editor area turned into the browser (Python can't make a new editor type): its sidebar holds the
-controls and the main region is drawn here. Thumbnails are made on demand for the models in view and cached: a grey pass first (S2V geometry-only
+controls and the main region is drawn here. Model thumbnails are made on demand for the models in view and cached: a grey pass first (S2V geometry-only
 export, about a second per 100 models), then a textured pass (S2V with materials, ~10 s per 30 models) that
 replaces them. Rendering happens in one background Blender kept running (model_thumbs.py), so later batches
 don't pay Blender's start-up."""
@@ -396,8 +396,8 @@ def _draw():
         ty = top - 5 * s - grid.thumb
         _rect(flat, tx, ty, grid.thumb, grid.thumb, CELL)
         tex = _textures.get(model)
-        if not tex and props.kind == 'EFFECTS' and i == _browser.hover:
-            _text('Click to preview', tx, ty + grid.thumb / 2, grid.thumb, TEXT_DIM)
+        if not tex and props.kind == 'EFFECTS' and os.path.exists(gameeffects.thumb_path(model) + '.none'):
+            _text('No preview', tx, ty + grid.thumb / 2, grid.thumb, TEXT_DIM)
             flat.bind()
         if tex:
             gpu.state.blend_set('ALPHA')  # blf.draw turns blending off
@@ -485,9 +485,10 @@ def _tick():
     props = bpy.context.window_manager.dlr_model_browser
     models = results(props)
     visible = list(_browser.visible)
-    if visible and props.kind != 'EFFECTS':
+    if visible:
         end = models.index(visible[-1]) + 1 if visible[-1] in models else 0
-        worker().want(visible + models[end:end + len(visible)])
+        ahead = visible + models[end:end + len(visible)]
+        (gameeffects.worker() if props.kind == 'EFFECTS' else worker()).want(ahead)
     changed = props.kind == 'EFFECTS' and gameeffects.effect_parts() is None  # the count changes when found
     loads = 0
     for model in visible:
@@ -498,7 +499,7 @@ def _tick():
             loads += 1
             if loads >= LOADS_PER_TICK:
                 break
-    if changed or (_worker and _worker.busy):
+    if changed or (_worker and _worker.busy) or gameeffects.thumbs_state()[0]:
         area.tag_redraw()
     return 0.1 if loads >= LOADS_PER_TICK else 0.3
 
@@ -549,7 +550,7 @@ class DLR_OT_model_browser_click(BrowserOperator, bpy.types.Operator):
         props = _props(context)
         props.selected = models[index] if index >= 0 else ''
         if props.kind == 'EFFECTS' and props.selected:
-            props.message = gameeffects.preview(props.selected, context)
+            props.message = gameeffects.preview_in_blender(props.selected, context)
         context.area.tag_redraw()
         return {'FINISHED'}
 
@@ -633,7 +634,7 @@ class DLR_OT_model_browser_step(BrowserOperator, bpy.types.Operator):
         index = 0 if index < 0 else min(max(index + self.dx + self.dy * cols, 0), len(models) - 1)
         props.selected = models[index]
         if props.kind == 'EFFECTS':
-            props.message = gameeffects.preview(props.selected, context)
+            props.message = gameeffects.preview_in_blender(props.selected, context)
         _reveal(context, index)
         context.area.tag_redraw()
         return {'FINISHED'}
@@ -743,6 +744,13 @@ class DLR_PT_model_browser(bpy.types.Panel):
                 uitext.label(context, layout, 'Finding effect parts (first time only)', icon='TIME')
             elif gameeffects.parts_error():
                 uitext.label(context, layout, f'Effect parts: {gameeffects.parts_error()}', icon='ERROR')
+            busy, error = gameeffects.thumbs_state()
+            if error:
+                col = layout.column()
+                col.alert = True
+                uitext.label(context, col, error, icon='ERROR')
+            elif busy:
+                uitext.label(context, layout, f'Making thumbnails ({busy} to go)', icon='TIME')
         elif work and work.error:
             col = layout.column()
             col.alert = True
@@ -752,7 +760,8 @@ class DLR_PT_model_browser(bpy.types.Panel):
         col = layout.column(align=True)
         col.enabled = False
         if effects:
-            uitext.label(context, col, 'Click: preview at the 3D cursor in the game')
+            uitext.label(context, col, 'Click: build it at the 3D cursor (Rendered view through a camera, play the '
+                         'timeline)')
             uitext.label(context, col, 'Double-click, Enter: add')
         else:
             uitext.label(context, col, 'Click: select')
@@ -847,9 +856,11 @@ class DLR_OT_game_model_browser(BrowserWindow, bpy.types.Operator):
 class DLR_OT_game_effect_browser(BrowserWindow, bpy.types.Operator):
     bl_idname = 'dlr.game_effect_browser'
     bl_label = 'Add Game Effect'
-    bl_description = ('Open a window listing the game\'s particle effects. Click one to preview it in the game at '
-                      'the 3D cursor (its thumbnail is taken from that), double-click to add it: an empty the game '
-                      'fires the effect at from the current frame (Deadlock render engine)')
+    bl_description = ('Open a window with a grid of the game\'s particle effects. Thumbnails are rendered for the '
+                      'effects in view with the add-on\'s particle simulation, no game needed. Click one to build it '
+                      'at the 3D cursor and look at it (Rendered shading through a camera, play the timeline); '
+                      'double-click to add it: an empty the game fires the effect at from the current frame (Deadlock '
+                      'render engine)')
     kind = 'EFFECTS'
 
 
