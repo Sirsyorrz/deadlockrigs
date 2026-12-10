@@ -1347,6 +1347,7 @@ class GameLight:
 
 EFFECT_KEY = 'dlr_game_effect'  # on a Clip/Ability Effect's holder (tools/rig_effects.game_effect)
 EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
+EFFECT_ADDED_KEY = 'dlr_game_effect_added'  # an effect added on its own (gameeffects.py), not a rig's
 # Seconds a game effect's age may differ from the clip's when the timeline moves before it is fired again at the
 # clip's age (pre_sim_time): playback at speed stays well inside, a scrub or a jump doesn't.
 EFFECT_SLACK = 0.15
@@ -2979,6 +2980,8 @@ class Link:
             return None
 
     def _effect_shown(self, holder):
+        if holder.get(EFFECT_ADDED_KEY):
+            return kept(holder) and not self.render_hides(holder.name)
         arm = holder.parent
         return (arm is not None and kept(arm) and not self.render_hides(arm.name)
                 and any(shown(ob) for ob in holder.children))
@@ -6594,6 +6597,7 @@ class DLR_PT_game(bpy.types.Panel):
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
                 collision.draw(context, col, True)
                 col.operator('dlr.game_model_browser', icon='ADD')
+                col.operator('dlr.game_effect_browser', icon='PARTICLES')
                 col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
             row = uitext.buttons(context, col, DLR_OT_game_disconnect.bl_label,
@@ -6627,6 +6631,7 @@ class DLR_PT_game(bpy.types.Panel):
                 row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
             collision.draw(context, col, False)
             col.operator('dlr.game_model_browser', icon='ADD')
+            col.operator('dlr.game_effect_browser', icon='PARTICLES')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
             _object_toggles(context, col)
         if _session and _session.error:
@@ -6667,6 +6672,10 @@ def _object_toggles(context, col):
         return
     if obj is not None and obj.type == 'ARMATURE' and obj.get('dlrig'):
         col.prop(obj, RIG_MESH_KEY)
+        return
+    if obj is not None and obj.get(EFFECT_ADDED_KEY):
+        from . import gameeffects
+        gameeffects.draw_object(context, col, obj)
         return
     targets = npr_targets(context)
     if targets:

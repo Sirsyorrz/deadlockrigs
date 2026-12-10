@@ -1,5 +1,6 @@
-"""Game model browser: a window with a scrolling grid of thumbnails of the game's models (search, folder, sort) for
-Add Game Model.
+"""Game model and effect browser: a window with a scrolling grid of thumbnails of the game's models or particle
+effects (search, folder, sort) for Add Game Model and Add Game Effect. Effects have no thumbnail until previewed:
+a click fires one in the game at the 3D cursor and the game's frames become its thumbnail (gameeffects.py).
 
 The window is a Text Editor area turned into the browser (Python can't make a new editor type): its sidebar holds the
 controls and the main region is drawn here. Thumbnails are made on demand for the models in view and cached: a grey pass first (S2V geometry-only
@@ -20,7 +21,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 import numpy as np
 
-from . import gamelaunch, gamerender, uitext
+from . import gameeffects, gamelaunch, gamerender, uitext
 
 THUMB_SIZE = 160
 GREY_BATCH = 96
@@ -173,32 +174,54 @@ def worker():
     return _worker
 
 
-def best_thumb(model):
-    return next((png for png in thumb_paths(model) if os.path.exists(png)), '')
+def best_thumb(kind, name):
+    if kind == 'EFFECTS':
+        png = gameeffects.thumb_path(name)
+        return png if os.path.exists(png) else ''
+    return next((png for png in thumb_paths(name) if os.path.exists(png)), '')
 
 
-_folder_items = []
+def _listed(kind, parts=False):
+    """The models, or the effects (without the ones that are parts of others unless parts)."""
+    if kind != 'EFFECTS':
+        return gamerender.game_models()
+    effects = gameeffects.game_effects()
+    hidden = set() if parts else gameeffects.effect_parts()
+    return [e for e in effects if e not in hidden] if hidden else effects
+
+
+_folder_items = {}
 
 
 def folder_items(self, context):
-    if not _folder_items:
+    key = (self.kind, self.parts if self.kind == 'EFFECTS' else False, gameeffects.effect_parts() is not None)
+    if key not in _folder_items:
         counts = {}
-        for model in gamerender.game_models():
-            folder = model.split('/', 1)[0] if '/' in model else ''
+        for name in _listed(self.kind, key[1]):
+            folder = name.split('/', 1)[0] if '/' in name else ''
             counts[folder] = counts.get(folder, 0) + 1
-        _folder_items.append(('ALL', f'All folders ({sum(counts.values())})', ''))
-        _folder_items.extend((f, f'{f} ({n})', '') for f, n in sorted(counts.items()) if f)
-    return _folder_items
+        items = [('ALL', f'All folders ({sum(counts.values())})', '')]
+        items.extend((f, f'{f} ({n})', '') for f, n in sorted(counts.items()) if f)
+        _folder_items[key] = items
+    return _folder_items[key]
 
 
 _results = [None, []]
 
 
-def results(search, folder, sort):
-    key = (search, folder, sort)
+def results(props):
+    kind, search, folder, sort = props.kind, props.search, props.folder, props.sort
+    parts = props.parts if kind == 'EFFECTS' else False
+    key = (kind, search, folder, sort, parts, kind == 'EFFECTS' and gameeffects.effect_parts() is None)
     if _results[0] == key:
         return _results[1]
-    models = gamerender.search_game_models(search, limit=None) if search.strip() else list(gamerender.game_models())
+    listed = _listed(kind, parts)
+    if not search.strip():
+        models = list(listed)
+    elif kind == 'EFFECTS':
+        models = gameeffects.search_game_effects(search, listed)
+    else:
+        models = gamerender.search_game_models(search, limit=None)
     if folder != 'ALL':
         models = [m for m in models if m.startswith(folder + '/')]
     if sort == 'NAME':
@@ -337,7 +360,7 @@ def _draw():
     region = context.region
     _browser.size = (region.width, region.height)
     props = _props(context)
-    models = results(props.search, props.folder, props.sort)
+    models = results(props)
     grid = _grid(context, models)
     _clamp_scroll(grid)
     s = context.preferences.system.ui_scale
@@ -362,6 +385,9 @@ def _draw():
         ty = top - 5 * s - grid.thumb
         _rect(flat, tx, ty, grid.thumb, grid.thumb, CELL)
         tex = _textures.get(model)
+        if not tex and props.kind == 'EFFECTS' and i == _browser.hover:
+            _text('Click to preview', tx, ty + grid.thumb / 2, grid.thumb, TEXT_DIM)
+            flat.bind()
         if tex:
             gpu.state.blend_set('ALPHA')  # blf.draw turns blending off
             image.bind()
@@ -378,12 +404,13 @@ def _draw():
         _rect(flat, bx, grid.status + grid.pad + track - pos - knob, grid.bar - 4 * s, knob, (0.4, 0.4, 0.4, 1))
     _rect(flat, 0, 0, region.width, grid.status, (0.1, 0.1, 0.1, 1))
     hovered = models[_browser.hover] if 0 <= _browser.hover < len(models) else ''
-    status = f'{len(models)} models'
+    effects = props.kind == 'EFFECTS'
+    status = f'{len(models)} effects' if effects else f'{len(models)} models'
     if hovered:
-        status += f'   models/{hovered}.vmdl'
+        status += f'   {gameeffects.effect_path(hovered)}' if effects else f'   models/{hovered}.vmdl'
     _text(status, grid.pad, 8 * s, region.width - 2 * grid.pad, TEXT_DIM, centre=False)
     if not models:
-        _text('No model matches', 0, region.height / 2, region.width, TEXT_DIM)
+        _text('No effect matches' if effects else 'No model matches', 0, region.height / 2, region.width, TEXT_DIM)
     gpu.state.blend_set('NONE')
 
 
@@ -400,9 +427,17 @@ def _load_texture(model, png):
         bpy.data.images.remove(img)
     tex = gpu.types.GPUTexture((w, h), format='RGBA8', data=gpu.types.Buffer('FLOAT', w * h * 4, pixels))
     _textures.pop(model, None)
-    _textures[model] = (png, tex)
+    _textures[model] = (_stamp(png), tex)
     while len(_textures) > TEXTURE_CAP:
         _textures.pop(next(iter(_textures)))
+
+
+def _stamp(png):
+    """A thumbnail file and its age: an effect previewed again gets a new one under the same name."""
+    try:
+        return png, os.path.getmtime(png)
+    except OSError:
+        return png, 0.0
 
 
 def _find_area():
@@ -423,6 +458,7 @@ def _tick():
     if area is None:
         _browser = None
         _textures.clear()
+        gameeffects.end_preview()
         return None
     sidebar = next((r for r in area.regions if r.type == 'UI'), None)
     if sidebar is not None and sidebar.active_panel_category != 'Models':
@@ -431,16 +467,16 @@ def _tick():
         except (TypeError, ValueError, AttributeError):
             pass
     props = bpy.context.window_manager.dlr_model_browser
-    models = results(props.search, props.folder, props.sort)
+    models = results(props)
     visible = list(_browser.visible)
-    if visible:
+    if visible and props.kind != 'EFFECTS':
         end = models.index(visible[-1]) + 1 if visible[-1] in models else 0
         worker().want(visible + models[end:end + len(visible)])
-    changed = False
+    changed = props.kind == 'EFFECTS' and gameeffects.effect_parts() is None  # the count changes when found
     loads = 0
     for model in visible:
-        png = best_thumb(model)
-        if png and _textures.get(model, ('',))[0] != png:
+        png = best_thumb(props.kind, model)
+        if png and _textures.get(model, (('', 0.0),))[0] != _stamp(png):
             _load_texture(model, png)
             changed = True
             loads += 1
@@ -458,7 +494,7 @@ def _event_xy(context, event):
 
 def _models(context):
     props = _props(context)
-    return results(props.search, props.folder, props.sort)
+    return results(props)
 
 
 def _reveal(context, index):
@@ -494,7 +530,10 @@ class DLR_OT_model_browser_click(BrowserOperator, bpy.types.Operator):
             context.window_manager.modal_handler_add(self)
             return {'RUNNING_MODAL'}
         index = grid.hit(x, y, _browser.scroll, len(models))
-        _props(context).selected = models[index] if index >= 0 else ''
+        props = _props(context)
+        props.selected = models[index] if index >= 0 else ''
+        if props.kind == 'EFFECTS' and props.selected:
+            props.message = gameeffects.preview(props.selected, context)
         context.area.tag_redraw()
         return {'FINISHED'}
 
@@ -577,6 +616,8 @@ class DLR_OT_model_browser_step(BrowserOperator, bpy.types.Operator):
         index = models.index(props.selected) if props.selected in models else -1
         index = 0 if index < 0 else min(max(index + self.dx + self.dy * cols, 0), len(models) - 1)
         props.selected = models[index]
+        if props.kind == 'EFFECTS':
+            props.message = gameeffects.preview(props.selected, context)
         _reveal(context, index)
         context.area.tag_redraw()
         return {'FINISHED'}
@@ -604,7 +645,11 @@ class DLR_OT_model_browser_import(bpy.types.Operator):
 
     def execute(self, context):
         model = _props(context).selected
-        result = bpy.ops.dlr.game_add_model('EXEC_DEFAULT', True, model=model)
+        if _props(context).kind == 'EFFECTS':
+            gameeffects.end_preview()
+            result = bpy.ops.dlr.game_add_effect('EXEC_DEFAULT', True, effect=model)
+        else:
+            result = bpy.ops.dlr.game_add_model('EXEC_DEFAULT', True, model=model)
         if 'FINISHED' in result:
             self.report({'INFO'}, f'Added {model.rsplit("/", 1)[-1]}')
         for window in context.window_manager.windows:
@@ -632,6 +677,12 @@ class DLR_PG_model_browser(bpy.types.PropertyGroup):
     thumb_size: bpy.props.IntProperty(name='Thumbnail Size', default=128, min=64, max=320, subtype='PIXEL',
                                       description='Size of the thumbnails in the grid (Ctrl+wheel there too)')
     selected: bpy.props.StringProperty(name='Model', options={'SKIP_SAVE'})
+    kind: bpy.props.EnumProperty(name='Browse', items=(('MODELS', 'Models', ''), ('EFFECTS', 'Effects', '')),
+                                 update=_search_changed)
+    parts: bpy.props.BoolProperty(name='Effect Parts', update=_search_changed,
+                                  description='Also list the effects that are parts of others (a smoke or sparks '
+                                              'system an effect plays inside itself)')
+    message: bpy.props.StringProperty(options={'SKIP_SAVE'})
 
 
 class DLR_PT_model_browser(bpy.types.Panel):
@@ -648,20 +699,35 @@ class DLR_PT_model_browser(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = _props(context)
+        effects = props.kind == 'EFFECTS'
         name = props.selected.rsplit('/', 1)[-1]
         col = layout.column()
         col.scale_y = 1.6
-        col.operator('dlr.model_browser_import', text=f'Import {name}' if name else 'Select a Model', icon='IMPORT')
+        verb, noun = ('Add', 'Effect') if effects else ('Import', 'Model')
+        text = f'{verb} {name}' if name else f'Select {"an" if effects else "a"} {noun}'
+        if not uitext.fits(context, text, icon=True):
+            text = f'{verb} {noun}'  # the full path is under the button
+        col.operator('dlr.model_browser_import', text=text, icon='IMPORT')
         if props.selected:
-            uitext.label(context, layout, f'models/{props.selected}.vmdl')
+            path = gameeffects.effect_path(props.selected) if effects else f'models/{props.selected}.vmdl'
+            uitext.label(context, layout, path)
+        if effects and props.message:
+            uitext.label(context, layout, props.message, icon='INFO')
         layout.separator()
         layout.prop(props, 'search', text='', icon='VIEWZOOM')
         layout.prop(props, 'folder', text='')
         layout.prop(props, 'sort', text='')
         layout.prop(props, 'thumb_size', text='Size')
+        if effects:
+            layout.prop(props, 'parts')
         layout.separator()
         work = _worker
-        if work and work.error:
+        if effects:
+            if gameeffects.effect_parts() is None:
+                uitext.label(context, layout, 'Finding effect parts (first time only)', icon='TIME')
+            elif gameeffects.parts_error():
+                uitext.label(context, layout, f'Effect parts: {gameeffects.parts_error()}', icon='ERROR')
+        elif work and work.error:
             col = layout.column()
             col.alert = True
             uitext.label(context, col, work.error, icon='ERROR')
@@ -669,10 +735,14 @@ class DLR_PT_model_browser(bpy.types.Panel):
             uitext.label(context, layout, f'Making thumbnails ({work.busy} to go)', icon='TIME')
         col = layout.column(align=True)
         col.enabled = False
-        col.label(text='Click: select')
-        col.label(text='Double-click, Enter: import')
-        col.label(text='Arrows: move selection')
-        col.label(text='Ctrl+wheel: thumbnail size')
+        if effects:
+            uitext.label(context, col, 'Click: preview at the 3D cursor in the game')
+            uitext.label(context, col, 'Double-click, Enter: add')
+        else:
+            uitext.label(context, col, 'Click: select')
+            uitext.label(context, col, 'Double-click, Enter: import')
+        uitext.label(context, col, 'Arrows: move selection')
+        uitext.label(context, col, 'Ctrl+wheel: thumbnail size')
 
 
 def _not_browser(cls, context):
@@ -708,12 +778,21 @@ class DLR_OT_game_model_browser(bpy.types.Operator):
                       'it outside the Deadlock render engine. Thumbnails are made for the models in view the first '
                       'time they are shown (grey first, textured a few seconds later) and kept')
 
+    kind = 'MODELS'
+
     def execute(self, context):
         global _browser
         if not gamerender.game_models():
             self.report({'ERROR'}, 'Deadlock not found (set its folder in the add-on preferences)')
             return {'CANCELLED'}
         wm = context.window_manager
+        props = wm.dlr_model_browser
+        if props.kind != self.kind:
+            props.kind = self.kind
+            props.search = ''
+            props.folder = 'ALL'
+            props.selected = ''
+            props.message = ''
         if _browser is not None:
             old, _area = _find_area()
             if old is not None:
@@ -741,6 +820,15 @@ class DLR_OT_game_model_browser(bpy.types.Operator):
         if not bpy.app.timers.is_registered(_tick):
             bpy.app.timers.register(_tick, first_interval=0.1)
         return {'FINISHED'}
+
+
+class DLR_OT_game_effect_browser(DLR_OT_game_model_browser):
+    bl_idname = 'dlr.game_effect_browser'
+    bl_label = 'Add Game Effect'
+    bl_description = ('Open a window listing the game\'s particle effects. Click one to preview it in the game at '
+                      'the 3D cursor (its thumbnail is taken from that), double-click to add it: an empty the game '
+                      'fires the effect at from the current frame (Deadlock render engine)')
+    kind = 'EFFECTS'
 
 
 @bpy.app.handlers.persistent
@@ -780,7 +868,8 @@ KEYS = (
     ('dlr.model_browser_step', 'UP_ARROW', 'PRESS', {}, {'dy': -1}),
     ('dlr.model_browser_step', 'DOWN_ARROW', 'PRESS', {}, {'dy': 1}),
 )
-CLASSES = (DLR_PG_model_browser, DLR_PT_model_browser, DLR_OT_game_model_browser, DLR_OT_model_browser_click,
+CLASSES = (DLR_PG_model_browser, DLR_PT_model_browser, DLR_OT_game_model_browser, DLR_OT_game_effect_browser,
+           DLR_OT_model_browser_click,
            DLR_OT_model_browser_hover, DLR_OT_model_browser_scroll, DLR_OT_model_browser_step,
            DLR_OT_model_browser_import)
 _keymap_items = []
