@@ -39,7 +39,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import collision, crypto, dof, gamelaunch, gamemodel, matbake, modelgeo, uitext
+from . import collision, crypto, dof, gamelaunch, gamemodel, gamevolume, matbake, modelgeo, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -991,6 +991,8 @@ def wants_game_mesh(obj, map_parts=None):
     map_parts: map_part_objects(), when known."""
     if obj is None or obj.type not in MESH_TYPES or not getattr(obj, MESH_KEY, True) or 'dl_effect' in obj:
         return False
+    if gamevolume.gas_domain(obj) is not None:  # drawn as a volume (Volume in Game) or not at all, never as a box
+        return False
     if obj.get(PROP_KEY) or _is_map_object(obj) or any(k in obj for k in MAP_OBJECT_KEYS):
         return False
     if obj.name in map_parts if map_parts is not None else _in_map_collection(obj):
@@ -1371,9 +1373,81 @@ class GameLight:
 FOG_KEY = 'dlr_game_fog'  # Object.dlr_game_fog (empties): the game draws a volumetric fog volume in its box or sphere
 FOG_NAME = 'dlrfog'  # targetname prefix of the fog volumes Blender spawns
 FOG_CLASS = 'env_volumetric_fog_volume'
+VOLUME_KEY = 'dlr_game_volume'  # Object.dlr_game_volume (smoke domains, VDB volumes): the game draws the volume
+# Waiting for the bridge to take the last volume file before writing it again: in a render, then up to this long
+# in the viewport before writing anyway (the game stopped drawing frames).
+VOLUME_UPLOAD_WAIT = 3.0
+VOLUME_STALE = 1.0
 # A fog volume stays where it was spawned (ent_setpos moves the entity, not its fog): spawned again once it has been
 # still this long.
 FOG_SETTLE = 0.3
+
+
+def wants_game_volume(obj):
+    return getattr(obj, VOLUME_KEY, False) and gamevolume.is_volume_source(obj)
+
+
+def volumes_path(port=BRIDGE_PORT):
+    if sys.platform == 'win32':
+        return os.path.join(tempfile.gettempdir(), f'dlr-volume-{port}')
+    return f'/dev/shm/dlr-volume-{port}'
+
+
+class VolumeChannel:
+    """The bridge's volume pass: a file of 3D textures it uploads when told a new sequence number (DLRX), and draws
+    into every frame until told mode 0."""
+
+    REPLY = struct.Struct('<4s5I64s')
+
+    def __init__(self, port=BRIDGE_PORT):
+        self.addr = ('127.0.0.1', port)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.path = volumes_path(port)
+        self.game_path = self.path if sys.platform == 'win32' else 'Z:' + self.path.replace('/', '\\')
+        self.seq = 0
+        self.sent_at = 0.0
+
+    def _ask(self, packet):
+        self.sock.setblocking(False)
+        try:
+            while True:
+                self.sock.recvfrom(4096)
+        except (BlockingIOError, OSError):
+            pass
+        self.sock.settimeout(1.0)
+        self.sock.sendto(packet, self.addr)
+        _magic, mode, uploaded, count, frames, failed, message = self.REPLY.unpack_from(self.sock.recvfrom(4096)[0])
+        return {'mode': mode, 'uploaded': uploaded, 'count': count, 'frames': frames, 'failed': failed,
+                'message': message.split(b'\0')[0].decode(errors='replace')}
+
+    def status(self, mode):
+        return self._ask(struct.pack('<4sI', b'DLRX', mode))
+
+    def taken(self):
+        """The bridge uploaded the last file (or never had one)."""
+        return self.seq == 0 or self.status(1)['uploaded'] == self.seq
+
+    def send(self, volumes, near):
+        size = gamevolume.write(self.path, volumes)
+        self.seq = self.seq % 0xfffffff + 1
+        self.sent_at = time.time()
+        return self._ask(struct.pack('<4sIfIQ256s', b'DLRX', 1 if volumes else 0, near, self.seq, size,
+                                     self.game_path.encode()[:255]))
+
+    def wait(self, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            state = self.status(1)
+            if state['uploaded'] == self.seq:
+                return state
+            time.sleep(0.02)
+        return None
+
+    def stop(self):
+        try:
+            self.status(0)
+        except OSError:
+            pass
 
 
 def wants_game_fog(obj):
@@ -2219,6 +2293,8 @@ class Link:
         self.light_count = 0
         self.fogs = {}  # empty name -> GameFog
         self.fog_count = 0
+        self.volume_channel = None  # VolumeChannel once a volume is in the game
+        self.volume_key = None  # what the last volume file was made from
         self.prop_count = 0
         self.declined = set()  # rigs the user took out of the game, or that failed to spawn
         # During an F12 / animation render: names of the objects it shows. The rest stay in the game for the
@@ -2780,6 +2856,10 @@ class Link:
             self.remove_light(light)
         for fog in list(self.fogs.values()):
             self.remove_fog(fog)
+        if self.volume_channel is not None:
+            self.volume_channel.stop()
+            self.volume_channel = None
+            self.volume_key = None
         for effect in list(self.effects.values()):
             self.remove_effect(effect)
         # Called on the way out, when no frame timer may tick a paused game any more: give it the ticks here.
@@ -3211,6 +3291,59 @@ class Link:
                 self.declined.add(name)
                 self.error = f'{name}: {error}'
 
+    def _sync_volumes(self, depsgraph):
+        """Shown objects with Volume in Game go to the bridge's volume pass, baked and lit here whenever the frame,
+        they or the lights change. A render waits until the game has them."""
+        wanted = []
+        for inst in depsgraph.objects:
+            obj = inst.original
+            if wants_game_volume(obj) and shown(obj) and obj.name not in self.declined:
+                wanted.append(inst)
+        if not wanted and self.volume_key is None:
+            return
+        lights = tuple((inst.object.name, tuple(map(tuple, inst.matrix_world)), tuple(inst.object.data.color),
+                        inst.object.data.energy, inst.object.data.type, getattr(inst.object.data, 'spot_size', 0.0),
+                        inst.object.hide_render)
+                       for inst in depsgraph.object_instances if inst.object.type == 'LIGHT')
+        frame = depsgraph.scene.frame_current
+        key = (frame, self.near_z, lights, tuple(
+            (ev.name, tuple(map(tuple, ev.matrix_world)), ev.original.dlr_game_volume_resolution,
+             ev.original.dlr_game_volume_density, tuple(ev.original.dlr_game_volume_ambient),
+             getattr(ev.data, 'filepath', ''), ev.active_material.name if ev.active_material else '')
+            for ev in wanted))
+        if key == self.volume_key:
+            return
+        rendering = self.render_frame is not None
+        try:
+            if self.volume_channel is None:
+                self.volume_channel = VolumeChannel()
+            channel = self.volume_channel
+            if not rendering and not channel.taken() and time.time() - channel.sent_at < VOLUME_STALE:
+                return  # the bridge is still on the last file; the next tick tries again
+            if rendering and channel.seq and channel.wait(VOLUME_UPLOAD_WAIT) is None:
+                self.error = 'volumes: the game did not take the last volumes'
+            volumes = []
+            for ev in wanted:
+                obj = ev.original
+                try:
+                    volumes.append(gamevolume.bake(ev, depsgraph, frame, GAME_FROM_BLENDER,
+                                                   obj.dlr_game_volume_resolution, obj.dlr_game_volume_density,
+                                                   obj.dlr_game_volume_ambient))
+                except gamevolume.VolumeError as error:
+                    self.error = f'{obj.name}: {error}'
+            state = channel.send(volumes, self.near_z or NEAR_Z)
+            if not wanted:
+                channel.stop()
+                key = None
+            elif rendering and channel.wait(VOLUME_UPLOAD_WAIT) is None:
+                self.error = 'volumes: the game did not take the volumes in time'
+            elif state['failed'] or state['message']:
+                self.error = f'volumes: {state["message"] or "the bridge refused"}'
+        except OSError as error:
+            self.error = f'volumes: {error}'
+            return
+        self.volume_key = key
+
     def _spawn_fog(self, obj_name, spec):
         origin, angles, keys = spec
         self.fog_count += 1
@@ -3521,6 +3654,7 @@ class Link:
         self._sync_props(depsgraph)
         self._sync_lights(depsgraph)
         self._sync_fogs(depsgraph)
+        self._sync_volumes(depsgraph)
         self._sync_effects(depsgraph)
         if self.puppets or self.props or self.lights or self.effects:
             self.send_poses(depsgraph)
@@ -3675,6 +3809,7 @@ class Link:
         arrived = True
         self._send_lights(depsgraph)
         self._sync_fogs(depsgraph)
+        self._sync_volumes(depsgraph)
         self._send_effects(depsgraph)
         for puppet in list(self.puppets.values()):
             arm = bpy.data.objects.get(puppet.arm_name)
@@ -6820,6 +6955,13 @@ def _object_toggles(context, col):
         if getattr(obj, LIGHT_KEY):
             col.prop(obj, LIGHT_FOG_KEY)
         return
+    if gamevolume.is_volume_source(obj):
+        col.prop(obj, VOLUME_KEY)
+        if getattr(obj, VOLUME_KEY):
+            col.prop(obj, 'dlr_game_volume_density')
+            col.prop(obj, 'dlr_game_volume_resolution')
+            col.prop(obj, 'dlr_game_volume_ambient')
+        return
     if obj is not None and obj.type in MESH_TYPES:
         if 'dl_effect' in obj:
             return
@@ -7033,6 +7175,21 @@ def register():
         name='Edge Falloff', min=0.0, soft_max=8.0, default=1.0, update=lambda obj, _context: obj.update_tag(),
         description='How the fog thins towards the edges of its box: 0 even to the edges, higher fades from further '
                     'in')
+    bpy.types.Object.dlr_game_volume = bpy.props.BoolProperty(
+        name='Volume in Game', update=lambda obj, _context: obj.update_tag(),
+        description='The game draws this smoke domain or VDB volume, lit by the scene\'s lights, in front of and '
+                    'behind its own scene. Bake smoke first')
+    bpy.types.Object.dlr_game_volume_density = bpy.props.FloatProperty(
+        name='Density', min=0.0, soft_max=10.0, default=1.0, update=lambda obj, _context: obj.update_tag(),
+        description='Multiplies the material\'s Principled Volume density for the game')
+    bpy.types.Object.dlr_game_volume_resolution = bpy.props.IntProperty(
+        name='Resolution', min=16, max=256, default=128, update=lambda obj, _context: obj.update_tag(),
+        description='Voxels along the longest side sent to the game. Higher is sharper and slower to update')
+    bpy.types.Object.dlr_game_volume_ambient = bpy.props.FloatVectorProperty(
+        name='Ambient', subtype='COLOR', size=3, min=0.0, soft_max=1.0, default=(0.02, 0.02, 0.02),
+        update=lambda obj, _context: obj.update_tag(),
+        description='Light reaching the volume from everywhere, on top of the scene\'s lights (the game\'s '
+                    'bounce light isn\'t in it)')
     bpy.types.Object.dlr_game_light_fog = bpy.props.FloatProperty(
         name='Light Fog', min=0.0, soft_max=8.0, default=0.0, update=lambda obj, _context: obj.update_tag(),
         description='How strongly this light lights the game\'s volumetric fog, for visible beams (0: not at all). '
@@ -7218,6 +7375,10 @@ def unregister():
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light_fog
+    del bpy.types.Object.dlr_game_volume_ambient
+    del bpy.types.Object.dlr_game_volume_resolution
+    del bpy.types.Object.dlr_game_volume_density
+    del bpy.types.Object.dlr_game_volume
     del bpy.types.Object.dlr_game_fog_falloff
     del bpy.types.Object.dlr_game_fog_strength
     del bpy.types.Object.dlr_game_fog
