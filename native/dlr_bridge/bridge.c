@@ -1692,9 +1692,9 @@ static u8 *gDecalBranch;
 static int gDecalSkipped;
 
 static void find_decal_branch(void) {
-    u8 *match = (u8 *)SIGNATURE(gClient, DECAL_SHADOWS);
-    if (match && match[11] == 0x74)  // je, after cmp byte [rbp+0xa0], 0 (7 bytes) and a 4-byte mov
-        gDecalBranch = match + 11;
+    u8 *branch = (u8 *)SIGNATURE(gClient, DECAL_SHADOWS);
+    if (branch && branch[0] == 0x74 && branch[-3] == 0x45 && branch[-2] == 0x84 && branch[-1] == 0xff)  // test r15b
+        gDecalBranch = branch;
     else
         log_line("decal shadow switch not found: spawned lights cast no shadows in match maps");
 }
