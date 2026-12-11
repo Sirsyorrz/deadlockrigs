@@ -836,6 +836,8 @@ def main():
         floor = spec.get('bag_floor')
         floor = None if floor is None else float(arrays['bone_head'][2]) + floor / 1000
         arrays, h, n_head, cut, split, bag_mesh = open_mouth(arrays, floor, spec.get('bag_wrap', False))
+        if split is not None:
+            rest0 = np.concatenate([rest0, rest0[split['src']]])
     else:
         h = fg.from_arrays(arrays)
     face = Face(h, spec, arrays, painted)
