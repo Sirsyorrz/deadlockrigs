@@ -864,16 +864,22 @@ if WEAPON_HOLD:
     new_bone('MCH-weapon_space', None, None, None, copy=WEAPON_HOLD[0])
 # A held bone hangs off root_motion and so does what holds it, so a Child Of on the bone itself took a root move twice
 # (the weapon flew off when the root was posed). It hangs off MCH-hold_<bone> instead: unparented with its parent's
-# rest, so the clips' keys mean the same, copying the parent with the hold off and riding the hold target with it on
+# rest, so the clips' keys mean the same, copying the parent with the hold off and riding the hold target with it on.
+# The held bone itself keeps the game's parent, so a baked export (FBX, DMX) writes keys the game reads the same way
+# (Ultik's Apollo mod: under MCH-hold the rapier came out at the feet). MCH-frame_<bone> is where the bone would be
+# under MCH-hold, MCH-local_<bone> the same seen from the game parent, and the bone puts that in front of its own
+# keys (hold_con)
 FOLLOWS = [p for p in PROPS if 'follow' in p and p['bone'] in PROP_POSE]
 HOLD_PARENTS = {}
 for held_bone in ['weaponPivot'] * bool(WEAPON_HOLD) + [p['bone'] for p in FOLLOWS]:
     up = eb[held_bone].parent
     if up:
-        eb[held_bone].use_connect = False
-        eb[held_bone].parent = new_bone(f'MCH-hold_{held_bone}', None, None, None, copy=up.name)
+        new_bone(f'MCH-hold_{held_bone}', None, None, None, copy=up.name)
+        new_bone(f'MCH-frame_{held_bone}', None, None, f'MCH-hold_{held_bone}', copy=held_bone)
+        new_bone(f'MCH-local_{held_bone}', None, None, up.name, copy=held_bone)
         HOLD_PARENTS[held_bone] = up.name
         hpos[f'MCH-hold_{held_bone}'] = hpos[up.name].copy()
+        hpos[f'MCH-frame_{held_bone}'] = hpos[f'MCH-local_{held_bone}'] = hpos[held_bone].copy()
 
 # Twist bones, as the game's AnimConstraintTiltTwist: (twist bone, weight, bone whose twist is read,
 # frame bone, limb start, limb end). TW-ref rides the frame bone along the limb, TW-src the source bone
@@ -1950,6 +1956,16 @@ def hold_con(bone, name, target, inverse, prop):
     off.target = arm
     off.subtarget = HOLD_PARENTS[bone]
     expr_driver(off, 'influence', None, '1 - h', props=[('h', f'["{prop}"]')])
+    local = arm.pose.bones[f'MCH-local_{bone}'].constraints.new('COPY_TRANSFORMS')
+    local.name = name
+    local.target, local.subtarget = arm, f'MCH-frame_{bone}'
+    # in local space a Copy Transforms takes the target's matrix as is (no conversion between the two bones), so the
+    # target is MCH-local, which has the bone's own parent and rest: the bone's world is MCH-frame's @ its keys
+    own = arm.pose.bones[bone].constraints.new('COPY_TRANSFORMS')
+    own.name = name
+    own.target, own.subtarget = arm, f'MCH-local_{bone}'
+    own.target_space = own.owner_space = 'LOCAL'
+    own.mix_mode = 'BEFORE_FULL'
 
 
 for prop in PROPS:
