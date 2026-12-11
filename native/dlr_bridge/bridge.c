@@ -2027,6 +2027,8 @@ static struct Command main_command(void) {
 
 #include "twoview.c"
 
+static void vol_camera(uptr view);  // volume.c
+
 static void __fastcall setup_hook(void *self, uptr opaque) {
     uptr caller = (uptr)__builtin_return_address(0);
     gOriginal(self, opaque);
@@ -2057,8 +2059,10 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     struct Command c = main_command();
     i64 now;
     QueryPerformanceCounter(&now);
-    if (!(c.flags & FLAG_OVERRIDE) || now - gLastPacket > RELEASE_AFTER * gFrequency)
+    if (!(c.flags & FLAG_OVERRIDE) || now - gLastPacket > RELEASE_AFTER * gFrequency) {
+        vol_camera(view);
         return;
+    }
     apply(view, c.origin, c.angles);
     if (c.fov > 1.0f && c.fov < 179.0f)
         *(float *)(view + VIEW_FOV) = c.fov;
@@ -2067,6 +2071,7 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     if (gSceneViewOriginal)
         mark_view(view, c.seq);
     gStatus.applied_seq = c.seq;
+    vol_camera(view);
 }
 
 static int install_hook(void) {
@@ -2265,20 +2270,33 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gDepthStatus, sizeof(gDepthStatus), 0, &from, from_len);
             continue;
         }
-        if ((n == 8 || n == 40) && bytes_equal(packet, (const u8 *)"DLRX", 4)) {
-            // mode u32 (volume.c VOL_*, 0 off) [, params f32[8]] -> "DLRX", mode, draws, frames drawn, failed,
-            // message[64]
-            if (n == 40)
-                memcpy(gVol.params, packet + 8, sizeof(gVol.params));
+        if ((n == 8 || n == 280) && bytes_equal(packet, (const u8 *)"DLRX", 4)) {
+            // mode u32 (volume.c VOL_*, 0 off) [, near f32, seq u32 (a new value = upload the file again), file
+            // size u64, volume file path (Windows path, UTF-8)[256]] -> "DLRX", mode, uploaded seq, volumes, frames
+            // drawn, failed, message[64]
+            if (n == 280) {
+                WCHAR path[290];
+                packet[279] = 0;
+                if (MultiByteToWideChar(65001, 0, (const char *)packet + 24, -1, path, 290) > 0) {
+                    while (__atomic_exchange_n(&gVol.path_lock, 1, __ATOMIC_ACQUIRE))
+                        ;
+                    memcpy(gVol.path, path, sizeof(path));
+                    gVol.file_size = *(const u64 *)(packet + 16);
+                    __atomic_store_n(&gVol.path_lock, 0, __ATOMIC_RELEASE);
+                    gVol.near_z = *(const float *)(packet + 8);
+                    __atomic_store_n(&gVol.want_seq, *(const u32 *)(packet + 12), __ATOMIC_RELEASE);
+                }
+            }
             u32 mode = *(const u32 *)(packet + 4);
             if (mode == VOL_PROBE && gVol.mode != VOL_PROBE)
                 gVol.probe = 0;
             gVol.mode = mode;
             struct {
                 char magic[4];
-                u32 mode, drawn, frames, failed;
+                u32 mode, uploaded, count, frames, failed;
                 char message[64];
-            } reply = {{'D', 'L', 'R', 'X'}, gVol.mode, gVol.drawn, gVol.frames_drawn, gVol.failed, {0}};
+            } reply = {{'D', 'L', 'R', 'X'}, gVol.mode, gVol.uploaded_seq, gVol.count, gVol.frames_drawn, gVol.failed,
+                       {0}};
             memcpy(reply.message, gVol.message, sizeof(reply.message));
             sendto(s, (const char *)&reply, sizeof(reply), 0, &from, from_len);
             continue;
