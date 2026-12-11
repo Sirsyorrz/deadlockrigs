@@ -340,22 +340,31 @@ class Session:
         only (smaller ones would be upscaled into it: 4x the pixels to copy for nothing). Render scale 1: below it
         the game draws into a corner of its depth buffer and upscales only the colour, so the depth the DOF, Mist and
         Cryptomatte read no longer lines up with the frame. Upscaling off: Windows DLSS kept writing at the window's
-        size after a render size change (spenzo 2026-12-09, 8K frame with the picture in its top-left quarter)."""
+        size after a render size change (spenzo 2026-12-09, 8K frame with the picture in its top-left quarter).
+        Shader detail High (game 6905, FP 2026-12-11): only read from video.txt, there is no console cvar, and a
+        video.txt from before 6905 has no line for it, so it is added."""
         w, h = self.size
         want = {'setting.fullscreen': '0', 'setting.coop_fullscreen': '1' if self.borderless else '0',
                 'setting.defaultres': str(w),
                 'setting.defaultresheight': str(h),
                 'setting.mat_viewportscale': '1',
                 'setting.r_citadel_upscaling': '0'}
+        added = {'setting.r_citadel_shader_quality': '2'}
+        want.update(added)
         for path in self._user_cfgs():
             if os.path.basename(path) != 'video.txt':
                 continue
             lines = open(path, encoding='utf-8', errors='replace').read().splitlines(keepends=True)
+            missing = dict(added)
             for i, line in enumerate(lines):
                 parts = line.split('"')
                 if len(parts) >= 5 and parts[1] in want:
                     parts[3] = want[parts[1]]
                     lines[i] = '"'.join(parts)
+                    missing.pop(parts[1], None)
+            close = max((i for i, line in enumerate(lines) if line.strip() == '}'), default=None)
+            if close is not None:
+                lines[close:close] = [f'\t"{k}"\t\t"{v}"\n' for k, v in missing.items()]
             with open(path, 'w', encoding='utf-8') as f:
                 f.writelines(lines)
 
