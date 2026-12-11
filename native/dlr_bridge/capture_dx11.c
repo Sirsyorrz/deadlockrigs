@@ -43,6 +43,9 @@ static const GUID kIID_IDXGISwapChain1 = {0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3
 #define CONTEXT_COPY_RESOURCE 47
 #define CONTEXT_UPDATE_SUBRESOURCE 48
 #define CONTEXT_CLEAR_RENDER_TARGET_VIEW 50
+#define CONTEXT_PS_SET_SHADER_RESOURCES 8
+#define CONTEXT_CS_SET_SHADER_RESOURCES 67
+#define CONTEXT_OM_SET_RENDER_TARGETS 33
 #define CONTEXT_OM_GET_RENDER_TARGETS 89
 #define DEVICE_CREATE_DEFERRED_CONTEXT 27
 #define VIEW_GET_RESOURCE 7
@@ -348,6 +351,7 @@ static void dx_capture_b(void *swapchain) {
 static void dx_verts_present(void *swapchain);
 static void dx_depth_present(void);
 static void dx_keep_routed(void);
+static void vol_present(void);
 
 static void dx_present_common(void *swapchain, u32 flags) {
     if (gDx.inside)
@@ -358,6 +362,7 @@ static void dx_present_common(void *swapchain, u32 flags) {
         return;
     }
     count_present();
+    vol_present();
     res_present(swapchain);
     dx_keep_routed();
     if ((gDepth.state == 1 || gDepth.state == 2 || gDepth.request != gDepth.done) &&
@@ -974,7 +979,7 @@ static void dx_log_counts(const char *a, u32 x, const char *b, u32 y, const char
 struct DxContextClass {
     void **vtable;
     void **live;
-    void *copy_region, *copy, *clear_rtv;
+    void *copy_region, *copy, *clear_rtv, *ps_srv, *cs_srv, *om_targets;
 };
 
 static struct {
@@ -1005,7 +1010,20 @@ static void *dx_context_original(void *context, u32 slot) {
     const struct DxContextClass *c = dx_class(context);
     if (c->live)
         return __atomic_load_n(&c->live[slot], __ATOMIC_ACQUIRE);
-    return slot == CONTEXT_COPY_RESOURCE ? c->copy : slot == CONTEXT_COPY_SUBRESOURCE_REGION ? c->copy_region : c->clear_rtv;
+    switch (slot) {
+    case CONTEXT_COPY_RESOURCE:
+        return c->copy;
+    case CONTEXT_COPY_SUBRESOURCE_REGION:
+        return c->copy_region;
+    case CONTEXT_PS_SET_SHADER_RESOURCES:
+        return c->ps_srv;
+    case CONTEXT_CS_SET_SHADER_RESOURCES:
+        return c->cs_srv;
+    case CONTEXT_OM_SET_RENDER_TARGETS:
+        return c->om_targets;
+    default:
+        return c->clear_rtv;
+    }
 }
 
 static int dx_texture(void *resource, struct TextureDesc *desc) {
@@ -1071,6 +1089,30 @@ static void dx_depth_copied(void *context, void *source) {
     ((DxCopy)dx_context_original(context, CONTEXT_COPY_RESOURCE))(context, gDxD.staging, source);
 }
 
+static void vol_depth_copied(void *context, void *source);
+static void vol_scene_read(void *context, u32 stage, u32 count, void *const *views);
+
+typedef void(__stdcall *DxSetResources)(void *, u32, u32, void *const *);
+
+static void __stdcall dx_ps_srv_hook(void *context, u32 start, u32 count, void *const *views) {
+    vol_scene_read(context, 0, count, views);
+    ((DxSetResources)dx_context_original(context, CONTEXT_PS_SET_SHADER_RESOURCES))(context, start, count, views);
+}
+
+static void vol_targets(u32 count, void *const *views, void *depth);
+
+static void __stdcall dx_om_targets_hook(void *context, u32 count, void *const *views, void *depth) {
+    vol_targets(count, views, depth);
+    ((void(__stdcall *)(void *, u32, void *const *, void *))dx_context_original(context, CONTEXT_OM_SET_RENDER_TARGETS))(
+        context, count, views, depth);
+}
+
+static void __stdcall dx_cs_srv_hook(void *context, u32 start, u32 count, void *const *views) {
+    vol_scene_read(context, 1, count, views);
+    ((DxSetResources)dx_context_original(context, CONTEXT_CS_SET_SHADER_RESOURCES))(context, start, count, views);
+}
+static void vol_scene_clear(void *context, void *view);
+
 static void __stdcall dx_copy_region_hook(void *context, void *target, u32 sub, u32 x, u32 y, u32 z, void *source,
                                           u32 source_sub, const struct Box *box) {
     gDxD.hook_calls++;
@@ -1078,6 +1120,7 @@ static void __stdcall dx_copy_region_hook(void *context, void *target, u32 sub, 
                                                                                  source, source_sub, box);
     if (gDepth.state == 1 || gDepth.state == 2)
         dx_depth_copied(context, source);
+    vol_depth_copied(context, source);
 }
 
 static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
@@ -1085,6 +1128,7 @@ static void __stdcall dx_copy_hook(void *context, void *target, void *source) {
     ((DxCopy)dx_context_original(context, CONTEXT_COPY_RESOURCE))(context, target, source);
     if ((gDepth.state == 1 || gDepth.state == 2) && target != gDxD.staging)
         dx_depth_copied(context, source);
+    vol_depth_copied(context, source);
 }
 
 static void dx_hdr_keep(void *resource);
@@ -1265,6 +1309,7 @@ static void __stdcall dx_clear_rtv_hook(void *context, void *view, const float *
         if (scene)
             dx_hdr_keep(scene);
     }
+    vol_scene_clear(context, view);
     ((DxClearView)dx_context_original(context, CONTEXT_CLEAR_RENDER_TARGET_VIEW))(context, view, color);
 }
 
@@ -1302,11 +1347,17 @@ static int dx_hook_context_class(void **vtable) {
     entry->copy_region = vtable[CONTEXT_COPY_SUBRESOURCE_REGION];
     entry->copy = vtable[CONTEXT_COPY_RESOURCE];
     entry->clear_rtv = vtable[CONTEXT_CLEAR_RENDER_TARGET_VIEW];
+    entry->ps_srv = vtable[CONTEXT_PS_SET_SHADER_RESOURCES];
+    entry->cs_srv = vtable[CONTEXT_CS_SET_SHADER_RESOURCES];
+    entry->om_targets = vtable[CONTEXT_OM_SET_RENDER_TARGETS];
     __atomic_store_n(&gDxD.count, count + 1, __ATOMIC_RELEASE);
     void *unused;
     int ok = swap_vtable_entry(&vtable[CONTEXT_COPY_SUBRESOURCE_REGION], (void *)dx_copy_region_hook, &unused);
     ok &= swap_vtable_entry(&vtable[CONTEXT_COPY_RESOURCE], (void *)dx_copy_hook, &unused);
     ok &= swap_vtable_entry(&vtable[CONTEXT_CLEAR_RENDER_TARGET_VIEW], (void *)dx_clear_rtv_hook, &unused);
+    ok &= swap_vtable_entry(&vtable[CONTEXT_PS_SET_SHADER_RESOURCES], (void *)dx_ps_srv_hook, &unused);
+    ok &= swap_vtable_entry(&vtable[CONTEXT_CS_SET_SHADER_RESOURCES], (void *)dx_cs_srv_hook, &unused);
+    ok &= swap_vtable_entry(&vtable[CONTEXT_OM_SET_RENDER_TARGETS], (void *)dx_om_targets_hook, &unused);
     return ok ? 1 : -1;
 }
 
@@ -1351,6 +1402,9 @@ static int dx_reroute(void *context) {
         table[CONTEXT_COPY_SUBRESOURCE_REGION] = (void *)dx_copy_region_hook;
         table[CONTEXT_COPY_RESOURCE] = (void *)dx_copy_hook;
         table[CONTEXT_CLEAR_RENDER_TARGET_VIEW] = (void *)dx_clear_rtv_hook;
+        table[CONTEXT_PS_SET_SHADER_RESOURCES] = (void *)dx_ps_srv_hook;
+        table[CONTEXT_CS_SET_SHADER_RESOURCES] = (void *)dx_cs_srv_hook;
+        table[CONTEXT_OM_SET_RENDER_TARGETS] = (void *)dx_om_targets_hook;
         FlushInstructionCache(GetCurrentProcess(), page, size);
         struct DxContextClass *entry = &gDxD.classes[count];
         entry->vtable = table;
@@ -1394,3 +1448,5 @@ static void dx_hook_scene(void *device, void *immediate, int probe) {
     dx_log_counts("capture: the game's immediate context rerouted ", (u32)a, ", own deferred class ", (u32)b,
                   ", classes ", gDxD.count);
 }
+
+#include "volume.c"

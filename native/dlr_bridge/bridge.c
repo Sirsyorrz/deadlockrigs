@@ -2265,6 +2265,24 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gDepthStatus, sizeof(gDepthStatus), 0, &from, from_len);
             continue;
         }
+        if ((n == 8 || n == 40) && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
+            // mode u32 (volume.c VOL_*, 0 off) [, params f32[8]] -> "DLRV", mode, draws, frames drawn, failed,
+            // message[64]
+            if (n == 40)
+                memcpy(gVol.params, packet + 8, sizeof(gVol.params));
+            u32 mode = *(const u32 *)(packet + 4);
+            if (mode == VOL_PROBE && gVol.mode != VOL_PROBE)
+                gVol.probe = 0;
+            gVol.mode = mode;
+            struct {
+                char magic[4];
+                u32 mode, drawn, frames, failed;
+                char message[64];
+            } reply = {{'D', 'L', 'R', 'V'}, gVol.mode, gVol.drawn, gVol.frames_drawn, gVol.failed, {0}};
+            memcpy(reply.message, gVol.message, sizeof(reply.message));
+            sendto(s, (const char *)&reply, sizeof(reply), 0, &from, from_len);
+            continue;
+        }
         if (n == 264 && bytes_equal(packet, (const u8 *)"DLRJ", 4)) {
             // request u32 (a new value = load once), resource path[256] -> gJit after the main thread ran it
             u32 request = *(const u32 *)(packet + 4);
