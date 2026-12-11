@@ -1383,6 +1383,12 @@ VOLUME_STALE = 1.0
 FOG_SETTLE = 0.3
 
 
+def _bake_state(obj):
+    """Changes when a smoke domain is baked or freed, so a bake at the same frame is read again."""
+    ds = gamevolume.gas_domain(obj)
+    return None if ds is None else (ds.has_cache_baked_data, ds.cache_frame_pause_data, ds.cache_directory)
+
+
 def wants_game_volume(obj):
     return getattr(obj, VOLUME_KEY, False) and gamevolume.is_volume_source(obj)
 
@@ -3309,7 +3315,8 @@ class Link:
         key = (frame, self.near_z, lights, tuple(
             (ev.name, tuple(map(tuple, ev.matrix_world)), ev.original.dlr_game_volume_resolution,
              ev.original.dlr_game_volume_density, tuple(ev.original.dlr_game_volume_ambient),
-             getattr(ev.data, 'filepath', ''), ev.active_material.name if ev.active_material else '')
+             getattr(ev.data, 'filepath', ''), ev.active_material.name if ev.active_material else '',
+             _bake_state(ev.original))
             for ev in wanted))
         if key == self.volume_key:
             return
