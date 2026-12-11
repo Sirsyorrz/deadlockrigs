@@ -2265,8 +2265,8 @@ static DWORD WINAPI net_thread(void *arg) {
             sendto(s, (const char *)&gDepthStatus, sizeof(gDepthStatus), 0, &from, from_len);
             continue;
         }
-        if ((n == 8 || n == 40) && bytes_equal(packet, (const u8 *)"DLRV", 4)) {
-            // mode u32 (volume.c VOL_*, 0 off) [, params f32[8]] -> "DLRV", mode, draws, frames drawn, failed,
+        if ((n == 8 || n == 40) && bytes_equal(packet, (const u8 *)"DLRX", 4)) {
+            // mode u32 (volume.c VOL_*, 0 off) [, params f32[8]] -> "DLRX", mode, draws, frames drawn, failed,
             // message[64]
             if (n == 40)
                 memcpy(gVol.params, packet + 8, sizeof(gVol.params));
@@ -2278,7 +2278,7 @@ static DWORD WINAPI net_thread(void *arg) {
                 char magic[4];
                 u32 mode, drawn, frames, failed;
                 char message[64];
-            } reply = {{'D', 'L', 'R', 'V'}, gVol.mode, gVol.drawn, gVol.frames_drawn, gVol.failed, {0}};
+            } reply = {{'D', 'L', 'R', 'X'}, gVol.mode, gVol.drawn, gVol.frames_drawn, gVol.failed, {0}};
             memcpy(reply.message, gVol.message, sizeof(reply.message));
             sendto(s, (const char *)&reply, sizeof(reply), 0, &from, from_len);
             continue;
