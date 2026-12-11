@@ -529,14 +529,26 @@ class DLRIG_OT_reset_pose(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def held_pose(ob):
+    """The rig's default hold ({bone: loc, quat, scale}). With the weapon hidden the grip hand's IK, elbow pole and
+    fingers leave it: an empty hand held up in the aim hold read as a broken reset (Silver's, hold_arm)."""
+    hold = ob.get('prop_pose', {})
+    if part_shown(ob, 'weapon'):
+        return hold
+    return {b: v for b, v in hold.items() if not b.startswith(('IK_hand_', 'pole_elbow_')) and 'finger_' not in b}
+
+
 def reset_bones(ob, bones):
     """Back to the rest pose, except held props, which go back to their default hold (at rest they sit at the origin)."""
-    hold = ob.get('prop_pose', {})
+    hold = held_pose(ob)
+    # a weapon hidden by its bones' scale stays hidden, or it would come back on the hand held_pose just let go
+    hidden = set() if part_shown(ob, 'weapon') else set(ob.get('part_bones', {}).get('weapon', []))
     for b in bones:
         b.location = (0, 0, 0)
         b.rotation_quaternion = (1, 0, 0, 0)
         b.rotation_euler = (0, 0, 0)
-        b.scale = (1, 1, 1)
+        if b.name not in hidden:
+            b.scale = (1, 1, 1)
         if b.name in hold:
             v = list(hold[b.name])
             b.location, b.rotation_quaternion, b.scale = v[0:3], v[3:7], v[7:10]
@@ -1169,7 +1181,7 @@ def rest_value(ob, path, index):
     if not path.startswith('pose.bones["'):
         return None
     bone, prop = path.split('"')[1], path.rsplit('.', 1)[1]
-    hold = ob.get('prop_pose', {})
+    hold = held_pose(ob)
     if bone in hold:
         v = list(hold[bone])
         held = {'location': v[0:3], 'rotation_quaternion': v[3:7], 'scale': v[7:10]}
