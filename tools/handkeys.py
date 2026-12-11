@@ -852,6 +852,10 @@ def main():
         if os.path.exists(os.path.join(hero.data, f)):
             os.remove(os.path.join(hero.data, f))
     rest = face.rest[h.weld][:n_head] + rest0
+    if split is not None:
+        # build.py moves the rest before it splits the lips, so the copies take their source's move
+        assert np.allclose(rest[len(co0):], rest[split['src']], atol=1e-7)
+        rest = rest[:len(co0)]
     if rest.any():
         np.save(os.path.join(hero.data, 'keys_rest.npy'), rest.astype(np.float32))
     if 'tongue_piece' in spec:
