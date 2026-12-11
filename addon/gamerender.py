@@ -4859,6 +4859,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                 continue
             if _is_map_object(obj.original) or obj.original.get(collision.KEY):
                 continue  # the game draws the map; its collision is only there for Blender's clicks and snapping
+            if gamevolume.gas_domain(obj) is not None:
+                continue  # drawn by the game as a volume (Volume in Game) or not at all, never as its box
             # The game draws posed rigs and game models itself.
             owner = puppet_armature(obj.original)
             if (owner is not None and owner.name in puppets) or obj.original.name in puppets:
