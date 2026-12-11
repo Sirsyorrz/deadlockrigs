@@ -52,6 +52,7 @@ IMPORT BOOL WINAPI QueryPerformanceFrequency(i64 *);
 IMPORT BOOL WINAPI ReadProcessMemory(HANDLE, const void *, void *, u64, u64 *);
 IMPORT int WINAPI MultiByteToWideChar(u32, DWORD, const char *, int, WCHAR *, int);
 IMPORT HANDLE WINAPI CreateFileMappingW(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *);
+IMPORT BOOL WINAPI GetFileSizeEx(HANDLE, i64 *);
 IMPORT void *WINAPI MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, u64);
 
 typedef u64 SOCKET;

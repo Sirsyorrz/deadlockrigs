@@ -28,3 +28,4 @@ MultiByteToWideChar
 GetCurrentThreadId
 RtlCaptureStackBackTrace
 AddVectoredExceptionHandler
+GetFileSizeEx

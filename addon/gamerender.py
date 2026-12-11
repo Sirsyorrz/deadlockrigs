@@ -1409,7 +1409,6 @@ class VolumeChannel:
         self.addr = ('127.0.0.1', port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.path = volumes_path(port)
-        self.game_path = self.path if sys.platform == 'win32' else 'Z:' + self.path.replace('/', '\\')
         self.seq = 0
         self.sent_at = 0.0
 
@@ -1434,11 +1433,13 @@ class VolumeChannel:
         return self.seq == 0 or self.status(1)['uploaded'] == self.seq
 
     def send(self, volumes, near):
-        size = gamevolume.write(self.path, volumes)
-        self.seq = self.seq % 0xfffffff + 1
+        seq = self.seq % 0xfffffff + 1
+        path, size = gamevolume.write(self.path, volumes, seq)
+        self.seq = seq
         self.sent_at = time.time()
-        return self._ask(struct.pack('<4sIfIQ256s', b'DLRX', 1 if volumes else 0, near, self.seq, size,
-                                     self.game_path.encode()[:255]))
+        game_path = path if sys.platform == 'win32' else 'Z:' + path.replace('/', '\\')
+        return self._ask(struct.pack('<4sIfIQ256s', b'DLRX', 1 if volumes else 0, near, seq, size,
+                                     game_path.encode()[:255]))
 
     def wait(self, timeout):
         end = time.time() + timeout

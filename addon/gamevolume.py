@@ -308,8 +308,10 @@ def bake(obj, depsgraph, frame, game_from_blender, resolution=128, density_scale
     return texels, rows, 0.5 / max(nx, ny, nz)
 
 
-def write(path, volumes):
-    """volumes: [(texels, box rows 3x4, step)] -> file size."""
+def write(base, volumes, seq):
+    """volumes: [(texels, box rows 3x4, step)] -> (the file written, its size). Each seq gets a fresh file under one
+    of two names, never the one last sent: the bridge may still be reading that one (renamed over, an open mapping
+    keeps the old file)."""
     offset = HEADER.size + MAX_VOLUMES * RECORD.size
     head = bytearray(offset)
     HEADER.pack_into(head, 0, b'DLVX', VERSION, len(volumes), 0)
@@ -321,8 +323,11 @@ def write(path, volumes):
                          MAX_STEPS, 0, 0)
         blobs.append(blob)
         offset += len(blob)
-    with open(path, 'wb') as f:
+    path = f'{base}-{seq % 2}'
+    temporary = f'{base}-new'
+    with open(temporary, 'wb') as f:
         f.write(head)
         for b in blobs:
             f.write(b)
-    return offset
+    os.replace(temporary, path)
+    return path, offset

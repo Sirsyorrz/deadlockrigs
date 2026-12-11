@@ -333,19 +333,25 @@ static void vol_release_slot(u32 i) {
 }
 
 // Render thread: the add-on's file into 3D textures. UpdateSubresource copies the texels at the call, so the file
-// is unmapped right after; the add-on waits for uploaded_seq before it writes the file again.
-static void vol_upload(void *context, void *device, u32 seq) {
+// is unmapped right after. The caller reports the seq taken only after this returns: the add-on writes its next
+// file once it is (a file cut short under the copy faulted it: user's animation render 2026-12-11), and it writes
+// each file anew under one of two names, never into the one last sent.
+static void vol_upload(void *context, void *device) {
     WCHAR path[290];
     while (__atomic_exchange_n(&gVol.path_lock, 1, __ATOMIC_ACQUIRE))
         ;
     memcpy(path, gVol.path, sizeof(path));
     u64 size = gVol.file_size;
     __atomic_store_n(&gVol.path_lock, 0, __ATOMIC_RELEASE);
-    gVol.uploaded_seq = seq;  // a bad file isn't retried until the add-on writes a new one
     gVol.count = 0;
     HANDLE file = CreateFileW(path, 0x80000000, 7, 0, 3, 0x80, 0);  // GENERIC_READ, OPEN_EXISTING
     if (file == (HANDLE)-1)
         return vol_message("volume: could not open the volume file");
+    i64 on_disk = 0;
+    if (!GetFileSizeEx(file, &on_disk) || (u64)on_disk < size) {
+        CloseHandle(file);
+        return vol_message("volume: the volume file is shorter than sent");
+    }
     HANDLE mapping = size ? CreateFileMappingW(file, 0, 2, (DWORD)(size >> 32), (DWORD)size, 0) : 0;
     const u8 *data = mapping ? MapViewOfFile(mapping, 4, 0, 0, size) : 0;
     if (!data) {
@@ -415,8 +421,10 @@ static void vol_draw(void *context) {
     ((void(__stdcall *)(void *, void **))VT(context, CONTEXT_GET_DEVICE))(context, &device);
     int ready = device && (gVol.state || vol_setup(device));
     u32 seq = gVol.want_seq;
-    if (ready && seq != gVol.uploaded_seq)
-        vol_upload(context, device, seq);
+    if (ready && seq != gVol.uploaded_seq) {
+        vol_upload(context, device);
+        __atomic_store_n(&gVol.uploaded_seq, seq, __ATOMIC_RELEASE);  // a bad file isn't retried: the add-on sends anew
+    }
     if (device)
         RELEASE(device);
     void *resource = 0;
