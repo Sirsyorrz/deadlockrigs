@@ -66,6 +66,13 @@ to a normal game launch.
   few seconds (Midtown about 10). **Remove Collision** takes it out. Prop collision is a few cm off the prop, and
   some small props have none.
 - **Fluids**: to make a rig push a fluid, give its meshes a Fluid modifier of type Effector before baking.
+- **Volume in Game** (smoke domains and OpenVDB volumes): the game draws the volume itself, in front of and behind
+  its own scene, under its bloom and colour. Bake the smoke first (cache type All, or play the timeline through a
+  Replay cache). The volume is lit by the scene's lights (including a built map's) with its own shadows, plus
+  **Ambient**; walls and props don't shadow it. **Density** scales the material's Principled Volume density and
+  **Resolution** is the voxel count along the longest side the game gets (higher is sharper and slower to update,
+  about a second per frame at 128). Adaptive domains aren't supported. Fire is a rough glow, not Blender's
+  blackbody. D3D11 sessions only.
 
 ## Rendering
 
