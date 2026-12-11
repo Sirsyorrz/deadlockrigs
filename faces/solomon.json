@@ -1,6 +1,6 @@
 {
  "open": true,
- "eyes": {"gaze": [0, -1, 0], "lid_axis": [1, 0, 0], "up": 12, "down": 14, "in": 18, "out": 18},
+ "eyes": {"gaze": [0, -1, 0], "lid_axis": [1, 0, 0], "up": 12, "down": 14, "in": 18, "out": 18, "rest_iris": {"L": [0.45, -0.89, 0.07], "R": [0.441, -0.895, 0.071]}},
  "regions": {
   "seam": {"not": {"ramp": [0.8, 0.97], "of": {"bone": "head"}}},
   "bag_up": {"bag": "upper"},
