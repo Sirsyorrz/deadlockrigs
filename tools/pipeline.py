@@ -553,6 +553,7 @@ class Builder:
         self.check_source(h)
         replaced = bool(self.from_mods) and mods.replaces_mesh(self.pak, h.model + '_c')
         os.environ['DLRIG_MESH_REPLACED'] = '1' if replaced else '0'
+        os.environ['DLRIG_FROM_MODS'] = '1' if self.from_mods else '0'
         if replaced:
             log('  the mod swaps the model: built without face keys')
             h = hero_mod.Hero(slug)

@@ -26,9 +26,10 @@ CONST_VALUE = {NULL: None, TRUE: True, FALSE: False, INT64_ZERO: 0, INT64_ONE: 1
                UINT32_ZERO: 0, UINT32_ONE: 1}
 
 
-def lz4_block(src, size):
-    """Decompress one raw LZ4 block (no frame header) of known output size."""
-    out = bytearray()
+def lz4_block(src, size, history=b''):
+    """Decompress one raw LZ4 block (no frame header) of known output size. history: the output before it, which a
+    chained block's matches may reach back into."""
+    out = bytearray(history)
     i, n = 0, len(src)
     while i < n:
         token = src[i]
@@ -62,8 +63,28 @@ def lz4_block(src, size):
         else:
             for k in range(length):
                 out.append(out[start + k])
-    if len(out) != size:
-        raise ValueError(f'lz4 block gave {len(out)} bytes, expected {size}')
+    if len(out) - len(history) != size:
+        raise ValueError(f'lz4 block gave {len(out) - len(history)} bytes, expected {size}')
+    return bytes(out[len(history):])
+
+
+LZ4_WINDOW = 65536
+
+
+def _lz4_blobs(sizes, data, blob_lens, frame):
+    """lz4 KV3's binary blobs: each split into frames of up to `frame` bytes (a frame never spans two blobs), chained
+    so a frame's matches reach into the ones before; sizes holds each frame's compressed length (uint16). After
+    ValveResourceFormat's BinaryKV3 (LZ4ChainDecoder)."""
+    out = bytearray()
+    pos = k = 0
+    for length in blob_lens:
+        end = len(out) + length
+        while len(out) < end:
+            n, = struct.unpack_from('<H', sizes, 2 * k)
+            k += 1
+            history = bytes(out[-LZ4_WINDOW:])
+            out += lz4_block(data[pos:pos + n], min(frame, end - len(out)), history)
+            pos += n
     return bytes(out)
 
 
@@ -174,7 +195,7 @@ def _split_lanes(buf, off, c1, c2, c4, c8):
     return b1, b2, b4, b8, off
 
 
-def _kv3_v4_buffers(data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes):
+def _kv3_v4_buffers(data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes, frame):
     """KV3 v4 keeps everything in one buffer (lanes, strings, types, blob lengths): (main lanes, strings, types,
     blob lengths, blobs). Layout after ValveResourceFormat's BinaryKV3.ReadBuffer."""
     pos = 72
@@ -182,8 +203,6 @@ def _kv3_v4_buffers(data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, n
         buf = data[pos:pos + unc_total]
         blobs = data[pos + unc_total:pos + unc_total + blob_bytes]
     elif comp == 1:
-        if nblobs:
-            raise ValueError('lz4 KV3 with binary blobs is not supported')
         buf, blobs = lz4_block(data[pos:pos + comp_total], unc_total), b''
     elif comp == 2:
         # buffer and blobs are two consecutive zstd frames, decompressed together
@@ -219,6 +238,8 @@ def _kv3_v4_buffers(data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, n
     off += nblobs * 4
     if struct.unpack_from('<I', buf, off)[0] != TRAILER:
         raise ValueError('KV3 trailer missing')
+    if nblobs and comp == 1:
+        blobs = _lz4_blobs(buf[off + 4:], data[pos + comp_total:], blob_lens, frame)
     return _Lanes(b1, b2, b4[4:], b8), strings, types, blob_lens, blobs
 
 
@@ -227,13 +248,13 @@ def kv3_decode(data):
     if magic not in (MAGIC4, MAGIC5):
         raise ValueError(f'not KV3 v4/v5: {magic:#x}')
     fmt = data[4:20]
-    (comp, dict_id, _frame, c1, c4, c8, ctypes, _cobj, _carr, unc_total, comp_total,
+    (comp, dict_id, frame, c1, c4, c8, ctypes, _cobj, _carr, unc_total, comp_total,
      nblobs, blob_bytes, c2, _blk_sizes) = struct.unpack_from('<IHHiiiiHHiiiiii', data, 20)
     if dict_id:
         raise ValueError('dictionary-compressed KV3 is not supported')
     if magic == MAGIC4:
         main, strings, types, blob_lens, blobs = _kv3_v4_buffers(
-            data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes)
+            data, comp, c1, c2, c4, c8, ctypes, unc_total, comp_total, nblobs, blob_bytes, frame)
         return _kv3_values(fmt, main, main, strings, types, blob_lens, blobs, None)
     (u1, k1, u2, k2, c1b, c2b, c4b, c8b, _nodes, cobjb, _carrb, _elems) = struct.unpack_from('<12i', data, 72)
     pos = 120
@@ -278,7 +299,7 @@ def kv3_decode(data):
         raise ValueError('KV3 trailer missing')
     blobs = b''
     if nblobs and comp == 1:
-        raise ValueError('lz4 KV3 with binary blobs is not supported')
+        blobs = _lz4_blobs(buf2[off + 4:], data[pos:], blob_lens, frame)
     elif nblobs:
         blobs = data[pos:] if comp == 0 else _zstd_decompress(data[pos:pos + comp_total - k1 - k2], blob_bytes)
     return _kv3_values(fmt, main, aux, strings, types, blob_lens, blobs, objlens)

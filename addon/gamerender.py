@@ -1571,6 +1571,15 @@ def _arm_model(arm):
     return next((h['model'] for h in heroes() if h['slug'] == slug), None)
 
 
+def _built_with_mods(arm):
+    """The rig was built from the hero's mods. Rigs from before dlr_mods: the hero's Include Mods setting now."""
+    if 'dlr_mods' in arm:
+        return bool(arm['dlr_mods'])
+    from . import hero_mods, mods_on
+    slug = arm.get('dlrig')
+    return not arm.get('dlr_model') and mods_on(slug, bpy.context) and bool(hero_mods(slug, bpy.context))
+
+
 def puppet_armature(obj):
     """The armature a selected object belongs to (itself, its Armature modifier's or its parent), or None."""
     if obj is None:
@@ -3495,7 +3504,8 @@ class Link:
                 mesh is not None and mesh.churn >= SOUP_CHURN))
             room = mesh.layout.soup if mesh is not None and mesh.layout is not None and mesh.layout.soup else 0
             try:
-                materials = gamemodel.model_materials(game, _arm_model(owner) or '') if owner else None
+                materials = (gamemodel.model_materials(game, _arm_model(owner) or '', _built_with_mods(owner))
+                             if owner else None)
                 model, layout = gamemodel.export(orig, depsgraph, game, scale, self.model_salt if self.verts else '',
                                                  materials, getattr(orig, NPR_KEY, False), matbake.lookup, soup,
                                                  room)

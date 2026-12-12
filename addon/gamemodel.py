@@ -988,37 +988,108 @@ def material_key(name):
 _model_materials = {}
 
 
-def model_materials(game, model):
+def model_materials(game, model, from_mods=False):
     """The materials a game model draws with, by material_key of their file name ('hazev2_head' ->
     'models/heroes_staging/haze/materials/hazev2_head.vmat'). A rig's meshes keep the hero's own shading this
-    way: Blender's materials are a translation of these. The model is read the way the running session mounts it:
-    a rig built from a model-swap mod has the mod's own material names (abrams_upper_body_skin), which the stock
-    model lacks, so they were rebuilt as plain pbr and lost the hero shading (GEEBUZ 2026-12-12)."""
+    way: Blender's materials are a translation of these. from_mods: the rig was built with the hero's mods (the
+    user's mounts, mods first), else from the stock pak01. The model and its vmats are read the way the build read
+    them: a model-swap mod names its own materials (abrams_upper_body_skin), which the stock model lacks
+    (GEEBUZ 2026-12-12). A vmat the running session would load from elsewhere (a session without mods, or a mod
+    overriding a stock rig's vmat) goes into the overlay as a copy (session_material)."""
     from . import tools_module
     mods = tools_module('mods')
     pak = os.path.join(game, 'citadel', 'pak01_dir.vpk')
-    vpks = mods.search_vpks(pak, running=True)
-    key = (tuple((v, os.path.getmtime(v)) for v in vpks if os.path.exists(v)), model)
-    if key not in _model_materials:
-        found = {}
-        raw = next((data for v in vpks if (data := _read_vpk(mods, v, model + '_c')) is not None), None)
+    source = mods.search_vpks(pak) if from_mods else [pak]
+    session = mods.search_vpks(pak, running=True)
+    key = (_vpk_stamps(source), _vpk_stamps(session), model)
+    hit = _model_materials.get(key)
+    # a session start empties the overlay's models/dlrigs
+    if hit is None or not all(os.path.exists(f) for f in hit[1]):
+        found, written = {}, []
+        raw = _find(mods, source, model + '_c')
         res = s2res.read_resource(raw) if raw is not None else None
         if res is not None and any(b.kind == 'CTRL' for b in res.blocks):
+            root = overlay_root(game)
             for mesh in res.kv3('CTRL').root['embedded_meshes'].v:
                 mdat = s2res.kv3_decode(res.blocks[mesh['m_nDataBlock'].v].data).root
                 for scene_object in mdat['m_sceneObjects'].v:
                     for call in scene_object['m_drawCalls'].v:
                         path = call['m_material'].v
-                        found.setdefault(material_key(os.path.splitext(os.path.basename(path))[0]), path)
-        _model_materials[key] = found
-    return _model_materials[key]
+                        name = material_key(os.path.splitext(os.path.basename(path))[0])
+                        if name not in found:
+                            try:
+                                found[name] = session_material(mods, root, source, session, path, written)
+                            except (ValueError, KeyError, struct.error):
+                                found[name] = path  # a vmat s2res can't rewrite: the session's own is closest
+        hit = _model_materials[key] = (found, written)
+    return hit[0]
 
 
-def _read_vpk(mods, vpk, path):
-    try:
-        return mods.read(vpk, path)
-    except (OSError, ValueError):
-        return None
+def _vpk_stamps(vpks):
+    return tuple((v, os.path.getmtime(v)) for v in vpks if os.path.exists(v))
+
+
+def _find(mods, vpks, path):
+    path = path.lower()
+    for vpk in vpks:
+        try:
+            data = mods.read(vpk, path)
+        except (OSError, ValueError):
+            continue
+        if data is not None:
+            return data
+    return None
+
+
+def _references(rerl):
+    """The paths an RERL block lists (s2res.reference_list's layout)."""
+    if len(rerl) < 8:
+        return []
+    offset, count = struct.unpack_from('<II', rerl, 0)
+    out = []
+    for i in range(count):
+        entry = offset + 16 * i
+        start = entry + 8 + struct.unpack_from('<I', rerl, entry + 8)[0]
+        out.append(rerl[start:rerl.index(b'\0', start)].decode('utf-8', 'replace'))
+    return out
+
+
+def session_material(mods, root, source, session, path, written):
+    """A vmat path that loads in the running session as it does from source: path itself when the session finds the
+    same file and textures there, else a copy in the overlay ('models/dlrigs/custom/modmat_<hash>.vmat') whose
+    textures are copies too where the session would load other ones (a texture-only mod keeps the vmat and swaps
+    the vtex under the same name). Overlay files written are added to written."""
+    data = _find(mods, source, path + '_c')
+    if data is None:
+        return path
+    same = _find(mods, session, path + '_c') == data
+    res = s2res.read_resource(data)
+    res.drop('RED2')
+    doc = res.kv3('DATA')
+    r = doc.root
+    moved = {}
+    for param in r['m_textureParams'].v:
+        tex = param['m_pValue'].v
+        if tex not in moved:
+            pixels = _find(mods, source, tex + '_c') if tex else None
+            if pixels is None or _find(mods, session, tex + '_c') == pixels:
+                moved[tex] = tex
+            else:
+                moved[tex] = f'{FOLDER}/modtex_{_short_hash(pixels)}.vtex'
+                _write(root, moved[tex], pixels)
+                written.append(os.path.join(root, *(moved[tex] + '_c').split('/')))
+        param['m_pValue'].v = moved[tex]
+    if same and all(k == v for k, v in moved.items()):
+        return path
+    mat_path = f'{FOLDER}/modmat_{_short_hash(data, sorted(moved.items()))}.vmat'
+    r['m_materialName'].v = mat_path
+    res.set_kv3('DATA', doc)
+    if any(b.kind == 'RERL' for b in res.blocks):
+        refs = [moved.get(p, p) for p in _references(res.block('RERL').data) if p not in moved]
+        res.block('RERL').data = s2res.reference_list(refs + [t for t in moved.values() if t])
+    _write(root, mat_path, s2res.write_resource(res))
+    written.append(os.path.join(root, *(mat_path + '_c').split('/')))
+    return mat_path
 
 
 def write_material(game, root, material, reader=None, npr=False):

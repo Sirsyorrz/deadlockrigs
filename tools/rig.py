@@ -2628,6 +2628,8 @@ for o in bpy.data.objects:
         if m.type == 'ARMATURE' and m.object == arm:
             m.use_deform_preserve_volume = True
 arm['dlrig'] = hero.slug
+# built from the hero's mods: the game render draws its meshes with the vmats the build read (gamemodel)
+arm['dlr_mods'] = int(os.environ.get('DLRIG_FROM_MODS') == '1')
 # the rig's own meshes (game draws them with the hero), apart from meshes a user weights to the rig
 for o in bpy.data.objects:
     if o.type == 'MESH' and (o.find_armature() == arm or o.parent == arm):
