@@ -468,9 +468,21 @@ class Retarget:
         fs, fd = src_sk.frames(dst_sk), dst_sk.frames(src_sk)
         # Q turns a source bone's rest into the pose the hero rests in
         align = {k: fd[k] @ fs[k].transposed() for k in fs if k in fd}
+        # clavicles carry only their motion relative to the chest: their rest direction is anatomy, not pose
+        # (SMPL/RGB MoCap rests them ~24 deg up, heroes ~18 deg down), so matching it shrugged the hero's
+        # shoulders. Swing and twist go over apart: the source's twist about its own clavicle axis would lift a
+        # hero clavicle aimed elsewhere, so it turns the hero's about the hero's axis
+        self.clav_dir = {}
+        sj, dj = self.smap.joints, self.dmap.joints
+        for s in 'LR':
+            c, u = f'clavicle.{s}', f'upperarm.{s}'
+            if c in align and u in sj and u in dj and self.smap.spine:
+                align[c] = align['spine']
+                d = src_sk.p(sj[u]) - src_sk.p(sj[c])
+                self.clav_dir[sj[c]] = ((align['spine'] @ d).normalized(),
+                                        (dst_sk.p(dj[u]) - dst_sk.p(dj[c])).normalized())
 
         pairs = self.pairs()
-        sj = self.smap.joints
         src_names = {sj[k] if k in sj else bone_of(src_sk, k) for k, _ in pairs}
         src_names |= {sj['hips']} | set(self.smap.spine) | set(self.smap.neck)
         src_names.discard(None)
@@ -521,7 +533,16 @@ class Retarget:
             out[n] = chain_delta(neck, (i + 1) / dn * len(self.smap.neck))
         for key, n in pairs:
             sn = sj.get(key) or bone_of(src_sk, key)
-            if sn in q:
+            if sn in self.clav_dir:
+                v, v_hero = self.clav_dir[sn]
+                rel = top.inverted() @ q[sn]
+                swing = v.rotation_difference(rel @ v)
+                twist = swing.inverted() @ rel
+                axis, ang = twist.to_axis_angle()
+                if axis.dot(v) < 0:
+                    ang = -ang
+                out[n] = top @ swing @ Quaternion(v_hero, ang)
+            elif sn in q:
                 out[n] = q[sn]
         return out
 
