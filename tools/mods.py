@@ -10,8 +10,9 @@ import zlib
 SESSION_MARK = '// dlrigs session'
 
 
-def search_folders(pak):
-    """gameinfo.gi's Game folders in order, as the user's game has them (undoing a running session's edits)."""
+def search_folders(pak, running=False):
+    """gameinfo.gi's Game folders in order, as the user's game has them (undoing a running session's edits), or with
+    running, as a running game render session mounts them (its left-out mod folders stay out)."""
     citadel = os.path.dirname(pak)
     game_root = os.path.dirname(citadel)
     try:
@@ -23,6 +24,8 @@ def search_folders(pak):
     for line in (block.group(1) if block else '').splitlines():
         line = line.strip()
         if line.startswith(SESSION_MARK):
+            if running:
+                continue
             line = line[len(SESSION_MARK):]
         elif SESSION_MARK in line:
             continue
@@ -46,10 +49,10 @@ def write_gameinfo(pak, path):
     return path
 
 
-def search_vpks(pak):
+def search_vpks(pak, running=False):
     """Every pakNN_dir.vpk the game mounts, highest priority first (mods come before the game's own pak01)."""
     out = []
-    for folder in search_folders(pak):
+    for folder in search_folders(pak, running):
         try:
             names = os.listdir(folder)
         except OSError:
@@ -128,9 +131,9 @@ def read(dir_path, path):
     return body
 
 
-def find(pak, path):
+def find(pak, path, running=False):
     """A game file as the game loads it: (bytes, vpk) from the first mounted vpk that has it, or (None, None)."""
-    for vpk in search_vpks(pak):
+    for vpk in search_vpks(pak, running):
         try:
             data = read(vpk, path)
         except (OSError, ValueError):

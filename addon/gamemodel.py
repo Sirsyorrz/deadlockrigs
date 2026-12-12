@@ -991,12 +991,17 @@ _model_materials = {}
 def model_materials(game, model):
     """The materials a game model draws with, by material_key of their file name ('hazev2_head' ->
     'models/heroes_staging/haze/materials/hazev2_head.vmat'). A rig's meshes keep the hero's own shading this
-    way: Blender's materials are a translation of these."""
-    vpk = os.path.join(game, 'citadel', 'pak01_dir.vpk')
-    key = (vpk, os.path.getmtime(vpk), model)
+    way: Blender's materials are a translation of these. The model is read the way the running session mounts it:
+    a rig built from a model-swap mod has the mod's own material names (abrams_upper_body_skin), which the stock
+    model lacks, so they were rebuilt as plain pbr and lost the hero shading (GEEBUZ 2026-12-12)."""
+    from . import tools_module
+    mods = tools_module('mods')
+    pak = os.path.join(game, 'citadel', 'pak01_dir.vpk')
+    vpks = mods.search_vpks(pak, running=True)
+    key = (tuple((v, os.path.getmtime(v)) for v in vpks if os.path.exists(v)), model)
     if key not in _model_materials:
         found = {}
-        raw = gamelaunch.vpk_read(vpk, model + '_c')
+        raw = next((data for v in vpks if (data := _read_vpk(mods, v, model + '_c')) is not None), None)
         res = s2res.read_resource(raw) if raw is not None else None
         if res is not None and any(b.kind == 'CTRL' for b in res.blocks):
             for mesh in res.kv3('CTRL').root['embedded_meshes'].v:
@@ -1007,6 +1012,13 @@ def model_materials(game, model):
                         found.setdefault(material_key(os.path.splitext(os.path.basename(path))[0]), path)
         _model_materials[key] = found
     return _model_materials[key]
+
+
+def _read_vpk(mods, vpk, path):
+    try:
+        return mods.read(vpk, path)
+    except (OSError, ValueError):
+        return None
 
 
 def write_material(game, root, material, reader=None, npr=False):
