@@ -276,6 +276,30 @@ def _blend(read, skin, nv, verts=None):
     return blend
 
 
+# below this a vertex's blended deform has (nearly) no volume: a bone scaled to 0 holds it, so the pose can't be undone
+COLLAPSED_DET = 1e-9
+
+
+def _unblend(blend, co, obj, verts=None):
+    """(blend^-1, blend, co) with the vertices a collapsed blend holds (GEEBUZ 2026-12-11, a modded Abrams: one
+    such vertex made the whole mesh fail with "Singular matrix") given an identity blend and their undeformed
+    position from the mesh data, when its vertices still match the evaluated ones. verts: co's vertex indices."""
+    collapsed = ~(np.abs(np.linalg.det(blend[:, :3, :3])) > COLLAPSED_DET)
+    if not collapsed.any():
+        return np.linalg.inv(blend), blend, co
+    blend = blend.copy()
+    blend[collapsed] = np.eye(4)
+    base = np.empty(len(obj.data.vertices) * 3, np.float32)
+    obj.data.vertices.foreach_get('co', base)
+    base = base.reshape(-1, 3)
+    if verts is not None and len(base) > int(verts.max(initial=-1)):
+        base = base[verts]
+    if len(base) == len(co):
+        co = co.copy()
+        co[collapsed] = base[collapsed]
+    return np.linalg.inv(blend), blend, co
+
+
 KEY_REGION_EPSILON = 1e-5
 
 
@@ -436,7 +460,8 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None, weights=None, 
         raise NoFaces(f'{obj.name} has no faces')
     if skin is not None:
         # undo the pose per vertex: rest = blend^-1 @ space @ deformed
-        undo = np.linalg.inv(blend) @ skin.space
+        inverse, blend, co = _unblend(blend, co, obj)
+        undo = inverse @ skin.space
         lin, shift = undo[:, :3, :3], undo[:, :3, 3]
         mirrored = np.linalg.det(skin.space[:3, :3]) < 0
         co = (np.einsum('vij,vj->vi', lin, co) + shift)[vert_of_loop].astype(np.float32)
@@ -1444,8 +1469,9 @@ def _region_vertices(obj, depsgraph, layout, current):
     finally:
         evaluated.to_mesh_clear()
     blend = _blend(layout.weights, skin, region.vert_count, region.verts)
-    undo = np.linalg.inv(blend) @ skin.space
-    co = (np.einsum('vij,vj->vi', undo[:, :3, :3], co.reshape(-1, 3)[region.verts]) + undo[:, :3, 3]).astype(np.float32)
+    inverse, blend, co = _unblend(blend, co.reshape(-1, 3)[region.verts], obj, region.verts)
+    undo = inverse @ skin.space
+    co = (np.einsum('vij,vj->vi', undo[:, :3, :3], co) + undo[:, :3, 3]).astype(np.float32)
     redo = (np.linalg.inv(skin.space) @ blend)[:, :3, :3]
     loops = layout.loops[region.rows]
     normals = np.einsum('cji,cj->ci', redo[region.row_verts], normals.reshape(-1, 3)[loops]).astype(np.float32)
