@@ -1827,6 +1827,8 @@ class VertexChannel:
         self.addr = ('127.0.0.1', port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.lock = threading.Lock()
+        # one upload at a time: the shared file holds a single batch until the bridge has copied it
+        self.uploading = threading.Lock()
         self.path = verts_path(port)
         self.game_path = self.path if sys.platform == 'win32' else 'Z:' + self.path.replace('/', '\\')
         self.file = None
@@ -1896,6 +1898,10 @@ class VertexChannel:
     def upload(self, writes):
         """writes: [(handle, bytes)], each the whole buffer. Returns the handles the game no longer has.
         VerticesBusy: the game hasn't drawn since an earlier write, nothing of this batch or later ones was taken."""
+        with self.uploading:
+            return self._upload(writes)
+
+    def _upload(self, writes):
         gone = []
         for start in range(0, len(writes), self.COPIES):
             batch = writes[start:start + self.COPIES]
@@ -4876,7 +4882,10 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         rebuild = {u.id.original.name for u in depsgraph.updates
                    if isinstance(u.id, bpy.types.Object) and u.is_updated_geometry}
         lk = _link
-        if lk:
+        # An F12 render syncs from its own thread. The viewport's sync (every animation frame with the viewport in
+        # Rendered shading) ran alongside it: two live-vertex batches in the shared file at once can copy one mesh's
+        # rows, bone indices included, into another's buffer (the user's hat and head as a huge wedge, one frame).
+        if lk and lk.render_shown is None and not bpy.app.is_job_running('RENDER'):
             lk.sync_puppets(depsgraph)
         if sim_baking(depsgraph.scene):
             return  # the stand-ins keep their last shape until the bake is done (sim_baking)
