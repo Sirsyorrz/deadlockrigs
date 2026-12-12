@@ -263,8 +263,7 @@ class Session:
                 at = len(out) if tool_block is None else tool_block
                 out[at:at] = ours
                 inserted = True
-            # Without mods: Deadlock Mod Manager's mounts are left out, so the session looks like the vanilla game.
-            if key in ('game', 'addonroot') and not self.mods and len(parts) > 1 and parts[1] in MOD_PATHS:
+            if not self.mods and _mod_mount(key, parts):
                 out.append(f'{MARK} {line.strip()}')
                 continue
             out.append(line)
@@ -652,6 +651,19 @@ def watch(game, token):
     while session_running() and time.time() < end:
         time.sleep(WATCH_POLL)
     session.remove_bridge()
+
+
+def _mod_mount(key, parts):
+    """A search path line that a vanilla session leaves out. Every Game folder under citadel/ other than citadel
+    itself counts: Deadlock Mod Manager also mounts citadel/dmm_localization_default, and a model mod's vmdl_c ended
+    up in there while its materials stayed in citadel/addons (GEEBUZ 2026-12-11: Abrams drawn as the missing material,
+    a red wireframe)."""
+    if len(parts) < 2:
+        return False
+    path = parts[1].strip('"').replace('\\', '/').rstrip('/').lower()
+    if key == 'game':
+        return path.startswith('citadel/') and path != OVERLAY
+    return key == 'addonroot' and path in MOD_PATHS
 
 
 def _search_paths_block(lines):
