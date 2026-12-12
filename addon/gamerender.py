@@ -130,7 +130,10 @@ LAYER_CLASSES_REFRESH = 2.0
 def _time_state(data):
     f = _TIME_REPLY.unpack(data[:_TIME_REPLY.size])
     game_time = struct.unpack_from('<f', data, _TIME_REPLY.size)[0] if len(data) >= _TIME_REPLY.size + 4 else -1.0
-    return {'available': f[1], 'frozen': f[2], 'step_done': f[3], 'framerate': f[4], 'game_time': game_time}
+    # older bridges send 0 there (padding)
+    lag = struct.unpack_from('<f', data, _TIME_REPLY.size + 4)[0] if len(data) >= _TIME_REPLY.size + 8 else 0.0
+    return {'available': f[1], 'frozen': f[2], 'step_done': f[3], 'framerate': f[4], 'game_time': game_time,
+            'particle_lag': lag}
 
 
 # Pose slots by bridge status version (a game started by an older add-on keeps its old bridge until restarted).
@@ -3140,6 +3143,17 @@ class Link:
                 effect.pulses += 1
                 self.demo_pulse()
 
+    def _particle_lag(self):
+        """Seconds the bridge adds to the next clock step for the particles' sake (they sit out the frozen frames
+        between steps), which a system made now would get on top of its own age."""
+        frozen = self.render_frame is not None or (self.paused and not self.thawed_until)
+        if not self.poses or self.replay is not None or not frozen:
+            return 0.0
+        try:
+            return self.poses.time(True, self.time_step)['particle_lag']
+        except OSError:
+            return 0.0
+
     def game_clock(self):
         """The game's time in seconds (what its effects age by), or None."""
         try:
@@ -3162,6 +3176,7 @@ class Link:
         age = max(0.0, effect.age(frame) - self.effect_head_start)
         if self.demo_paused:
             age = max(0.0, age - self.pulse_lead)  # the pulse that makes its particle system runs it a little
+        age = max(0.0, age - self._particle_lag())
         if age > 0.0:
             keys['pre_sim_time'] = f'{age:.4f}'
         for cp in sorted(placed):

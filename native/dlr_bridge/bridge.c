@@ -880,7 +880,7 @@ typedef void *(__fastcall *CvarFindFn)(void *, u64 *, const char *, int);
 typedef uptr(__fastcall *CvarDataFn)(void *, u64);
 typedef void(__fastcall *CvarSetFn)(struct CvarRef *, int, const void *, void *, void *);
 static CvarSetFn gCvarSet;
-static struct Cvar gFramerate, gFpsMax;
+static struct Cvar gFramerate, gFpsMax, gFreezeParticles;
 static void *gCvar;
 static CvarFindFn gCvarFind;
 static CvarDataFn gCvarData;
@@ -894,7 +894,7 @@ static struct {
     u32 available, frozen, step_done;
     double framerate;
     float game_time;  // client curtime, -1 without the globals
-    u32 pad;
+    float particle_lag;  // game seconds the particles sat out since the last step, which the next step adds
 } gTime = {{'D', 'L', 'R', 'T'}};
 static double gFramerateBefore, gFpsMaxBefore;
 static int gStepping;
@@ -957,6 +957,10 @@ static int resolve_cvars(void) {
         gFpsMax.ref.data = 0;
         log_line("fps_max not found or of an unknown type: frozen time creeps faster");
     }
+    if (!cvar_find(&gFreezeParticles, "r_freezeparticles") || gFreezeParticles.type != CVAR_BOOL) {
+        gFreezeParticles.ref.data = 0;
+        log_line("r_freezeparticles not found or not a bool: particles simulate between frozen steps");
+    }
     return 1;
 }
 
@@ -995,6 +999,28 @@ static void framerate_set(double value) {
     cvar_set(&gFramerate, value);
 }
 
+// While frozen between relative steps (animation renders, Pause Game) particles simulate only on a step frame and
+// the frame after it. Fed every 1e-4 frozen frame between 1/30 steps, verlet ropes (Midtown's
+// path_particle_cable_default) blew up into long lines across the sky for a few frames. The game time they sit out
+// (frozen time creeps, ~0.01 s a second) is added to the next step, so the particle clock lands on the step's target
+// and the game clock runs ahead of it by that much. Absolute steps (replays, where the demo's game time must be exact)
+// leave particles running.
+#define PARTICLE_STEP_FRAMES 1
+static u8 gFreezeParticlesBefore;
+static int gParticleFrames, gParticlesHeld, gParticlesFree;
+static double gParticleLag, gLagAtStep, gLagFrom = -1;
+
+static void particles_frozen(int on) {
+    gParticlesHeld = on;
+    if (!gFreezeParticles.ref.data)
+        return;
+    u8 typed[16] = {0}, now = 0;
+    typed[0] = on != 0;
+    if (safe_read(gFreezeParticles.ref.data + CVAR_VALUE, &now, 1) && now == typed[0])
+        return;
+    gCvarSet(&gFreezeParticles.ref, 0, typed, (void *)(gFreezeParticles.ref.data + CVAR_VALUE), 0);
+}
+
 // Main thread only. A Blender that stops talking (crash, closed) gets the game clock back.
 static void update_time(int talking) {
     static int tried;
@@ -1007,6 +1033,12 @@ static void update_time(int talking) {
     if (!gCvarSet)
         return;
     int frozen = gTimeFrozen && talking;
+    double at;
+    int have_time = game_time(&at);
+    // the frame since the last call ran with the particles as they were set then
+    if (gTime.frozen && gParticlesHeld && have_time && gLagFrom >= 0)
+        gParticleLag += at - gLagFrom;
+    gLagFrom = have_time ? at : -1;
     if (frozen && !gTime.frozen) {
         gFramerateBefore = cvar_get(&gFramerate);
         framerate_set(FROZEN_STEP);
@@ -1015,6 +1047,12 @@ static void update_time(int talking) {
             if (gFpsMaxBefore <= 0 || gFpsMaxBefore > FROZEN_FPS)
                 cvar_set(&gFpsMax, FROZEN_FPS);
         }
+        if (gFreezeParticles.ref.data)
+            safe_read(gFreezeParticles.ref.data + CVAR_VALUE, &gFreezeParticlesBefore, 1);
+        gParticleLag = gLagAtStep = 0;
+        gParticleFrames = 0;
+        gParticlesFree = 0;
+        particles_frozen(gFreezeParticles.ref.data != 0);
         gTime.frozen = 1;
         gStepping = 0;
         gTime.step_done = gStepRequest;
@@ -1024,26 +1062,41 @@ static void update_time(int talking) {
         framerate_set(gFramerateBefore);
         if (gFpsMax.ref.data && cvar_get(&gFpsMax) != gFpsMaxBefore)
             cvar_set(&gFpsMax, gFpsMaxBefore);
+        particles_frozen(gFreezeParticlesBefore);
+        gParticlesHeld = 0;
         gTime.frozen = 0;
         gStepping = 0;
         gTime.step_done = gStepRequest;
     }
     if (frozen && gStepping) {
         framerate_set(FROZEN_STEP);
+        gParticleFrames = PARTICLE_STEP_FRAMES;
         gStepping = 0;
         gTime.step_done = gStepRequest;
     } else if (frozen && gStepRequest != gTime.step_done) {
-        double seconds = gStepSeconds, now;
-        if (game_time(&now) && (gStepAbsolute || gTimeTarget >= 0)) {
+        double seconds = gStepSeconds;
+        gParticlesFree = gStepAbsolute;
+        if (have_time && (gStepAbsolute || gTimeTarget >= 0)) {
             gTimeTarget = gStepAbsolute ? gStepTarget : gTimeTarget + gStepSeconds;
-            seconds = gTimeTarget - now;
+            seconds = gTimeTarget - at;
+            if (!gStepAbsolute && gFreezeParticles.ref.data)
+                seconds += gParticleLag;
         }
+        gLagAtStep = gParticleLag;
         framerate_set(seconds < FROZEN_STEP ? FROZEN_STEP : seconds > 1 ? 1 : seconds);
+        particles_frozen(0);
         gStepping = 1;
+    }
+    if (frozen && !gStepping) {
+        if (gParticleFrames)
+            gParticleFrames--;
+        else
+            particles_frozen(!gParticlesFree && gFreezeParticles.ref.data);
     }
     if (!gTime.frozen)
         gTime.step_done = gStepRequest;
     gTime.framerate = cvar_get(&gFramerate);
+    gTime.particle_lag = gTime.frozen ? (float)(gParticleLag - gLagAtStep) : 0.0f;
     double now;
     gTime.game_time = game_time(&now) ? (float)now : -1.0f;
 }
