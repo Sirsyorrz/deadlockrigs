@@ -248,6 +248,10 @@ WORLD_MODELS = {
 WORLD_STATIC = {'PATRONS', 'WALKERS', 'GUARDIANS', 'BASE_GUARDIANS', 'MIDBOSS', 'LABELS'}
 WORLD_DEFAULT_OFF = {'RIFT', 'LABELS'}
 WORLD_PURGE_EVERY = 3.0
+# The zipline cables aren't entities (ent_remove_all can't take them) but a scene class of their own, hidden with
+# sc_setclassflags like the render layers do. Their own setting, not a WORLD_GROUPS entry: a new dlr_game_world
+# flag would read as off in every saved file.
+ZIPLINE_CLASSES = frozenset({'ZipLineRopeSegment'})
 PIECES_EVERY = 0.5
 NPC_NUDGES = 8
 # Console camera (no bridge): the camera is the hero's own eye.
@@ -2343,6 +2347,8 @@ class Link:
         self.replay_stale = {}  # ragdoll entity left over from before a demo seek -> pose slot folding it away
         self.folded = {}  # (entity, slot) of the two above -> the bind it was folded with
         self.classes_hidden = set()  # scene classes a render layer (capture or viewport) has hidden
+        self.classes_off = set()  # scene classes kept hidden whatever the layer (the Map menu's ziplines)
+        self.classes_keep = None  # the keep of the last show_classes
         # The viewport's render layer (LAYER_CLASSES name, None = everything): the view thread hides the other
         # classes; renders hold it off (they show everything, then capture their own layers).
         self.wanted_layer = None
@@ -2525,6 +2531,7 @@ class Link:
         self.start_camera = self.game_camera()
         self.con.send(*SETUP_COMMON)
         self.set_world(self.world_off, initial=True)
+        self.show_classes(None)
         if self.poses:
             self.remove_leftovers()
             self.remove_leftover_lights()
@@ -2657,6 +2664,7 @@ class Link:
         self.thawed_until = 0.0
         self.release_time()
         self.restore_settings()
+        self.classes_off = set()
         try:
             self.show_classes(None)
         except (OSError, TimeoutError):
@@ -4230,10 +4238,12 @@ class Link:
         commands."""
         if not self.con or not self.con.alive:
             return
+        self.classes_keep = keep
         if keep is None:
-            hide, show = set(), set(self.classes_hidden)
+            hide, show = set(self.classes_off), self.classes_hidden - self.classes_off
         else:
-            hide = {c for c in classes if c not in keep}
+            keep = set(keep) - self.classes_off
+            hide = {c for c in classes if c not in keep} | self.classes_off
             show = {c for c in self.classes_hidden if c in keep}
         commands = [f'sc_setclassflags {c} 8' for c in sorted(hide - self.classes_hidden)]
         commands += [f'sc_setclassflags {c} 0' for c in sorted(show)]
@@ -4453,6 +4463,13 @@ class Link:
         for _ in range(NPC_NUDGES):
             self.nudge()
             time.sleep(0.05)
+
+    def set_classes_off(self, off):
+        """Keep these scene classes hidden in every layer from now on and show the ones no longer in off."""
+        with self.shot_lock:
+            self.classes_off = set(off)
+            keep = self.classes_keep
+            self.show_classes(keep, () if keep is None else self.scene_classes())
 
     def set_paused(self, paused):
         self.paused = paused
@@ -6238,6 +6255,7 @@ def connect(context, port=PORT, setup=(), launched=False):
         _link.stop()
     _link = Link(port, setup, launched)
     _link.world_off = world_off(context.scene)
+    _link.classes_off = classes_off(context.scene)
     try:
         _link.start()
     except OSError:
@@ -6501,6 +6519,7 @@ class DLR_PT_game_world(bpy.types.Panel):
         col = self.layout.column(align=True)
         for gid, label, _desc, *_ in WORLD_GROUPS:
             col.prop_enum(context.scene, 'dlr_game_world', gid, text=label)
+        col.prop(context.scene, 'dlr_game_ziplines', toggle=True)
         lk = _link
         if lk and lk.needs_reload:
             self.layout.operator(DLR_OT_game_reload_map.bl_idname, icon='FILE_REFRESH')
@@ -6907,8 +6926,8 @@ class DLR_PT_game(bpy.types.Panel):
             if lk.outside:
                 uitext.label(context, col, 'View is outside the play area', icon='ERROR')
             row = col.row(align=True)
-            shown = len(context.scene.dlr_game_world)
-            row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS)} in the game', icon='WORLD')
+            shown = len(context.scene.dlr_game_world) + context.scene.dlr_game_ziplines
+            row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS) + 1} in the game', icon='WORLD')
             row.operator(DLR_OT_game_reload_map.bl_idname, text='', icon='FILE_REFRESH')
             if lk.needs_reload:
                 col.operator(DLR_OT_game_reload_map.bl_idname, icon='FILE_REFRESH')
@@ -7144,9 +7163,18 @@ def world_off(scene):
     return {g[0] for g in WORLD_GROUPS} - set(scene.dlr_game_world)
 
 
+def classes_off(scene):
+    return set() if scene.dlr_game_ziplines else set(ZIPLINE_CLASSES)
+
+
 def _world_changed(scene, _context):
     if _link and _link.running and _link.world_off != world_off(scene):
         _link.set_world(world_off(scene))
+    if _link and _link.running and _link.classes_off != classes_off(scene):
+        try:
+            _link.set_classes_off(classes_off(scene))
+        except (OSError, TimeoutError) as error:
+            _link.error = f'ziplines: {error}'
 
 
 LAYER_DESCRIPTIONS = {
@@ -7198,6 +7226,10 @@ def register():
         default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF,
         description='What of the map\'s life is in the game. Sent again on every connect. Patrons, Walkers, Guardians '
                     'the Mid-boss and the labels only come back with Reload Map once removed')
+    bpy.types.Scene.dlr_game_ziplines = bpy.props.BoolProperty(
+        name='Ziplines', default=True, update=_world_changed,
+        description='The zipline cables in the game. Off hides them from the game\'s picture only: troopers and '
+                    'heroes still ride them')
     for name, description in LAYER_DESCRIPTIONS.items():
         setattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}', bpy.props.BoolProperty(
             name=name, description=description, update=_layers_changed))
@@ -7413,6 +7445,7 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    del bpy.types.Scene.dlr_game_ziplines
     del bpy.types.Scene.dlr_game_render_size
     del bpy.types.Scene.dlr_game_colour
     for name in LAYER_DESCRIPTIONS:
