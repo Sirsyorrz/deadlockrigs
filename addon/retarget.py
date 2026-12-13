@@ -1100,9 +1100,9 @@ def map_summary(src):
 class DLR_PT_retarget(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Deadlock Rigs'
+    bl_category = 'Hero Rig'
     bl_label = 'Retarget Animation'
-    bl_parent_id = 'DLR_PT_rigs'
+    bl_parent_id = 'DLRIG_PT_main'
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
@@ -1177,7 +1177,7 @@ def joint_label(key):
 class DLR_PT_retarget_map(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Deadlock Rigs'
+    bl_category = 'Hero Rig'
     bl_label = 'Bone Map'
     bl_parent_id = 'DLR_PT_retarget'
     bl_options = {'DEFAULT_CLOSED'}
@@ -1205,16 +1205,48 @@ class DLR_PT_retarget_map(bpy.types.Panel):
 
 
 CLASSES = (DLR_retarget_joint, DLR_retarget_settings, DLR_OT_retarget, DLR_OT_retarget_import,
-           DLR_OT_retarget_map_read, DLR_OT_retarget_map_reset, DLR_PT_retarget, DLR_PT_retarget_map)
+           DLR_OT_retarget_map_read, DLR_OT_retarget_map_reset)
+PANELS = (DLR_PT_retarget, DLR_PT_retarget_map)
+
+
+_parent = [None]
+
+
+def _detach_panels():
+    for c in reversed(PANELS):
+        if c.is_registered:
+            bpy.utils.unregister_class(c)
+
+
+def attach_panel():
+    """(Re)registers the panels under the Hero Rig panel, which rig_ui.py registers whenever a rig is opened
+    (see effects.attach_panel)."""
+    _detach_panels()
+    parent = getattr(bpy.types, DLR_PT_retarget.bl_parent_id, None)
+    _parent[0] = parent
+    if parent is not None:
+        for c in PANELS:
+            bpy.utils.register_class(c)
+
+
+def _watch_parent():
+    if getattr(bpy.types, DLR_PT_retarget.bl_parent_id, None) is not _parent[0]:
+        attach_panel()
+    return 1.0
 
 
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.dlr_retarget = bpy.props.PointerProperty(type=DLR_retarget_settings)
+    attach_panel()
+    bpy.app.timers.register(_watch_parent, first_interval=1.0, persistent=True)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_watch_parent):
+        bpy.app.timers.unregister(_watch_parent)
+    _detach_panels()
     del bpy.types.Scene.dlr_retarget
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

@@ -40,7 +40,7 @@ rebuild" under the hero list. Rebuild Rig keeps the previous one as `<hero>_rig.
 - **Export Animations** once per hero to get its game clips, then use **Game Animations** to load them.
 - **Clip Effects** adds the particle effects for the loaded clips: Add Clip Effects for what the animation itself
   plays, Add Ability Effects for the ability's buffs, domes and auras.
-- **Retarget Animation** (under Rigs) puts an animation from another skeleton onto the hero. Bones the name rules
+- **Retarget Animation** (under Hero Rig) puts an animation from another skeleton onto the hero. Bones the name rules
   miss go in the **Bone Map**. Insert at frame adds the clip into the current action; legs FK, IK and plant keep
   the feet out of the floor.
 - Opening a rig file without the add-on: allow "Run Python Scripts" so the panel loads.

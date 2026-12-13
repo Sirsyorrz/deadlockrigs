@@ -503,6 +503,7 @@ def register_rig_ui():
         exec(compile(f.read(), path, 'exec'), ns)
     effects.attach_panel()
     lipsync.attach_panel()
+    retarget.attach_panel()
     _rig_ui = ns
     return ns
 
