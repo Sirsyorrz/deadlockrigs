@@ -519,13 +519,21 @@ def crop_linked(scene, coll, keeps, effects):
         piece.data = trimmed(ob.data, keep)
         view.objects.link(piece)
         cuts[ob] = piece
+    # one copy per collection: the map's mixed lights share one, and EEVEE and Cycles take at most 64 link sets
+    mirrored = {}
+
+    def mirror(src):
+        if src not in mirrored:
+            mirrored[src] = mirror_links(src, cuts)
+        return mirrored[src]
+
     for ob in lights:
         light = ob.copy()
         ll = ob.light_linking
         if ll.receiver_collection:
-            light.light_linking.receiver_collection = mirror_links(ll.receiver_collection, cuts)
+            light.light_linking.receiver_collection = mirror(ll.receiver_collection)
         if ll.blocker_collection:
-            light.light_linking.blocker_collection = mirror_links(ll.blocker_collection, cuts)
+            light.light_linking.blocker_collection = mirror(ll.blocker_collection)
         view.objects.link(light)
     for lc in layer_collections(scene, coll):
         lc.exclude = True
