@@ -1149,6 +1149,28 @@ def load_cookie(spec):
     return img, rgb.mean(0), float(lum.mean()), float(lum.max())
 
 
+CUTOFF_NODE = 'dlr_cutoff'
+
+
+def cycles_cutoff(data):
+    """Cycles has no custom distance: the light's own nodes (EEVEE ignores them) fade it out with EEVEE's influence
+    window, (1 - (d / cutoff)^4)^2, so both engines light the same reach."""
+    if data.type == 'SUN' or not data.use_custom_distance:
+        return
+    data.use_nodes = True
+    tree = data.node_tree
+    value = tree.nodes.get(CUTOFF_NODE)
+    if value is None:
+        g = Graph(tree)
+        emission = next(n for n in tree.nodes if n.type == 'EMISSION')
+        value = g.node('ShaderNodeValue', name=CUTOFF_NODE, label='Cutoff distance')
+        ratio = g.math('DIVIDE', g.node('ShaderNodeLightPath').outputs['Ray Length'], value.outputs[0])
+        squared = g.math('MULTIPLY', ratio, ratio)
+        inside = g.math('MAXIMUM', g.math('SUBTRACT', 1.0, g.math('MULTIPLY', squared, squared)), 0.0)
+        g.links.new(g.math('MULTIPLY', inside, inside), emission.inputs['Strength'])
+    value.outputs[0].default_value = data.cutoff_distance
+
+
 def add_lights(coll, lights):
     """The map's runtime lights (map_environment.lights) as Blender lights in the collection; their objects. A barn
     with a cookie is tinted and dimmed by the cookie's mean colour, what its opening lets through on average
@@ -1172,6 +1194,7 @@ def add_lights(coll, lights):
         data.use_shadow = spec['shadows']
         data.use_custom_distance = True
         data.cutoff_distance = spec['distance']
+        cycles_cutoff(data)
         if spec['type'] == 'SPOT':
             data.spot_size = min(spec['cone'], math.pi)
             data.spot_blend = spec['blend']

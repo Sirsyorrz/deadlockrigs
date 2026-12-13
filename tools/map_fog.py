@@ -12,7 +12,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from map_lighting import Graph, UNIT, read_rgb
+from map_lighting import Graph, UNIT, cycles_cutoff, read_rgb
 
 # VolumetricFog.ScatteringScale is 0.0022 (the controller's fog strength to extinction per inch); that leaves the
 # Hideout far foggier than the game, this matches it in screenshots
@@ -175,6 +175,7 @@ def light_fog(coll, lights):
         # a barn ended by its mask's cap keeps its window to the range here (map_environment.eevee_cutoff)
         if ob.get('dlr_fog_distance'):
             copy.data.cutoff_distance = ob['dlr_fog_distance']
+            cycles_cutoff(copy.data)
         coll.objects.link(copy)
         count += 1
     return count
