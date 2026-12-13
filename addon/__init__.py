@@ -535,9 +535,26 @@ def pick_open_hero(scene):
 
 
 @persistent
+def fog_lights_for_cycles():
+    """Older maps keep their volume-only fog lights (map_fog.light_fog) apart through EEVEE's influence factors
+    alone, which Cycles ignores: there those lights, hundreds of times brighter than the light
+    they copy, lit every surface. Cycles goes by ray visibility, which a linked map's lights take at runtime too."""
+    for ob in bpy.data.objects:
+        if ob.type != 'LIGHT':
+            continue
+        fog = ob.data.volume_factor > 0 and ob.data.diffuse_factor == 0 and ob.data.specular_factor == 0
+        if not fog and ob.data.volume_factor > 0:
+            continue
+        surfaces = not fog
+        if ob.visible_diffuse != surfaces or ob.visible_volume_scatter != fog:
+            ob.visible_diffuse = ob.visible_glossy = ob.visible_transmission = surfaces
+            ob.visible_volume_scatter = fog
+
+
 def on_load(_dummy):
     global _idle_on_load
     _hero_mods.clear()
+    fog_lights_for_cycles()
     if has_rigs():
         pick_open_hero(bpy.context.scene)
         ui = register_rig_ui()
@@ -616,6 +633,7 @@ def append_map(path, slug, link=False):
                 ob.display_type = 'BOUNDS'
     if dst.worlds:
         scene.world = dst.worlds[0]
+    fog_lights_for_cycles()
     look.enable(scene)
     look.show_in_viewport(bpy.context)
     riglight.light_rigs(scene)

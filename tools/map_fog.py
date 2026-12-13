@@ -157,6 +157,8 @@ def light_fog(coll, lights):
     count = 0
     for ob in lights:
         ob.data.volume_factor = 0.0
+        # Cycles ignores the influence factors and goes by the object's ray visibility
+        ob.visible_volume_scatter = False
         strength = float(ob.get('dlr_fog', 0.0))
         if strength <= 0:
             continue
@@ -166,6 +168,8 @@ def light_fog(coll, lights):
         copy.data.energy = ob.data.energy * strength * 4 / (SCATTER_SHARE * DENSITY_FIT)
         copy.data.volume_factor = 1.0
         copy.data.diffuse_factor = copy.data.specular_factor = copy.data.transmission_factor = 0.0
+        copy.visible_diffuse = copy.visible_glossy = copy.visible_transmission = False
+        copy.visible_volume_scatter = True
         # the shadow pool is already full on big maps, and volume shadows are off by default
         copy.data.use_shadow = False
         # a barn ended by its mask's cap keeps its window to the range here (map_environment.eevee_cutoff)
