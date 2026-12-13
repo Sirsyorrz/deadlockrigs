@@ -2131,6 +2131,8 @@ class DLRIG_PT_physics(bpy.types.Panel):
     bl_category = CATEGORY
     bl_label = 'Physics (hair, cloth)'
     bl_parent_id = 'DLRIG_PT_main'
+    # after the add-on's Retarget Animation, which registers later and should follow Game Animations
+    bl_order = 1
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
@@ -2399,6 +2401,7 @@ def make_group_panel(title):
         bl_category = CATEGORY
         bl_label = 'Sliders: ' + title
         bl_parent_id = 'DLRIG_PT_main'
+        bl_order = 1
         bl_options = {'DEFAULT_CLOSED'}
 
         @classmethod
