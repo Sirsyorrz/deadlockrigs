@@ -2620,7 +2620,7 @@ arm['dlrig_physics'] = txt
 if HAVE_CLIPS:
     arm['anim_library'] = '//' + os.path.basename(hero.anims_blend)
     # the add-on's copy of rigdata/ is not ours to rewrite
-    if RIGDATA and not os.environ.get('DLRIG_ADDON') and os.environ.get('DLRIG_MESH_REPLACED') != '1':
+    if RIGDATA and not os.environ.get('DLRIG_ADDON') and os.environ.get('DLRIG_MESH_REPLACED', '0') == '0':
         os.makedirs(os.path.dirname(hero.rigdata), exist_ok=True)
         json.dump(RIGDATA, open(hero.rigdata, 'w'), indent=1, sort_keys=True)
 for o in bpy.data.objects:

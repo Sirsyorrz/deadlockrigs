@@ -15,8 +15,22 @@ FACES = os.path.join(ROOT, 'faces')
 # hero's own data (heroes.json entry, rigdata, face spec) are caught by rig_stamp's hash without a bump.
 RIG_BUILDER = 8
 # heroes.json keys made for the game's own meshes, left out when a mod swaps the model (pipeline.py sets
-# DLRIG_MESH_REPLACED): the rig is built like a hero without a face
+# DLRIG_MESH_REPLACED=1): the rig is built like a hero without a face. With DLRIG_MESH_REPLACED=face the mod keeps the
+# game's face (facefit.py), so the face and the splits of its pieces stay.
 MESH_KEYS = ('split', 'face', 'drop', 'drop_materials')
+
+
+def face_pieces(face):
+    """The names the face build reads geometry from: its part and mesh, mesh-named eyes, tongue mesh, riders, pins
+    and followers. Each is a heroes.json split piece, a model mesh or (eyes) a material."""
+    names = {face['part'], face.get('mesh', face['part'])}
+    for key in ('eyes', 'tongue_mesh'):
+        if isinstance(face.get(key), str):
+            names.add(face[key])
+    names.update(face.get('ride', []))
+    names.update(face.get('pin', {}))
+    names.update(face.get('follow', {}))
+    return sorted(names)
 
 
 def heroes():
@@ -29,8 +43,15 @@ class Hero:
         if cfg is None:
             sys.exit(f'unknown hero {slug!r}; see heroes.json')
         self.stamp_cfg = cfg
-        if os.environ.get('DLRIG_MESH_REPLACED') == '1':
+        replaced = os.environ.get('DLRIG_MESH_REPLACED')
+        if replaced in ('1', 'face'):
             cfg = {k: v for k, v in cfg.items() if k not in MESH_KEYS}
+        if replaced == 'face' and 'face' in self.stamp_cfg:
+            cfg['face'] = self.stamp_cfg['face']
+            pieces = face_pieces(cfg['face'])
+            split = {k: v for k, v in self.stamp_cfg.get('split', {}).items() if k in pieces}
+            if split:
+                cfg['split'] = split
         self.cfg = cfg
         self.slug = slug
         self.name = cfg['name']

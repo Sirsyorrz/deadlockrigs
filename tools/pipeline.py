@@ -62,6 +62,8 @@ DEV_STEPS = ['extract', 'data', 'base', 'anims', 'rig', 'test']
 ALL_STEPS = DEV_STEPS + ['export_anims', 'clean']
 # Source2Viewer's share of export_anims (haze: 6 s of 36), the rest is anims.py
 ANIM_GLB_SHARE = 0.15
+RAW_GLB_FLAGS = ('--gltf_export_format', 'glb', '--gltf_export_materials', '--gltf_textures_adapt',
+                 '--gltf_export_extras')
 # Blender output worth showing; the rest goes to the build log
 SHOW = re.compile(r'^(meshes|baked light|reflections:|fog:|materials:|shape keys|wrote|mesh without|collar|IK |skipping|WARNING|twist|mirror|clips|'
                   r'(morph|bone|hand-made) keys|dumped|tails|PASS|FAIL)|Error|Traceback')
@@ -357,12 +359,13 @@ class Builder:
     def python_script(self, h, script, *args):
         self.run([self.python, os.path.join(TOOLS, script), *args], h)
 
-    def s2v_files(self, h, files, out_dir, *flags, stdout_file=None):
+    def s2v_files(self, h, files, out_dir, *flags, stdout_file=None, game=False):
         """Source2Viewer on game files (paths with _c). From mods: the files are taken as the game loads them
         (first mounted vpk that has them) into a vpk of their own, opened with the game's gameinfo.gi, so what they
         load (materials, textures, meshes) comes through the same search paths as in game, mods first. Opening
-        pak01_dir.vpk itself would read all of that from pak01, which Source2Viewer searches before anything else."""
-        if self.from_mods:
+        pak01_dir.vpk itself would read all of that from pak01, which Source2Viewer searches before anything else.
+        game: the game's own files, mods or not."""
+        if self.from_mods and not game:
             src = h.path('modsrc')
             vpk = os.path.join(src, hashlib.sha1('\n'.join(sorted(files)).encode()).hexdigest()[:12] + '_dir.vpk')
             if not os.path.exists(vpk):
@@ -390,8 +393,7 @@ class Builder:
 
     def extract(self, h):
         if not os.path.exists(h.raw_glb):
-            self.s2v_export(h, h.path('raw'), '--gltf_export_format', 'glb', '--gltf_export_materials',
-                            '--gltf_textures_adapt', '--gltf_export_extras')
+            self.s2v_export(h, h.path('raw'), *RAW_GLB_FLAGS)
         if not os.path.exists(h.vmdl):
             self.s2v_export(h, h.path('dec'), '-d')
             if not self.keep:
@@ -408,8 +410,7 @@ class Builder:
             self.s2v_files(h, [vmat + '_c'], h.path('raw'), '-d')
         for _key, cfg, glb in h.extra_models:
             if not os.path.exists(glb):
-                self.s2v_files(h, [cfg['model'] + '_c'], h.path('raw'), '--gltf_export_format', 'glb',
-                               '--gltf_export_materials', '--gltf_textures_adapt', '--gltf_export_extras')
+                self.s2v_files(h, [cfg['model'] + '_c'], h.path('raw'), *RAW_GLB_FLAGS)
             if os.path.exists(glb):
                 s2v_compat.strip_materials(glb)
         self.motion_textures(h)
@@ -527,6 +528,27 @@ class Builder:
     def clean(self, h):
         shutil.rmtree(h.dir, ignore_errors=True)
 
+    def face_fits(self, h):
+        """Whether the face data still fits a model a mod swaps (facefit.py): a mod that only changes the body
+        keeps the game's head, just renumbered."""
+        if not os.path.exists(h.raw_glb):
+            self.s2v_export(h, h.path('raw'), *RAW_GLB_FLAGS)
+        check = h.path('facefit')
+        shutil.rmtree(check, ignore_errors=True)
+        # materials for their names only; the textures that come with them are thrown away
+        self.s2v_files(h, [h.model + '_c'], check, '--gltf_export_format', 'glb', '--gltf_export_materials',
+                       game=True)
+        out = os.path.join(check, 'fit.json')
+        try:
+            self.python_script(h, 'facefit.py', h.slug, os.path.join(check, h.model[:-len('.vmdl')] + '.glb'),
+                               h.raw_glb, out)
+            fit = json.load(open(out, encoding='utf-8'))
+        except (BuildError, OSError, ValueError) as e:
+            fit = {'fits': False, 'why': str(e).split('\n')[0]}
+        shutil.rmtree(check, ignore_errors=True)
+        log('  the face fits the mod' if fit['fits'] else '  the face does not fit the mod: ' + fit['why'])
+        return fit['fits']
+
     def check_source(self, h):
         """Drops files kept from a build with other mods (or none), which the steps would otherwise reuse."""
         shutil.rmtree(h.path('modsrc'), ignore_errors=True)
@@ -551,11 +573,15 @@ class Builder:
         log(f'== {h.name} ({h.model}): {" ".join(steps)}')
         self.from_mods = mods.touching(self.pak, h.models) if self.hero_mods else []
         self.check_source(h)
+        os.environ['DLRIG_MESH_REPLACED'] = '0'
         replaced = bool(self.from_mods) and mods.replaces_mesh(self.pak, h.model + '_c')
-        os.environ['DLRIG_MESH_REPLACED'] = '1' if replaced else '0'
         os.environ['DLRIG_FROM_MODS'] = '1' if self.from_mods else '0'
         if replaced:
-            log('  the mod swaps the model: built without face keys')
+            log('  the mod swaps the model')
+            face = bool(h.face) and self.face_fits(h)
+            os.environ['DLRIG_MESH_REPLACED'] = 'face' if face else '1'
+            if h.face and not face:
+                log('  built without face keys')
             h = hero_mod.Hero(slug)
         for i, step in enumerate(steps):
             self.begin_step(i, len(steps), step)
