@@ -32,6 +32,8 @@ import os
 import bpy
 from bpy.app.handlers import persistent
 
+from . import dropshadow
+
 PROBE_GROUP = 'Deadlock probe light'
 FACES_GROUP = 'Deadlock probe faces'
 FACES_VERSION = 1
@@ -519,7 +521,7 @@ def rig_meshes(scene):
 
 
 MAP_COLLECTION_KEYS = ('dlr_map', 'dlr_crop_of', 'dlr_npcs')
-MAP_OBJECT_KEYS = ('dlr_barn_mask', 'dlr_crop_box', 'dlr_collision')
+MAP_OBJECT_KEYS = ('dlr_barn_mask', 'dlr_crop_box', 'dlr_collision', dropshadow.KEY)
 
 
 def other_objects(scene, rigs):
@@ -597,6 +599,7 @@ def light_rigs(scene):
     group = rig_group(faces, reflections)
     group.nodes['Tonemap scale'].outputs[0].default_value = 2.0 ** map_exposure(scene)
     rigs = set(rig_meshes(scene))
+    dropshadow.ensure(scene, rigs)
     rig_mats = {slot.material for ob in rigs for slot in ob.material_slots if slot.material}
     done = sum(light_material(m, group) for m in rig_mats)
     others = {slot.material for ob in other_objects(scene, rigs) for slot in ob.material_slots if slot.material}
@@ -700,10 +703,12 @@ def draw(layout, context):
 
 def register():
     bpy.utils.register_class(DLR_OT_light_rigs)
+    dropshadow.register()
     bpy.app.handlers.depsgraph_update_post.append(on_depsgraph)
 
 
 def unregister():
+    dropshadow.unregister()
     if on_depsgraph in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph)
     for timer in (relight, sync_edited):
