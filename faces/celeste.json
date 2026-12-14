@@ -26,7 +26,7 @@
   "lid_up_{s}": {"any": [{"all": [{"piece": "skin"}, {"sphere": "eye_{s}", "r": 27, "soft": 10}, {"lid": "{s}", "part": "upper"}]},
                          "lashes_{s}"]},
   "lid_lo_{s}": {"all": [{"piece": "skin"}, {"sphere": "eye_{s}", "r": 27, "soft": 10}, {"lid": "{s}", "part": "lower"}]},
-  "brow_{s}": {"all": [{"any": [{"piece": "skin"}, "brow_card_{s}"]}, {"box": [42, -92, 66], "size": [32, 24, 14], "soft": 0.8},
+  "brow_{s}": {"all": [{"any": [{"piece": "skin"}, "brow_card_{s}"]}, {"not": {"sphere": "eye_{s}", "r": 21, "soft": 6}}, {"box": [42, -92, 66], "size": [32, 24, 14], "soft": 0.8},
                        {"not": "lid_lo_{s}"}]},
   "brow_lift_{s}": {"all": [{"piece": "skin"}, {"not": {"sphere": "eye_{s}", "r": 22, "soft": 7}}, {"not": "lid_lo_{s}"},
                             {"box": [42, -92, 80], "size": [36, 26, 56], "soft": 1.0}, {"half": [40, 0, 0], "n": [-1, 0, 0], "soft": 28},
