@@ -405,7 +405,15 @@
   "slug": "deadman_danny",
   "name": "Deadman Danny",
   "codename": "deadpack",
-  "model": "models/heroes_wip/deadpack/deadpack.vmdl"
+  "model": "models/heroes_wip/deadpack/deadpack.vmdl",
+  "split": {
+   "weapon_glass": {
+    "mats": [
+     "deapack_weapon_glass"
+    ],
+    "mesh": "deadpack_model"
+   }
+  }
  },
  {
   "slug": "drifter",
