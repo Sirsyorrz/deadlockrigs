@@ -1,7 +1,14 @@
 {
  "open": true,
  "eyes": {"gaze": [0, -1, 0], "lid_axis": [1, 0, 0], "up": 12, "down": 14, "in": 18, "out": 18},
+ "rest": [{"move": "lipz8_{s}", "by": [0, 0, -0.1], "sym": true}, {"move": "lipz12_{s}", "by": [0, 0, -0.25], "sym": true}, {"move": "lipz16_{s}", "by": [0, 0, 0.2], "sym": true}, {"move": "lipz19_{s}", "by": [0, 0, -0.5], "sym": true}, {"move": "lipz23_{s}", "by": [0, 0, 0.45], "sym": true}, {"move": "lipz27_{s}", "by": [0, 0, 0.9], "sym": true}],
  "regions": {
+  "lipz8_{s}": {"all": [{"piece": "skin"}, {"sphere": [7.7, -120.2, -31.7], "r": 0.5, "soft": 2}]},
+  "lipz12_{s}": {"all": [{"piece": "skin"}, {"sphere": [11.6, -119.0, -31.2], "r": 0.5, "soft": 2}]},
+  "lipz16_{s}": {"all": [{"piece": "skin"}, {"sphere": [15.5, -117.3, -31.6], "r": 0.5, "soft": 2}]},
+  "lipz19_{s}": {"all": [{"piece": "skin"}, {"sphere": [19.0, -114.0, -30.8], "r": 0.5, "soft": 2}]},
+  "lipz23_{s}": {"all": [{"piece": "skin"}, {"sphere": [23.1, -111.3, -32.7], "r": 0.5, "soft": 2}]},
+  "lipz27_{s}": {"all": [{"piece": "skin"}, {"sphere": [27.1, -107.7, -32.4], "r": 0.5, "soft": 2}]},
   "seam": {"not": {"ramp": [0.85, 1.0], "of": {"bone": "head"}}},
   "bag_up": {"bag": "upper"},
   "bag_lo": {"bag": "lower"},
