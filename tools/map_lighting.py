@@ -904,6 +904,93 @@ def apply_alpha_test(mat, bsdf, floats):
     return True
 
 
+UV_DENSITY = 'dlr_uvd'
+
+
+def alpha_test_texture(mat):
+    """The image texture node whose Alpha feeds the alpha test's cut, or None."""
+    test = next((n for n in mat.node_tree.nodes if n.type == 'MATH' and n.operation == 'LESS_THAN'
+                 and n.inputs[0].is_linked), None) if mat and mat.node_tree else None
+    stack, seen = [test] if test else [], set()
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        for sock in node.inputs:
+            for link in sock.links:
+                if link.from_node.type == 'TEX_IMAGE' and link.from_socket.name == 'Alpha' and link.from_node.image:
+                    return link.from_node
+                stack.append(link.from_node)
+    return None
+
+
+def add_uv_density(meshes, mats):
+    """Per face UV_DENSITY on faces of alpha-tested materials: how many texels of the material's full size alpha
+    image one metre of the face spans, as 2x anisotropic filtering picks its mip (max(long axis / 2, short axis) of
+    the UV jacobian). The game's mipmapped alpha test drops thin far detail (the garland bulbs) by it; Cycles' own
+    filtering keeps them. Faces of other materials get 0. Returns how many meshes got it."""
+    sizes = {}
+    for mat in mats:
+        tex = alpha_test_texture(mat)
+        if tex is not None and tex.image.size[0] and tex.image.size[1]:
+            uv = source_of(tex.inputs['Vector'])
+            sizes[mat] = (*tex.image.size, uv.node.uv_map if uv and uv.node.type == 'UVMAP' else '')
+    done, seen = 0, set()
+    for ob in meshes:
+        me = ob.data
+        if me in seen or me.library or not any(s.material in sizes for s in ob.material_slots):
+            continue
+        seen.add(me)
+        n = len(me.polygons)
+        if not n or not me.uv_layers:
+            continue
+        co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+        me.vertices.foreach_get('co', co)
+        m = np.array(ob.matrix_world, dtype=np.float64)
+        co = co.reshape(-1, 3) @ m[:3, :3].T
+        start = np.empty(n, dtype=np.int32)
+        me.polygons.foreach_get('loop_start', start)
+        mat_index = np.empty(n, dtype=np.int32)
+        me.polygons.foreach_get('material_index', mat_index)
+        loop_vert = np.empty(len(me.loops), dtype=np.int32)
+        me.loops.foreach_get('vertex_index', loop_vert)
+        values = np.zeros(n, dtype=np.float32)
+        loops = np.stack([start, start + 1, start + 2], axis=1)
+        for index, slot in enumerate(ob.material_slots):
+            if slot.material not in sizes:
+                continue
+            faces = np.nonzero(mat_index == index)[0]
+            if not len(faces):
+                continue
+            w, h, uv_name = sizes[slot.material]
+            layer = me.uv_layers.get(uv_name) if uv_name else None
+            layer = layer or next((l for l in me.uv_layers if l.active_render), me.uv_layers[0])
+            uv = np.empty(len(me.loops) * 2, dtype=np.float64)
+            layer.data.foreach_get('uv', uv)
+            uv = uv.reshape(-1, 2) * (w, h)
+            lp = loops[faces]
+            p = co[loop_vert[lp]]
+            e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+            normal = np.cross(e1, e2)
+            area = np.linalg.norm(normal, axis=1)
+            ok = area > 1e-12
+            len1 = np.linalg.norm(e1, axis=1)
+            x = e1 / np.maximum(len1, 1e-12)[:, None]
+            y = np.cross(normal / np.maximum(area, 1e-12)[:, None], x)
+            # edges in the face's own 2D frame (P) and in texels (T): texels per metre = T P^-1
+            P = np.stack([np.stack([len1, (e2 * x).sum(1)], 1), np.stack([np.zeros_like(len1), (e2 * y).sum(1)], 1)], 1)
+            t = uv[lp]
+            T = np.stack([t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]], 2)
+            P[~ok] = np.eye(2)
+            sv = np.linalg.svd(T @ np.linalg.inv(P), compute_uv=False)
+            values[faces] = np.where(ok, np.maximum(sv[:, 0] / 2, sv[:, 1]), 0.0)
+        attr = me.attributes.get(UV_DENSITY) or me.attributes.new(UV_DENSITY, 'FLOAT', 'FACE')
+        attr.data.foreach_set('value', values)
+        done += 1
+    return done
+
+
 def apply_vmat(mat, glass_masks=None, layer_textures=None):
     """What the glTF export loses of the game's shading: unlit and additive materials show their colour as it is,
     glass lets the scene through, and self-illumination is scaled by g_flSelfIllumScale. Returns 'unlit', 'glass',

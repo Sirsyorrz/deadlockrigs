@@ -160,6 +160,9 @@ mats = list(mats)
 map_lighting.detach_outputs(mats)
 map_lighting.prefetch_average_colors(map_lighting.colour_texture_files(mats, layer_textures))
 kinds = [map_lighting.apply_vmat(m, glass_masks, layer_textures) for m in tracked(mats, 'props', 'materials')]
+alpha_tested = [m for m in mats if map_lighting.vmat_params(m)[0].get('F_ALPHA_TEST')]
+print(f'alpha test texel density: {map_lighting.add_uv_density(meshes, alpha_tested)} meshes, '
+      f'{len(alpha_tested)} materials')
 print(f'unlit meshes without shadows: {map_lighting.unlit_cast_no_shadows(meshes, dict(zip(mats, kinds)))}')
 print(f'materials: {kinds.count("unlit")} unlit, {kinds.count("glass")} glass, '
       f'{kinds.count("self_illum")} self-illuminated, {kinds.count("overlay")} decals, {kinds.count("veil")} veils')
