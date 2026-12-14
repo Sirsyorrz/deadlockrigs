@@ -1,5 +1,6 @@
-"""Export to Game: the rig's action written over one of the hero's game clips (.vnmclip_c) in a mod VPK in the game's
-addons folder, so the game plays it in place of the stock animation. The stock clip is the template: its events, sync track and root motion stay, only the bone tracks change.
+"""Export to Game: the rig's action written over one of the hero's game clips (.vnmclip_c), saved as a mod VPK the
+user installs (in the game's addons folder or a mod manager), so the game plays it in place of the stock animation.
+The stock clip is the template: its events, sync track and root motion stay, only the bone tracks change.
 
 The rig's bones carry the game's names and are posed in the game's own space up to a fixed map: armature space
 -> game model space is one rotation and scale for the whole rig (A) and a rigid offset per bone (from the rig's
@@ -16,8 +17,6 @@ from mathutils import Matrix, Quaternion, Vector
 from . import s2res, uitext, vnmclip
 from .effects import rig_of
 
-# the mod's own file inside the VPK, how a later export finds it among the other mods in addons/
-MARK = 'deadlockrigs/animations.txt'
 # the game's IK goal bones: the game's IK puts the hand or foot on them, so they move with the limb they goal
 TARGET = re.compile(r'IKTARGET|^weaponHand_')
 # a goal counts as on its limb end within this (game units, inches) in the stock clip
@@ -370,108 +369,19 @@ def target_clip(context, arm):
     return context.scene.dlr_anim_target.strip() or action_clip(context, arm)
 
 
-def addons_folder(pak):
-    return os.path.join(os.path.dirname(pak), 'addons')
-
-
-def mod_vpk(pak):
-    """Our VPK in the addons folder (the one holding MARK), or None."""
-    folder = addons_folder(pak)
+def write_vpk(path, files):
+    """A VPK at path holding {game path: bytes}, written beside it first so a failed write leaves no half file."""
+    tmp = path + '.tmp'
     try:
-        names = sorted(os.listdir(folder))
-    except OSError:
-        return None
-    mods = _tools('mods')
-    for n in names:
-        if re.fullmatch(r'pak\d\d_dir\.vpk', n):
-            path = os.path.join(folder, n)
-            try:
-                if MARK in mods.listing(path)[0]:
-                    return path
-            except Exception:
-                # another mod manager's file we can't read is none of ours
-                continue
-    return None
-
-
-def free_vpk(pak):
-    """The highest free pakNN_dir.vpk name in addons: mod managers fill from pak01 up, and pak01 wins over pak98, so
-    a mod made in a manager that replaces the same clip still shows."""
-    folder = addons_folder(pak)
-    taken = set(os.listdir(folder)) if os.path.isdir(folder) else set()
-    for i in range(98, 0, -1):
-        if f'pak{i:02d}_dir.vpk' not in taken:
-            return os.path.join(folder, f'pak{i:02d}_dir.vpk')
-    raise OSError('no free pakNN_dir.vpk name in the addons folder')
-
-
-def exported(pak):
-    """{game clip path: hero} in our VPK."""
-    vpk = mod_vpk(pak) if pak else None
-    if not vpk:
-        return {}
-    text = _tools('mods').read(vpk, MARK).decode('utf-8', 'replace')
-    out = {}
-    for line in text.splitlines():
-        hero, _, path = line.partition('\t')
-        if path:
-            out[path] = hero
-    return out
-
-
-def write_mod(pak, files, listed):
-    """Rewrites our VPK with files {game path: bytes} and the list {game path: hero}; no files left removes it."""
-    vpk = mod_vpk(pak)
-    if not files:
-        if vpk:
-            os.remove(vpk)
-        return None
-    vpk = vpk or free_vpk(pak)
-    os.makedirs(os.path.dirname(vpk), exist_ok=True)
-    mark = ''.join(f'{hero}\t{path}\n' for path, hero in sorted(listed.items()))
-    tmp = vpk + '.tmp'
-    try:
-        _tools('mods').write(tmp, {**files, MARK: mark.encode()})
-        os.replace(tmp, vpk)
+        _tools('mods').write(tmp, files)
+        os.replace(tmp, path)
     except OSError as e:
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)
             except OSError:
                 pass
-        raise OSError(f'could not write {vpk} ({e.strerror or e}): close Deadlock and try again') from e
-    return vpk
-
-
-def mod_files(pak):
-    vpk = mod_vpk(pak)
-    if not vpk:
-        return {}
-    mods = _tools('mods')
-    return {p: mods.read(vpk, p) for p in mods.listing(vpk)[0] if p != MARK}
-
-
-def ensure_addons_mounted(pak):
-    """Adds 'Game citadel/addons' to gameinfo.gi's search paths (what mod managers add) when it isn't there.
-    Returns True when it had to."""
-    mods = _tools('mods')
-    if os.path.normpath(addons_folder(pak)) in [os.path.normpath(f) for f in mods.search_folders(pak)]:
-        return False
-    gi = os.path.join(os.path.dirname(pak), 'gameinfo.gi')
-    with open(gi, encoding='utf-8', newline='') as f:
-        text = f.read()
-    if mods.SESSION_MARK in text:
-        raise OSError('a Deadlock session from this add-on is running: quit it, then export again')
-    m = re.search(r'^([ \t]*)Game[ \t]+citadel[ \t]*\r?$', text, re.M)
-    if not m:
-        raise OSError("gameinfo.gi has no 'Game citadel' line to put the addons folder before")
-    eol = '\r\n' if '\r\n' in text else '\n'
-    line = f'{m.group(1)}Game\t\t\t\tcitadel/addons{eol}'
-    tmp = gi + '.dlrtmp'
-    with open(tmp, 'w', encoding='utf-8', newline='') as f:
-        f.write(text[:m.start()] + line + text[m.start():])
-    os.replace(tmp, gi)
-    return True
+        raise OSError(f'could not write {path} ({e.strerror or e})') from e
 
 
 def _clip_search(self, context, edit_text):
@@ -485,15 +395,26 @@ def _clip_search(self, context, edit_text):
 
 
 class DLR_OT_export_game_anim(bpy.types.Operator):
-    """Write the action over the scene's frame range into the game as the chosen clip of this hero, as a mod in
-    Deadlock's addons folder. Takes effect the next time Deadlock starts"""
+    """Save the action over the scene's frame range as a mod (.vpk) replacing the chosen game clip of this hero.
+    Install it yourself: Deadlock's citadel/addons folder or a mod manager"""
     bl_idname = 'dlr.export_game_anim'
     bl_label = 'Export to Game'
+    bl_options = {'REGISTER'}
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
+    filter_glob: bpy.props.StringProperty(default='*.vpk', options={'HIDDEN'})
 
     @classmethod
     def poll(cls, context):
         arm = rig_of(context.active_object)
         return arm is not None and arm.animation_data is not None and arm.animation_data.action is not None
+
+    def invoke(self, context, event):
+        arm = rig_of(context.active_object)
+        name = target_clip(context, arm) or 'animation'
+        folder = os.path.dirname(bpy.path.abspath(_last_dir[0] or bpy.data.filepath or '//'))
+        self.filepath = os.path.join(folder, f"{arm['dlrig']}_{name}.vpk")
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
 
     def execute(self, context):
         arm = rig_of(context.active_object)
@@ -511,17 +432,17 @@ class DLR_OT_export_game_anim(bpy.types.Operator):
             self.report({'ERROR'}, f"{name} isn't one of {arm['dlrig']}'s own clips (it may be shared with other "
                                    'characters or in an older format): pick another clip to replace')
             return {'CANCELLED'}
+        out = bpy.path.abspath(self.filepath)
+        if not out.lower().endswith('.vpk'):
+            out += '.vpk'
         first, last = clip_range(context)
         try:
-            files = mod_files(pak)
-            listed = exported(pak)
-            notes = []
+            files, notes = {}, []
             for path in paths:
                 files[path], more, count = build_clip(context, arm, pak, path, first, last)
-                listed[path] = arm['dlrig']
                 notes += [n for n in more if n not in notes]
-            vpk = write_mod(pak, files, listed)
-            added = ensure_addons_mounted(pak)
+            os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+            write_vpk(out, files)
         except (OSError, ValueError, LookupError) as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -530,51 +451,16 @@ class DLR_OT_export_game_anim(bpy.types.Operator):
             traceback.print_exc()
             self.report({'ERROR'}, f'Export failed: {type(e).__name__}: {e}')
             return {'CANCELLED'}
+        _last_dir[0] = out
         for n in notes:
             self.report({'WARNING'}, n)
-        for path in paths:
-            _data, winner = _tools('mods').find(pak, path)
-            if winner and os.path.normpath(winner) != os.path.normpath(vpk):
-                self.report({'WARNING'}, f'{os.path.basename(winner)} in {os.path.dirname(winner)} also replaces '
-                                         f'{name} and loads first')
-        if added:
-            self.report({'INFO'}, 'Added the addons folder to gameinfo.gi')
         also = f' ({len(paths)} game clips of that name)' if len(paths) > 1 else ''
-        self.report({'INFO'}, f'{name}{also}: {count} frames written to {vpk}. Restart Deadlock to see it')
+        self.report({'INFO'}, f'{name}{also}: {count} frames saved to {out}')
         return {'FINISHED'}
 
 
-def clip_name(path):
-    return path.rsplit('/', 1)[1][:-len('.vnmclip_c')]
-
-
-class DLR_OT_remove_game_anim(bpy.types.Operator):
-    """Put the stock animation back: remove this clip from the exported animations mod (every exported clip when
-    none is given)"""
-    bl_idname = 'dlr.remove_game_anim'
-    bl_label = 'Remove Exported Animation'
-    hero: bpy.props.StringProperty(options={'SKIP_SAVE'})
-    clip: bpy.props.StringProperty(options={'SKIP_SAVE'})
-
-    def execute(self, context):
-        pak = game_pak(context)
-        if not pak:
-            self.report({'ERROR'}, 'Deadlock not found: set its folder in the add-on preferences')
-            return {'CANCELLED'}
-        try:
-            files = mod_files(pak)
-            listed = exported(pak)
-            gone = [p for p, hero in listed.items()
-                    if not self.clip or (hero == self.hero and clip_name(p) == self.clip)]
-            for p in gone:
-                files.pop(p, None)
-                listed.pop(p, None)
-            write_mod(pak, files, listed)
-        except OSError as e:
-            self.report({'ERROR'}, str(e))
-            return {'CANCELLED'}
-        self.report({'INFO'}, f'Removed {len(gone)} exported clip(s): restart Deadlock for the stock ones')
-        return {'FINISHED'}
+# where the last export went, so the next one opens there
+_last_dir = ['']
 
 
 class DLR_PT_export_game_anim(bpy.types.Panel):
@@ -601,25 +487,11 @@ class DLR_PT_export_game_anim(bpy.types.Panel):
         if name:
             uitext.label(context, layout, f'Frames {first}-{last} replace {name}', icon='ACTION')
         layout.operator('dlr.export_game_anim', icon='EXPORT')
-        uitext.label(context, layout, 'Restart Deadlock after exporting.', icon='INFO')
-        try:
-            pak = game_pak(context)
-            done = exported(pak) if pak else {}
-        except Exception:
-            done = {}
-        mine = sorted({clip_name(p) for p, hero in done.items() if hero == arm['dlrig']})
-        if mine:
-            col = layout.column(align=True)
-            col.label(text='Exported')
-            for clip in mine:
-                row = uitext.label(context, col, clip, buttons=1)
-                op = row.operator('dlr.remove_game_anim', text='', icon='X')
-                op.hero, op.clip = arm['dlrig'], clip
-        if done:
-            layout.operator('dlr.remove_game_anim', text='Remove All Exported', icon='TRASH')
+        uitext.label(context, layout, "Saves a mod (.vpk). Install it in Deadlock's citadel/addons folder or with "
+                     'a mod manager.', icon='INFO')
 
 
-CLASSES = (DLR_OT_export_game_anim, DLR_OT_remove_game_anim)
+CLASSES = (DLR_OT_export_game_anim,)
 PANELS = (DLR_PT_export_game_anim,)
 _parent = [None]
 

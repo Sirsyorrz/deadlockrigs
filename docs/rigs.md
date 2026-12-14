@@ -40,12 +40,12 @@ rebuild" under the hero list. Rebuild Rig keeps the previous one as `<hero>_rig.
 - **Export Animations** once per hero to get its game clips, then use **Game Animations** to load them.
 - **Clip Effects** adds the particle effects for the loaded clips: Add Clip Effects for what the animation itself
   plays, Add Ability Effects for the ability's buffs, domes and auras.
-- **Export to Game** (under Game Animations) puts your edit of a game clip into the game: load a clip as a new action,
-  change it, Export to Game. It writes the clip into a mod in Deadlock's `citadel/addons` folder (and adds that folder
-  to gameinfo.gi if it isn't there), replacing the hero's clip of that name, or the one picked under Replace clip.
-  Restart Deadlock to see it. Arms and legs follow your edit (the game's IK targets move with the hands and feet); the
-  hero's travel stays the game's. Additive clips (aim and flinch layers) and clips the hero shares from another
-  skeleton can't be replaced. Remove an export with its X, or Remove All Exported.
+- **Export to Game** (under Game Animations) turns your edit of a game clip into a mod: load a clip as a new action,
+  change it, Export to Game, and pick where to save the .vpk and its name. It replaces the hero's clip of that name,
+  or the one picked under Replace clip. Installing it is up to you: put it in Deadlock's `citadel/addons` folder as
+  `pakNN_dir.vpk` (with `Game citadel/addons` in gameinfo.gi), or add it with a mod manager. Arms and legs follow your
+  edit (the game's IK targets move with the hands and feet); the hero's travel stays the game's. Additive clips (aim
+  and flinch layers) and clips the hero shares from another skeleton can't be replaced.
 - **Retarget Animation** (under Hero Rig) puts an animation from another skeleton onto the hero. Bones the name rules
   miss go in the **Bone Map**. Insert at frame adds the clip into the current action; legs FK, IK and plant keep
   the feet out of the floor.
