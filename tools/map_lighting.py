@@ -993,8 +993,26 @@ def add_uv_density(meshes, mats):
 
 MIP_LOD_GROUP = 'Deadlock alpha mip level'
 PIXEL_ANGLE = 'Pixel angle'
-# 1920x1080 at a 60 degree vertical field of view, until a driver follows the scene camera
-DEFAULT_PIXEL_ANGLE = 2 * math.tan(math.radians(30)) / 1080
+# sensor_fit as a driver sees it: AUTO 0, HORIZONTAL 1, VERTICAL 2. A simple expression, so it runs with
+# Python scripts off; 0 (the full texture) without a camera
+PIXEL_ANGLE_EXPR = ('(sh if fit == 2 else sw) / max(lens, 0.001) / '
+                    'max((ry if fit == 2 else (rx if fit == 1 else max(rx, ry))) * pct / 100, 1)')
+
+
+def drive_pixel_angle(socket):
+    """The angle one pixel of the active scene's camera spans at its render size (linked maps follow the scene
+    they're in)."""
+    driver = socket.driver_add('default_value').driver
+    driver.type = 'SCRIPTED'
+    for name, path in (('lens', 'camera.data.lens'), ('sw', 'camera.data.sensor_width'),
+                       ('sh', 'camera.data.sensor_height'), ('fit', 'camera.data.sensor_fit'),
+                       ('rx', 'render.resolution_x'), ('ry', 'render.resolution_y'),
+                       ('pct', 'render.resolution_percentage')):
+        var = driver.variables.new()
+        var.name, var.type = name, 'CONTEXT_PROP'
+        var.targets[0].context_property = 'ACTIVE_SCENE'
+        var.targets[0].data_path = path
+    driver.expression = PIXEL_ANGLE_EXPR
 
 
 def mip_lod_group():
@@ -1002,7 +1020,7 @@ def mip_lod_group():
     spans, UV_DENSITY x distance x the pixel's angle, more where the face is seen edge on. 0 or more."""
     def build(g):
         pixel = g.node('ShaderNodeValue', name=PIXEL_ANGLE, label=PIXEL_ANGLE)
-        pixel.outputs[0].default_value = DEFAULT_PIXEL_ANGLE
+        drive_pixel_angle(pixel.outputs[0])
         geo = g.node('ShaderNodeNewGeometry')
         facing = g.math('MAXIMUM', g.math('ABSOLUTE', g.vec('DOT_PRODUCT', geo.outputs['Incoming'],
                                                               geo.outputs['Normal'])), 0.05)
