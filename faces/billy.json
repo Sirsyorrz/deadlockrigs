@@ -74,10 +74,10 @@
   "mouthShrugUpper": [{"move": "lip_up_mid", "by": [0, -2, 3]}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0, -2, 4]}],
   "tongueOut": [{"key": "jawOpen", "times": 0.5, "mid": 0.7},
-                {"move": "tongue_tip", "by": [0, -75, -4]},
+                {"move": "tongue_tip", "by": [0, -68, -4]},
                 {"move": "tongue_lip_lo", "by": [0, -3, -6]}],
-  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}],
-  "jawOpen_mouthClose": [{"turn": "jaw", "about": "jaw_0", "axis": [1, 0, 0], "deg": -4}, {"move": "close_up", "by": [0, -2, -6]}]
+  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}, {"move": "tongue_tip", "by": [0, 3, -9]}],
+  "jawOpen_mouthClose": [{"turn": "jaw", "about": "jaw_0", "axis": [1, 0, 0], "deg": -8}, {"move": "close_up", "by": [0, -2, -6]}]
  },
  "mid": ["jawOpen", "tongueOut"],
  "controls": {
