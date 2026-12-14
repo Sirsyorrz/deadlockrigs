@@ -102,6 +102,9 @@ def fog_material(name, fog):
         if end > 0 and start < end else 1.0
     # the froxels stop at the draw distance
     fade = g.math('MULTIPLY', fade, g.math('LESS_THAN', inches, fog['draw_distance']))
+    # the game's froxel fog is only seen by the eye: in Cycles, bounce rays through it lit the surfaces with the fog
+    # lights' scatter (+30 % fog light in Midtown's Patron hall). Always 1 in EEVEE
+    fade = g.math('MULTIPLY', fade, g.node('ShaderNodeLightPath').outputs['Is Camera Ray'])
     extinction = g.math('MULTIPLY', density, fade)
     absorb = g.node('ShaderNodeVolumeAbsorption')
     absorb.inputs['Color'].default_value = (1, 1, 1, 1)
