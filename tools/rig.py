@@ -2638,6 +2638,15 @@ for o in bpy.data.objects:
     if o.type == 'MESH' and (o.find_armature() == arm or o.parent == arm):
         o['dlrig_mesh'] = hero.slug
 arm['dlrig_meshes_marked'] = 1
+# the bones each own mesh is weighted to: with Rig Meshes in Game off the game render folds those of a mesh the user
+# deleted. dlrig_part survives the .001 a second copy of the rig gets
+mesh_groups = {}
+for o in bpy.data.objects:
+    if o.type == 'MESH' and not o.get('dlrig_extra') and o.find_armature() == arm:
+        used = {g.group for v in o.data.vertices for g in v.groups if g.weight > 1e-4}
+        mesh_groups[o.name] = sorted(o.vertex_groups[i].name for i in used)
+        o['dlrig_part'] = o.name
+arm['mesh_groups'] = mesh_groups
 arm['rig_scale'] = SCALE
 
 if RIDER_IDLE:

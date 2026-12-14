@@ -848,7 +848,11 @@ class Puppet:
                 rest = bones[own_name].matrix_local.inverted()
             bind = _transform_matrix(inv_binds[i]).inverted()
             self.bones.append((own_name, rest @ BLENDER_FROM_GAME @ bind))
-        self.mesh_bones = _mesh_bones(arm, {name: i for i, name in enumerate(names)}) if bones else {}
+        index = {name: i for i, name in enumerate(names)}
+        self.mesh_bones = _mesh_bones(arm, index) if bones else {}
+        # the meshes the rig was built with (dlrig_part -> bones), to fold the ones the user deleted
+        self.built_meshes = {part: {index[g] for g in groups if g in index}
+                             for part, groups in arm.get('mesh_groups', {}).items()} if bones else {}
         self.bodygroups = {}  # group -> choice last sent
         self.turned_off = False
         self.render_only = not arm.visible_get()  # spawned for a render of a rig hidden in the viewport
@@ -872,13 +876,17 @@ class Puppet:
     def hidden_bones(self, depsgraph, render_hides):
         """Game bones that only carry meshes hidden in Blender's render (the Weapon/Pillow part toggles, bodygroup
         choices; during a render also a collection's Disable in Renders). The game model has no per-mesh switch, so
-        those bones go to scale 0 and fold their meshes away."""
-        hidden, shown = set(), set()
+        those bones go to scale 0 and fold their meshes away. So do the bones of meshes the user deleted."""
+        hidden, shown, present = set(), set(), set()
         for name, bones in self.mesh_bones.items():
             obj = bpy.data.objects.get(name)
             if obj is not None:
+                present.add(obj.get('dlrig_part', name))
                 off = obj.evaluated_get(depsgraph).hide_render or render_hides(name)
                 (hidden if off else shown).update(bones)
+        for part, bones in self.built_meshes.items():
+            if part not in present:
+                hidden.update(bones)
         return hidden - shown
 
     def render_hidden(self, render_hides):
