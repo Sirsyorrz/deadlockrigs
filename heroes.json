@@ -423,12 +423,15 @@
    "Head": [
     "unicorn_headv2",
     "unicorn_eye"
-   ]
+   ],
+   "Teeth": {"mats": ["unicorn_vc"], "mesh": "unicorn_body", "near": [0, -0.06, 1.995], "r": 0.035}
   },
   "face": {
    "part": "Head",
    "mesh": "Head",
-   "builder": "handkeys.py"
+   "builder": "handkeys.py",
+   "follow": {"Teeth": {"bones": ["head"], "rigid": {"z": 2.002, "upper": [0, -0.096, 2.0016],
+    "lower": [0, -0.09, 1.9886], "r": 0.008, "keys": ["jaw", "mouthClose", "tongueOut"]}}}
   },
   "extra_models": {
    "Star Dagger": {

@@ -212,26 +212,30 @@ if hero.face:
     if hero.face.get('follow'):
         from facerig import skin_followers
         scale = arm.data.bones[hero.face.get('bone', 'head')].head_local.z / 2.094
-    for part, bones in hero.face.get('follow', {}).items():
+    for part, spec in hero.face.get('follow', {}).items():
         ob = bpy.data.objects.get(hero.rename.get(part, part))
         if ob is None:
             print('WARNING: no mesh', part, 'to follow the face')
             continue
         nv = len(ob.data.vertices)
-        moving, wts, nears = skin_followers(ob, bones, head_world, scale)
-        if not len(moving):
+        followers = skin_followers(ob, spec, head_world, scale)
+        if not followers:
             print('WARNING:', part, 'does not touch the face')
             continue
         oinv = np.array(ob.matrix_world.inverted().to_3x3())
         ob_base = np.array([v.co for v in ob.data.vertices], np.float32)
         if not ob.data.shape_keys:
             ob.shape_key_add(name='Basis', from_mix=False)
+        # rigid pieces take only the jaw's keys: handkeys made the rest with them held still (Celeste's pucker
+        # pulls the corners in past her teeth)
+        only = spec.get('rigid', {}).get('keys') if isinstance(spec, dict) else None
         for name in keys.files:
             off = np.zeros((nv, 3))
-            off[moving] = keys[name][:n_head][nears[moving]].mean(1) * wts[moving, None]
+            for verts, ts, near, share in followers if only is None or name.startswith(tuple(only)) else []:
+                off[verts] = (share @ keys[name][:n_head][near]) * ts[:, None]
             kb = ob.data.shape_keys.key_blocks.get(name) or ob.shape_key_add(name=name, from_mix=False)
             kb.data.foreach_set('co', (ob_base + off @ oinv.T).astype(np.float32).ravel())
-        print('following the face:', ob.name, len(moving), 'vertices')
+        print('following the face:', ob.name, sum(len(f[0]) for f in followers), 'vertices')
     # bonekeys.py: keys on the other meshes the face bones move (eyes, teeth, tongue). The head gets every key too, as
     # the one rig.py drives; the others follow it
     for f in sorted(os.listdir(hero.data)):

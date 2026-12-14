@@ -143,8 +143,9 @@ for m in bpy.context.scene.objects:
     if part in hero.drop or not parts.get(part, True):
         continue
     # meshes that take the face keys themselves (Warden's hat with its chin strap, heroes.json face "follow") move
-    # with the skin instead of holding it still
-    if part in hero.face.get('follow', {}):
+    # with the skin instead of holding it still; rigid followers (Celeste's teeth) sit inside and still hold it
+    follow = hero.face.get('follow', {})
+    if part in follow and not (isinstance(follow[part], dict) and 'rigid' in follow[part]):
         continue
     q = np.empty(len(m.data.vertices) * 3, np.float32)
     m.data.vertices.foreach_get('co', q)

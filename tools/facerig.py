@@ -208,25 +208,63 @@ def world_co(ob, n=None):
     return co.reshape(-1, 3)[:n] @ m[:3, :3].T + m[:3, 3]
 
 
-def skin_followers(ob, bones, head_world, scale):
-    """A strap on the face (heroes.json face "follow": {mesh: [bones]}): its vertices on those bones that lie on the
-    skin, how much each follows (1 on the skin, 0 from 15 mm off it) and the 6 nearest head vertices."""
+def pieces_of(ob, on):
+    """Connected pieces among the vertices marked on: a list of vertex index arrays."""
+    parent = np.arange(len(on))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    ev = np.empty(len(ob.data.edges) * 2, np.int64)
+    ob.data.edges.foreach_get('vertices', ev)
+    for a, b in ev.reshape(-1, 2):
+        if on[a] and on[b]:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
+    idx = np.where(on)[0]
+    roots = np.array([find(i) for i in idx])
+    return [idx[roots == r] for r in np.unique(roots)]
+
+
+def skin_followers(ob, spec, head_world, scale):
+    """A mesh following the face (heroes.json face "follow": {mesh: [bones]} or {mesh: {"bones": [...], "rigid":
+    {...}}}): its vertices on those bones that follow the skin, as (vertices, share of the skin's move, head vertices,
+    each one's share). A strap follows the 6 nearest head vertices, fully on the skin, not from 15 mm off it.
+    "rigid" {"z", "upper", "lower", "r"} (world m) moves each piece whole (Celeste's teeth, split from her body): one
+    whose middle is above z with the skin within r of "upper" (the upper lip), the others with the skin around
+    "lower". The nearest skin to her teeth is the cup joining her lips, half upper and half jaw. Its "keys" (name
+    starts) are the only shape keys that move them (build.py); the face bones all do."""
+    if not isinstance(spec, dict):
+        spec = {'bones': spec}
+    groups = {g.index for g in ob.vertex_groups if g.name in spec['bones']}
+    co = world_co(ob)
+    on = np.array([sum(g.weight for g in v.groups if g.group in groups) >= 0.5 for v in ob.data.vertices], bool)
+    if 'rigid' in spec:
+        rg = spec['rigid']
+        out = []
+        # whole pieces: the back of her tongue is partly on neck_0
+        for piece in pieces_of(ob, np.ones(len(on), bool)):
+            if not on[piece].any():
+                continue
+            at = np.array(rg['upper'] if co[piece].mean(0)[2] >= rg['z'] else rg['lower'])
+            skin = np.where(np.linalg.norm(head_world - at, axis=1) < rg['r'])[0]
+            out.append((piece, np.ones(len(piece)), skin, np.full(len(skin), 1 / len(skin))))
+        return out
     tree = KDTree(len(head_world))
     for i, c in enumerate(head_world):
         tree.insert(c, i)
     tree.balance()
     near_d, far_d = 0.006 * scale, 0.015 * scale
-    groups = {g.index for g in ob.vertex_groups if g.name in bones}
-    co = world_co(ob)
-    wts, nears = np.zeros(len(co)), np.zeros((len(co), 6), int)
-    for v in ob.data.vertices:
-        if sum(g.weight for g in v.groups if g.group in groups) < 0.5:
-            continue
-        found = tree.find_n(co[v.index], 6)
-        wts[v.index] = np.clip((far_d - found[0][2]) / (far_d - near_d), 0, 1)
-        nears[v.index] = [f[1] for f in found]
-    moving = np.where(wts > 0)[0]
-    return moving, wts, nears
+    out = []
+    for i in np.where(on)[0]:
+        found = tree.find_n(co[i], 6)
+        t = np.clip((far_d - found[0][2]) / (far_d - near_d), 0, 1)
+        if t > 0:
+            out.append((np.array([i]), np.array([t]), np.array([f[1] for f in found]), np.full(6, 1 / 6)))
+    return out
 
 
 def carry_straps(hero, arm, head_ob, n_head):
@@ -238,29 +276,36 @@ def carry_straps(hero, arm, head_ob, n_head):
     deform = {b.name for b in arm.data.bones}
     head_groups = {g.index: g.name for g in head_ob.vertex_groups if g.name in deform}
     hv = head_ob.data.vertices
-    for part, bones in hero.face['follow'].items():
+    for part, spec in hero.face['follow'].items():
         ob = bpy.data.objects.get(hero.rename.get(part, part))
         if ob is None:
             continue
-        moving, wts, nears = skin_followers(ob, bones, head_world, scale)
+        followers = skin_followers(ob, spec, head_world, scale)
         own_names = {g.index: g.name for g in ob.vertex_groups}
-        for i in moving:
-            t = wts[i]
-            new = {}
-            for e in ob.data.vertices[i].groups:
-                new[own_names[e.group]] = e.weight * (1 - t)
-            for j in nears[i]:
+        count = 0
+        for verts, ts, near, share in followers:
+            skin = {}
+            for j, s in zip(near, share):
                 for e in hv[int(j)].groups:
                     if e.group in head_groups:
                         n = head_groups[e.group]
-                        new[n] = new.get(n, 0) + e.weight * t / len(nears[i])
-            for n, w in new.items():
-                g = ob.vertex_groups.get(n) or ob.vertex_groups.new(name=n)
-                if w > 1e-5:
-                    g.add([int(i)], w, 'REPLACE')
-                else:
-                    g.remove([int(i)])
-        print('face bones carry', ob.name, len(moving), 'vertices')
+                        skin[n] = skin.get(n, 0) + e.weight * s
+            for i, t in zip(verts, ts):
+                count += 1
+                new = {own_names[e.group]: e.weight * (1 - t) for e in ob.data.vertices[int(i)].groups}
+                for n, w in skin.items():
+                    new[n] = new.get(n, 0) + w * t
+                set_weights(ob, int(i), new)
+        print('face bones carry', ob.name, count, 'vertices')
+
+
+def set_weights(ob, i, new):
+    for n, w in new.items():
+        g = ob.vertex_groups.get(n) or ob.vertex_groups.new(name=n)
+        if w > 1e-5:
+            g.add([i], w, 'REPLACE')
+        else:
+            g.remove([i])
 
 
 def mouth_props(hero):
