@@ -1114,6 +1114,39 @@ def make_additive(mat):
     return True
 
 
+def see_through_back_faces(mat):
+    """Cycles ignores use_backface_culling, so a one-sided see-through card drew its back faces too: Midtown's
+    temple portal (a front and a back face 0.9 m apart) came out twice as bright as in EEVEE and the game. Camera
+    rays now pass through those back faces. EEVEE never shades them for the camera and its shadows and probes
+    aren't camera rays, so EEVEE renders the same. Opaque materials are left alone: a transparent closure would
+    make Cycles run the shader on every shadow ray. Run last, after the fog and the additive wrap. Returns whether
+    it applied."""
+    if not mat.use_backface_culling or not mat.node_tree:
+        return False
+    alpha, default = alpha_source(mat)
+    if alpha is None and default >= 1.0 and mat.surface_render_method != 'BLENDED':
+        return False
+    output = material_output(mat)
+    surface = source_of(output.inputs['Surface']) if output else None
+    if surface is None:
+        return False
+    g = Graph(mat.node_tree)
+    gate = g.math('MULTIPLY', g.node('ShaderNodeNewGeometry').outputs['Backfacing'],
+                  g.node('ShaderNodeLightPath').outputs['Is Camera Ray'])
+    mix = g.node('ShaderNodeMixShader')
+    g.put(mix.inputs[0], gate)
+    g.links.new(surface, mix.inputs[1])
+    g.links.new(g.node('ShaderNodeBsdfTransparent').outputs[0], mix.inputs[2])
+    g.links.new(mix.outputs[0], output.inputs['Surface'])
+    # Cycles writes the bloom AOV on every layer a camera ray passes, the skipped back faces included
+    bloom = bloom_input(mat)
+    if bloom is not None:
+        socket = bloom.node.inputs['Alpha']
+        drawn = g.math('MULTIPLY', source_of(socket) or socket.default_value, g.math('SUBTRACT', 1.0, gate))
+        g.put(socket, drawn)
+    return True
+
+
 def glass_mask(mat, glass_masks):
     """The glass mask (g_tGlass, red): the constant the material editor made the texture from, else the texture
     the build decompiled (glass_masks: texture path -> file). A float, a socket, or None."""

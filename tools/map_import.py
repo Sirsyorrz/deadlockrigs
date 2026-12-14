@@ -245,6 +245,7 @@ if (cube and sky_mips) or gradient:
 
 reached('fog')
 print(f'additive: {sum(map_lighting.make_additive(m) for m in mats)} lit materials')
+print(f'back faces: {sum(map_lighting.see_through_back_faces(m) for m in mats)} see-through one-sided materials')
 anim_textures = {path: os.path.join(lighting_dir, f) for path, f in (settings.get('anim_textures') or {}).items()}
 moving, moved = map_anim.animate(meshes, anim_textures)
 print(f'motion: {moving} scrolling or jittering materials, {moved} jittering meshes')
