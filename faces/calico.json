@@ -58,6 +58,8 @@
   "pucker_in": {"all": [{"piece": "skin"}, {"box": [0, -145, -60], "size": [30, 24, 20], "soft": 0.8}]},
   "pucker_fwd": {"all": [{"piece": "skin"}, {"box": [0, -150, -60], "size": [16, 14, 14], "soft": 1.0}]},
   "puff_{s}": {"all": [{"piece": "skin"}, {"box": [48, -118, -52], "size": [18, 26, 24], "soft": 1.2}]},
+  "close_up": {"all": ["upper_skin", {"box": [0, -148, -54], "size": [38, 22, 8], "soft": 0.5}]},
+  "close_lo": {"all": ["jaw", {"sphere": [0, -150, -62], "r": 40, "soft": 25}]},
   "roll_up": {"all": ["upper_skin", {"box": [0, -150, -50], "size": [24, 16, 10], "soft": 1.0}]},
   "roll_lo": {"all": ["lower_skin", {"box": [0, -148, -67], "size": [24, 16, 10], "soft": 1.0}]},
   "nose": {"all": [{"piece": "skin"}, "upper_skin", {"half": [0, -127, 0], "n": [0, -1, 0], "soft": 8},
@@ -102,7 +104,8 @@
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0, -3, 4]}],
   "tongueOut": [{"key": "jawOpen", "times": 0.5}, {"move": "lip_lo_mid", "by": [0, -3, -2]}, {"move": "lip_lo_{s}", "by": [0, -2, -1], "sym": true},
                 {"move": "lip_up_mid", "by": [0, 0, 3]}],
-  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}]
+  "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}],
+  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0, -35, -18], "axis": [1, 0, 0], "deg": -6}, {"move": "close_lo", "by": [0, -4.5, 0]}, {"move": "close_up", "by": [0, 0, -1]}]
  },
  "mid": ["jawOpen", "mouthClose", "tongueOut"],
  "controls": {
