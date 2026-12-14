@@ -295,7 +295,12 @@
   },
   "jaw_move": {
    "smooth": 3,
-   "of": "jaw"
+   "of": {
+    "any": [
+     "jaw",
+     "tongue"
+    ]
+   }
   },
   "seam": {
    "not": {
@@ -315,6 +320,24 @@
      ]
     }
    }
+  },
+  "tongue_tip": {
+   "all": [
+    "tongue",
+    {
+     "half": [
+      0,
+      -100,
+      0
+     ],
+     "n": [
+      0,
+      -1,
+      0
+     ],
+     "soft": 70
+    }
+   ]
   }
  },
  "keys": {
@@ -632,17 +655,50 @@
   ],
   "tongueOut": [
    {
-    "move": "tongue",
+    "key": "jawOpen",
+    "times": 0.3,
+    "mid": 0.7
+   },
+   {
+    "move": "tongue_tip",
     "by": [
      0,
-     -170,
-     -10
+     -80,
+     4
+    ],
+    "mid": 0.3
+   }
+  ],
+  "tongueOut_jawOpen": [
+   {
+    "key": "jawOpen",
+    "times": -0.3
+   },
+   {
+    "move": "tongue_tip",
+    "by": [
+     0,
+     4,
+     -24
     ]
+   }
+  ],
+  "jawOpen_mouthClose": [
+   {
+    "turn": "jaw_move",
+    "about": "jaw_0",
+    "axis": [
+     1,
+     0,
+     0
+    ],
+    "deg": -20
    }
   ]
  },
  "mid": [
-  "jawOpen"
+  "jawOpen",
+  "tongueOut"
  ],
  "controls": {
   "snap": false,
