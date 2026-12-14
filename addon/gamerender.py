@@ -3794,7 +3794,10 @@ class Link:
             # a client puppet (replays) takes no TurnOff, and folded bones leave its face drawn at rest
             away = puppet.render_hidden(self.render_hides) or (drawn and puppet.entity >= CLIENT_ONLY)
             hidden = range(len(puppet.bones)) if off else puppet.hidden_bones(depsgraph, self.render_hides)
-            arrived &= self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden, away)
+            moved = self._send_pose(puppet, arm.evaluated_get(depsgraph), hidden, away)
+            # a turned off entity isn't networked: the client keeps its old origin until TurnOn, and an undrawn
+            # model's culling doesn't matter (waiting for it cost every animation frame its 1 s settle)
+            arrived &= moved or puppet.turned_off
         for prop in list(self.props.values()):
             obj = bpy.data.objects.get(prop.obj_name)
             if obj is None:
@@ -3811,7 +3814,8 @@ class Link:
                     self.remove_prop(prop)
                     continue
                 hidden = range(len(prop.puppet.bones)) if off else ()
-                arrived &= self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj, hidden, off)
+                moved = self._send_pose(prop.puppet, arm.evaluated_get(depsgraph) if arm else obj, hidden, off)
+                arrived &= moved or prop.turned_off
                 continue
             if off and prop.transform_slot is None and prop.entity >= CLIENT_ONLY:
                 # no TurnOff without a server: the viewport spawns it again after the render
