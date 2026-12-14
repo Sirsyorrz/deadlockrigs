@@ -312,6 +312,20 @@ def build_clip(context, arm, pak, path, first, last):
         start = travel[0] @ stock_model[stock_frame[0]][root]
         root_offset = (A @ frames[names[root]][0]).inverted() @ start
 
+    # A model can be bound at another size than its clips' skeleton (Mina's bat is 1.04 larger), and the rig rests at
+    # the bind's: a bone whose location the action doesn't move (not keyed, cleared, or rebuilt by a twist or
+    # cloth-follow constraint) sits at the bind's offset from its parent. There the clip's offset is written, so the
+    # hero isn't drawn larger.
+    sk = model_info(pak, model)[2]
+    sk_index = {n: i for i, n in enumerate(sk.get('m_boneName', []))}
+    bind_offset = {}
+    for b in have:
+        p, i = parents[b], sk_index[names[b]]
+        mp = sk['m_nParent'][i]
+        if p >= 0 and mp >= 0 and sk['m_boneName'][mp] == names[p]:
+            bind_offset[b] = np.array(sk['m_bonePosParent'][i])
+    rebuilt = {b for b in have if {'Twist', 'Cloth Follow'} & set(pbs[names[b]].constraints.keys())}
+
     rot = np.zeros((count, len(names), 4))
     pos = np.zeros((count, len(names), 3))
     scale = np.ones((count, len(names)))
@@ -333,13 +347,37 @@ def build_clip(context, arm, pak, path, first, last):
                 pose[b] = pose[e] @ stock_model[sf][e].inverted() @ stock_model[sf][b]
             elif pose[b] is None:
                 pose[b] = pose[p] @ _matrix(stock.rot[sf, b], stock.pos[sf, b], stock.scale[sf, b])
+        # the root keeps its stock track, the bones the rig doesn't have keep theirs
+        local = {}
         for b, p in enumerate(parents):
-            # the root keeps its stock track, the bones the rig doesn't have keep theirs
             if p < 0 or (b not in have and b not in goals):
-                rot[f, b], pos[f, b], scale[f, b] = stock.rot[sf, b], stock.pos[sf, b], stock.scale[sf, b]
-            else:
-                rot[f, b], pos[f, b], scale[f, b] = _split(pose[p].inverted() @ pose[b])
+                local[b] = (stock.rot[sf, b], stock.pos[sf, b], stock.scale[sf, b])
+            elif b in have:
+                q, t, sc = _split(pose[p].inverted() @ pose[b])
+                if b in bind_offset and (b in rebuilt or np.abs(np.array(t) - bind_offset[b]).max() < 0.01):
+                    t = stock.pos[sf, b]
+                local[b] = (q, t, sc)
+        # the goals go on the limbs as written (lengths corrected), keeping their stock offset to the limb end
+        placed = [None] * len(names)
 
+        def place(b):
+            if placed[b] is None:
+                p = parents[b]
+                if b in goals:
+                    e = goals[b]
+                    placed[b] = place(e) @ stock_model[sf][e].inverted() @ stock_model[sf][b]
+                else:
+                    m = _matrix(*local[b])
+                    placed[b] = place(p) @ m if p >= 0 else m
+            return placed[b]
+        for b, p in enumerate(parents):
+            if b in goals:
+                local[b] = _split(place(p).inverted() @ place(b))
+            rot[f, b], pos[f, b], scale[f, b] = local[b]
+
+    if abs(fps - 30) > 1e-3:
+        notes.append(f'the scene runs at {fps:g} fps and game clips at 30: the export plays as Blender plays it at '
+                     f'{fps:g} (Output > Frame Rate 30 for the game timing)')
     if count != stock.frames:
         new = (count - 1) / fps if count > 1 else duration
         notes.append(f'{count} frames, the game clip has {stock.frames}')
