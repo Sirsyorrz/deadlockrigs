@@ -57,6 +57,11 @@
      1.08,
      1,
      0.06
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -72,6 +77,11 @@
      1.04,
      1,
      0.55
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -87,6 +97,11 @@
      1.12,
      1,
      1.25
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -102,6 +117,11 @@
      1.25,
      1,
      1.25
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -117,63 +137,76 @@
      0.78,
      1,
      0.78
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
   "eyeLookUpLeft": [
    {
-    "move": "eye_Left",
-    "by": [
+    "turn": "eye_Left",
+    "about": [
      0,
+     -12,
+     58.9
+    ],
+    "axis": [
+     1,
      0,
-     16
-    ]
-   },
-   {
-    "push": "eye_Left",
-    "by": 2.0
+     0
+    ],
+    "deg": -3.95
    }
   ],
   "eyeLookDownLeft": [
    {
-    "move": "eye_Left",
-    "by": [
+    "turn": "eye_Left",
+    "about": [
      0,
+     -12,
+     58.9
+    ],
+    "axis": [
+     1,
      0,
-     -16
-    ]
-   },
-   {
-    "push": "eye_Left",
-    "by": 2.0
+     0
+    ],
+    "deg": 3.95
    }
   ],
   "eyeLookOutLeft": [
    {
-    "move": "eye_Left",
-    "by": [
-     18,
+    "turn": "eye_Left",
+    "about": [
      0,
-     0
-    ]
-   },
-   {
-    "push": "eye_Left",
-    "by": 2.0
+     -12,
+     58.9
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "deg": 4.25
    }
   ],
   "eyeLookInLeft": [
    {
-    "move": "eye_Left",
-    "by": [
-     -18,
+    "turn": "eye_Left",
+    "about": [
      0,
-     0
-    ]
-   },
-   {
-    "push": "eye_Left",
-    "by": 2.0
+     -12,
+     58.9
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "deg": -4.25
    }
   ],
   "browDownLeft": [
@@ -189,7 +222,12 @@
      1,
      0
     ],
-    "deg": -14
+    "deg": -14,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    },
    {
     "scale": "eye_Left",
@@ -202,6 +240,11 @@
      1,
      1,
      0.85
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -218,7 +261,12 @@
      1,
      0
     ],
-    "deg": 10
+    "deg": 10,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    }
   ],
   "cheekSquintLeft": [
@@ -233,6 +281,11 @@
      1,
      1,
      0.8
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -248,6 +301,11 @@
      1.08,
      1,
      0.06
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -263,6 +321,11 @@
      1.04,
      1,
      0.55
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -278,6 +341,11 @@
      1.12,
      1,
      1.25
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -293,6 +361,11 @@
      1.25,
      1,
      1.25
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -308,63 +381,76 @@
      0.78,
      1,
      0.78
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
   "eyeLookUpRight": [
    {
-    "move": "eye_Right",
-    "by": [
+    "turn": "eye_Right",
+    "about": [
      0,
+     -12,
+     58.9
+    ],
+    "axis": [
+     1,
      0,
-     16
-    ]
-   },
-   {
-    "push": "eye_Right",
-    "by": 2.0
+     0
+    ],
+    "deg": -3.95
    }
   ],
   "eyeLookDownRight": [
    {
-    "move": "eye_Right",
-    "by": [
+    "turn": "eye_Right",
+    "about": [
      0,
+     -12,
+     58.9
+    ],
+    "axis": [
+     1,
      0,
-     -16
-    ]
-   },
-   {
-    "push": "eye_Right",
-    "by": 2.0
+     0
+    ],
+    "deg": 3.95
    }
   ],
   "eyeLookOutRight": [
    {
-    "move": "eye_Right",
-    "by": [
-     -18,
+    "turn": "eye_Right",
+    "about": [
      0,
-     0
-    ]
-   },
-   {
-    "push": "eye_Right",
-    "by": 2.0
+     -12,
+     58.9
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "deg": -4.25
    }
   ],
   "eyeLookInRight": [
    {
-    "move": "eye_Right",
-    "by": [
-     18,
+    "turn": "eye_Right",
+    "about": [
      0,
-     0
-    ]
-   },
-   {
-    "push": "eye_Right",
-    "by": 2.0
+     -12,
+     58.9
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "deg": 4.25
    }
   ],
   "browDownRight": [
@@ -380,7 +466,12 @@
      1,
      0
     ],
-    "deg": 14
+    "deg": 14,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    },
    {
     "scale": "eye_Right",
@@ -393,6 +484,11 @@
      1,
      1,
      0.85
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -409,7 +505,12 @@
      1,
      0
     ],
-    "deg": -10
+    "deg": -10,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    }
   ],
   "cheekSquintRight": [
@@ -424,6 +525,11 @@
      1,
      1,
      0.8
+    ],
+    "sphere": [
+     0,
+     -12,
+     58.9
     ]
    }
   ],
@@ -440,7 +546,12 @@
      1,
      0
     ],
-    "deg": 12
+    "deg": 12,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    },
    {
     "turn": "eye_Right",
@@ -454,7 +565,12 @@
      1,
      0
     ],
-    "deg": -12
+    "deg": -12,
+    "sphere": [
+     0,
+     -12,
+     58.9
+    ]
    }
   ],
   "jawOpen": [
@@ -498,9 +614,118 @@
      0.94
     ]
    }
+  ],
+  "eyeBlinkLeft_eyeLookUpLeft": [
+   {
+    "shell": [
+     "eyeBlinkLeft",
+     "eyeLookUpLeft"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeBlinkLeft_eyeLookDownLeft": [
+   {
+    "shell": [
+     "eyeBlinkLeft",
+     "eyeLookDownLeft"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeSquintLeft_eyeLookUpLeft": [
+   {
+    "shell": [
+     "eyeSquintLeft",
+     "eyeLookUpLeft"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeSquintLeft_eyeLookDownLeft": [
+   {
+    "shell": [
+     "eyeSquintLeft",
+     "eyeLookDownLeft"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeBlinkRight_eyeLookUpRight": [
+   {
+    "shell": [
+     "eyeBlinkRight",
+     "eyeLookUpRight"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeBlinkRight_eyeLookDownRight": [
+   {
+    "shell": [
+     "eyeBlinkRight",
+     "eyeLookDownRight"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeSquintRight_eyeLookUpRight": [
+   {
+    "shell": [
+     "eyeSquintRight",
+     "eyeLookUpRight"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
+  ],
+  "eyeSquintRight_eyeLookDownRight": [
+   {
+    "shell": [
+     "eyeSquintRight",
+     "eyeLookDownRight"
+    ],
+    "about": [
+     0,
+     -12,
+     58.9
+    ]
+   }
   ]
  },
- "mid": [],
+ "mid": [
+  "eyeBlinkLeft",
+  "eyeBlinkRight",
+  "eyeSquintLeft",
+  "eyeSquintRight"
+ ],
  "controls": {
   "snap": false,
   "scale": 2.5,
