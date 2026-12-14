@@ -2094,6 +2094,23 @@ class DLRIG_PT_follow(bpy.types.Panel):
                          depress=not follows).prop = prop
 
 
+def wrapped_label(context, layout, text, icon='NONE'):
+    """A label over as many lines as the sidebar needs (Blender cuts a long one with an ellipsis). Clip names have
+    no spaces, so they also break at underscores. Same margins as the add-on's uitext.label."""
+    import blf
+    scale = context.preferences.system.ui_scale
+    width = (context.region.width if context.region else 300) - (56 + (24 if icon != 'NONE' else 0)) * scale
+    blf.size(0, context.preferences.ui_styles[0].widget.points * scale)
+    lines = ['']
+    for word in re.findall(r'[^ _]+_?\s*|\s+', text):
+        if lines[-1] and blf.dimensions(0, (lines[-1] + word).rstrip())[0] > width:
+            lines.append('')
+        lines[-1] += word
+    col = layout.column(align=True)
+    for i, line in enumerate(lines):
+        col.label(text=line.strip(), icon=icon if i == 0 else 'BLANK1' if icon != 'NONE' else 'NONE')
+
+
 class DLRIG_PT_game(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -2114,7 +2131,7 @@ class DLRIG_PT_game(bpy.types.Panel):
         col.operator('dlrig.game_anim', text='Copy Pose', icon='POSE_HLT').mode = 'POSE'
         col.prop(context.scene, 'dlrig_in_place')
         idle = idle_clip(context)
-        col.label(text=f'Idle motion uses {idle[5:]}' if idle else 'No idle clip found', icon='INFO')
+        wrapped_label(context, col, f'Idle motion uses {idle[5:]}' if idle else 'No idle clip found', icon='INFO')
         col.separator()
         strip = idle_strip(rig(context))
         if strip:
