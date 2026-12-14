@@ -430,7 +430,7 @@
    "part": "Head",
    "mesh": "Head",
    "builder": "handkeys.py",
-   "follow": {"Teeth": {"bones": ["head"], "rigid": {"z": 2.002, "upper": [0, -0.096, 2.0016],
+   "follow": {"Teeth": {"bones": ["head"], "rigid": {"z": 1.988, "upper": [0, -0.096, 2.0016],
     "lower": [0, -0.09, 1.9886], "r": 0.008, "keys": ["jaw", "mouthClose", "tongueOut"]}}}
   },
   "extra_models": {

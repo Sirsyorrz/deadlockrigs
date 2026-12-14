@@ -234,7 +234,7 @@ def skin_followers(ob, spec, head_world, scale):
     {...}}}): its vertices on those bones that follow the skin, as (vertices, share of the skin's move, head vertices,
     each one's share). A strap follows the 6 nearest head vertices, fully on the skin, not from 15 mm off it.
     "rigid" {"z", "upper", "lower", "r"} (world m) moves each piece whole (Celeste's teeth, split from her body): one
-    whose middle is above z with the skin within r of "upper" (the upper lip), the others with the skin around
+    whose lowest point is above z with the skin within r of "upper" (the upper lip), the others with the skin around
     "lower". The nearest skin to her teeth is the cup joining her lips, half upper and half jaw. Its "keys" (name
     starts) are the only shape keys that move them (build.py); the face bones all do."""
     if not isinstance(spec, dict):
@@ -249,7 +249,7 @@ def skin_followers(ob, spec, head_world, scale):
         for piece in pieces_of(ob, np.ones(len(on), bool)):
             if not on[piece].any():
                 continue
-            at = np.array(rg['upper'] if co[piece].mean(0)[2] >= rg['z'] else rg['lower'])
+            at = np.array(rg['upper'] if co[piece, 2].min() >= rg['z'] else rg['lower'])
             skin = np.where(np.linalg.norm(head_world - at, axis=1) < rg['r'])[0]
             out.append((piece, np.ones(len(piece)), skin, np.full(len(skin), 1 / len(skin))))
         return out
