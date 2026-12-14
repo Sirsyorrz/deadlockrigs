@@ -4453,9 +4453,9 @@ class Link:
                 self.poses.hide_models([p for gid in sorted(off) for p in WORLD_MODELS.get(gid, ())])
             except OSError as error:
                 gamelaunch.log(f'hide models: {error}')
-        # notarget keeps what is left from attacking the hidden hero, which follows the camera (not god: a god hero
-        # pushed out of the play area is stuck). It only toggles; its reply says the new state.
-        quiet = bool(off - WORLD_DEFAULT_OFF - {'BUFFS'})
+        # notarget keeps NPCs and turrets from killing the hidden hero, which follows the camera (a dead hero turns
+        # the screen grey). Not god: a god hero pushed out of the play area is stuck. It only toggles; its reply
+        # says the new state.
         reply = self.con.request('notarget', 'notarget', timeout=2.0)
         if reply is not None and (reply.split()[-1] == 'ON') != quiet:
             self.con.send('notarget')
