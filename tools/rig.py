@@ -2354,8 +2354,11 @@ for part in hero.cfg.get('parts', []):
     PART_TOGGLES[key] = part['name']
     names = {d for b in part['bones'] if b in B for d in descendants(b)}
     obs = [o for o in OWN_MESHES if o not in GUNS and skinned_to(o, names)]
-    # a piece in the body mesh too (Billy's bat, also on punkgoat_bat_jitter): bone scale hides both
-    if not obs or any(o not in obs and dominant_verts(o, names) > 50 for o in OWN_MESHES):
+    # a piece in the body mesh too (Billy's bat, also on punkgoat_bat_jitter): bone scale hides both. Not when the
+    # part was split out of it (heroes.json "split"): what is left there is skin round it (Ivy's wing roots), which
+    # bone scale would pinch
+    split_out = obs and all(o.get('split_from') for o in obs)
+    if not obs or not split_out and any(o not in obs and dominant_verts(o, names) > 50 for o in OWN_MESHES):
         PART_BONES[key] = [b for b in part['bones'] if b in B]
         obs = []
     for o in obs:
