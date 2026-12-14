@@ -66,8 +66,14 @@ def keep_faces(o, keep):
     bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context='VERTS')
     bm.to_mesh(o.data)
     bm.free()
+    # the operator won't touch a hidden object (Harrow's knees body, a bodygroup choice)
+    hidden = o.hide_get(), o.hide_viewport
+    o.hide_set(False)
+    o.hide_viewport = False
     with bpy.context.temp_override(object=o, active_object=o, selected_objects=[o], selected_editable_objects=[o]):
         bpy.ops.object.material_slot_remove_unused()
+    o.hide_set(hidden[0])
+    o.hide_viewport = hidden[1]
 
 
 def split_meshes(hero):
@@ -75,14 +81,15 @@ def split_meshes(hero):
     after their heroes.json "split" key; build.py and dump.py split the same way, so vertex order matches.
     A split is a list of materials, or {"mats": [...], "bones": [...]} for a head that shares the body's material
     (Infernus'): the faces whose every vertex is mostly weighted to those bones or below them; "mesh" picks the
-    mesh by name when several share the material; "near" + "r" keeps only the faces around a point; "cards":
+    mesh by name (as imported or after heroes.json "rename") when several share the material; "near" + "r" keeps only the faces around a point; "cards":
     {"mats": [...], "box": [min, max]} (world m) also takes the whole loose pieces of those materials lying inside the
     box (Silver's brow and lash cards, which share the hair's material)."""
     import bpy
     for name, spec in hero.cfg.get('split', {}).items():
         mats = spec if isinstance(spec, list) else spec['mats']
         cands = [o for o in bpy.data.objects if o.type == 'MESH' and any(m and m.name in mats for m in o.data.materials)
-                 and (not isinstance(spec, dict) or 'mesh' not in spec or o.name.split('.')[-1] == spec['mesh'])]
+                 and (not isinstance(spec, dict) or 'mesh' not in spec
+                      or spec['mesh'] in (o.name.split('.')[-1], hero.rename.get(o.name.split('.')[-1])))]
         src, inside = cands[0], None
         if isinstance(spec, dict) and 'bones' in spec:
             def weighted(o):

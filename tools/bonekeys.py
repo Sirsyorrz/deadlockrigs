@@ -16,6 +16,7 @@ import numpy as np
 from mathutils import Quaternion, Vector
 
 sys.path.insert(0, os.path.dirname(__file__))
+from bodygroups import split_meshes  # noqa: E402
 from hero import from_argv  # noqa: E402
 
 REF_SPACING = 0.088
@@ -111,6 +112,8 @@ class Face:
     def __init__(self, hero):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.ops.import_scene.gltf(filepath=hero.raw_glb)
+        # as build.py splits them, or keys on a mesh that loses pieces (Abrams' flask) have the wrong vertex count
+        split_meshes(hero)
         self.arm = next(o for o in bpy.context.scene.objects if o.type == 'ARMATURE')
         self.pb = self.arm.pose.bones
         for b in self.pb:
