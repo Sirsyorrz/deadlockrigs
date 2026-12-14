@@ -991,6 +991,90 @@ def add_uv_density(meshes, mats):
     return done
 
 
+MIP_LOD_GROUP = 'Deadlock alpha mip level'
+PIXEL_ANGLE = 'Pixel angle'
+# 1920x1080 at a 60 degree vertical field of view, until a driver follows the scene camera
+DEFAULT_PIXEL_ANGLE = 2 * math.tan(math.radians(30)) / 1080
+
+
+def mip_lod_group():
+    """The mip level the game's 2x anisotropic filtering samples a face's alpha at: log2 of the texels one pixel
+    spans, UV_DENSITY x distance x the pixel's angle, more where the face is seen edge on. 0 or more."""
+    def build(g):
+        pixel = g.node('ShaderNodeValue', name=PIXEL_ANGLE, label=PIXEL_ANGLE)
+        pixel.outputs[0].default_value = DEFAULT_PIXEL_ANGLE
+        geo = g.node('ShaderNodeNewGeometry')
+        facing = g.math('MAXIMUM', g.math('ABSOLUTE', g.vec('DOT_PRODUCT', geo.outputs['Incoming'],
+                                                              geo.outputs['Normal'])), 0.05)
+        span = g.math('MULTIPLY', g.attribute(UV_DENSITY, 'Fac'),
+                      g.node('ShaderNodeCameraData').outputs['View Distance'])
+        span = g.math('DIVIDE', g.math('MULTIPLY', span, pixel.outputs[0]), facing)
+        return [g.math('MAXIMUM', g.math('LOGARITHM', g.math('MAXIMUM', span, 1e-6), 2.0), 0.0)]
+    return node_group(MIP_LOD_GROUP, [], [('Level', 'Float')], build)
+
+
+_mips = {}
+
+
+def alpha_mips(img, folder):
+    """Box filtered mips 1.. of the image's alpha (down to 1 x 1) as grey PNGs in the folder, loaded. The add-on's
+    smaller texture sizes shrink the big ones like any texture."""
+    path = os.path.abspath(bpy.path.abspath(img.filepath))
+    if path in _mips:
+        return _mips[path]
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    level = px.reshape(h, w, 4)[:, :, 3]
+    stem = os.path.splitext(os.path.basename(path))[0]
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    while level.shape[0] > 1 or level.shape[1] > 1:
+        h2, w2 = max(level.shape[0] // 2, 1), max(level.shape[1] // 2, 1)
+        fh, fw = level.shape[0] // h2, level.shape[1] // w2
+        level = level[:h2 * fh, :w2 * fw].reshape(h2, fh, w2, fw).mean((1, 3))
+        dest = os.path.join(folder, f'{stem}_mip{len(out) + 1}.png')
+        tmp = bpy.data.images.new('dlr mip', w2, h2)
+        rgba = np.ones((h2, w2, 4), dtype=np.float32)
+        rgba[:, :, :3] = level[:, :, None]
+        tmp.pixels.foreach_set(rgba.ravel())
+        tmp.filepath_raw, tmp.file_format = dest, 'PNG'
+        tmp.save()
+        bpy.data.images.remove(tmp)
+        # loaded from the file: a generated image renders as its blank fill in Cycles
+        out.append(cached_image(dest))
+    _mips[path] = out
+    return out
+
+
+def apply_alpha_mips(mat, folder):
+    """The alpha test's texture tap as the game's mipmapped one: trilinear over alpha_mips at mip_lod_group's level,
+    the same in EEVEE and Cycles. Native filtering kept far thin detail the game drops (Cycles' at any render size,
+    EEVEE's at large ones). Faces without UV_DENSITY stay on the full texture. Returns whether it applied."""
+    tex = alpha_test_texture(mat)
+    if tex is None or not (tex.image.size[0] and tex.image.size[1]):
+        return False
+    mips = alpha_mips(tex.image, folder)
+    if not mips:
+        return False
+    g = Graph(mat.node_tree)
+    level = g.math('MINIMUM', g.call(mip_lod_group())[0], float(len(mips)))
+    uv = source_of(tex.inputs['Vector'])
+    targets = [link.to_socket for link in tex.outputs['Alpha'].links]
+
+    def weight(k):
+        return g.math('SUBTRACT', 1.0, g.math('ABSOLUTE', g.math('SUBTRACT', level, float(k))), clamp=True)
+    total = g.math('MULTIPLY', tex.outputs['Alpha'], weight(0))
+    for k, img in enumerate(mips, 1):
+        tap = g.node('ShaderNodeTexImage', image=img, interpolation='Linear', extension=tex.extension)
+        if uv is not None:
+            g.links.new(uv, tap.inputs['Vector'])
+        total = g.math('ADD', total, g.math('MULTIPLY', tap.outputs['Color'], weight(k)))
+    for socket in targets:
+        g.links.new(total, socket)
+    return True
+
+
 def apply_vmat(mat, glass_masks=None, layer_textures=None):
     """What the glTF export loses of the game's shading: unlit and additive materials show their colour as it is,
     glass lets the scene through, and self-illumination is scaled by g_flSelfIllumScale. Returns 'unlit', 'glass',
