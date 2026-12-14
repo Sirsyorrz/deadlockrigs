@@ -4464,7 +4464,7 @@ class Link:
         # the screen grey). Not god: a god hero pushed out of the play area is stuck. It only toggles; its reply
         # says the new state.
         reply = self.con.request('notarget', 'notarget', timeout=2.0)
-        if reply is not None and (reply.split()[-1] == 'ON') != quiet:
+        if reply is not None and reply.split()[-1] != 'ON':
             self.con.send('notarget')
         # A paused game takes seconds to show the removal otherwise.
         for _ in range(NPC_NUDGES):
