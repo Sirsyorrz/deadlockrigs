@@ -965,7 +965,7 @@ def _register():
     bpy.types.Scene.dlr_hero = bpy.props.EnumProperty(name='Hero', items=hero_items)
     bpy.types.Scene.dlr_map = bpy.props.EnumProperty(name='Map', items=map_items)
     bpy.types.Scene.dlr_after = bpy.props.EnumProperty(
-        name='After building', default='OPEN',
+        name='After building', default='APPEND',
         items=[('OPEN', 'Then Open', 'Open the rig when it is built'),
                ('APPEND', 'Then Append', 'Append the rig into this scene at the 3D cursor when it is built'),
                ('NONE', 'Just Save', 'Only save it to the output folder')])
