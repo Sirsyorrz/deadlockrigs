@@ -115,14 +115,15 @@ LIGHTING_CLASSES = {'BarnLight', 'OmniLight', 'DirectionalLight', 'LightProbeVol
 SHADOW_LAYER = 'Shadows'
 RENDER_LAYERS = (*LAYER_CLASSES, SHADOW_LAYER)
 SHADOW_DARK = 1e-3  # world darker than this reads no shadow (the ratio is noise there)
-# Both frames have the same poses, so any nearer depth is a character (feet on the floor too).
-SHADOW_DEPTH_EPS = 1e-3
 # The map's sky is skinned too (Hideout: objects 40000+ units out): characters stop here.
 CHARACTER_DEPTH_MAX = 32768.0
 # Characters the full frame shows something nearer than are held out (Midtown's map has skinned props behind its
 # walls); the slack covers a character that moved a little between the two captures.
 HOLDOUT_SLACK = 0.03
 HOLDOUT_SLACK_UNITS = 4.0
+# Against a world-only frame (same poses, no character of its own to jitter against) the test can be this tight:
+# feet a few units into a rug or floor are hidden as in the full frame. Depth noise between frames is ~4e-5.
+WORLD_DEPTH_EPS = 1e-3
 # Skinned objects up to this size (bounds, units) are characters: heroes, NPCs, animals, props; the skies are
 # 50000+. The margin covers a character that moved between the capture and the sc_dumpworld right after it.
 CHARACTER_BOX_MAX = 4096.0
@@ -5734,16 +5735,23 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False):
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
     layers = {}
+    world_z = None
     try:
         for name in names:
+            if name == 'Characters' and world_z is None:
+                lk.show_classes(LAYER_CLASSES['World'] | LIGHTING_CLASSES, classes)
+                time.sleep(LAYER_SETTLE)
+                _rgba, world_z = capture_with_depth(lk, view)
             if name == SHADOW_LAYER:
                 layers[name] = capture_shadows(lk, view, classes, linear)
                 continue
             lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_frame(lk, view, linear)
-            if name == 'Characters':
-                kept = character_kept(lk, view, z, full_z)
+            if name == 'World':
+                world_z = z
+            elif name == 'Characters':
+                kept = character_kept(lk, view, z, full_z, world_z)
                 if masks is not None:
                     masks[name] = kept
                 alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes, linear)
@@ -5784,7 +5792,7 @@ def capture_shadows(lk, view, classes, linear=False):
 
 def shadow_factor(lit, lit_z, bare, z):
     """lit / bare (RGBA frames with and without the characters, depths lit_z and z) as an opaque multiplier."""
-    in_front = lit_z < z * np.float32(1.0 - SHADOW_DEPTH_EPS)
+    in_front = lit_z < z * np.float32(1.0 - WORLD_DEPTH_EPS)
     away = _min_filter(np.where(in_front, np.float32(0), np.float32(1)), CHARACTER_EDGE_PX) > 0
     rgb = bare[..., :3]
     ratio = lit[..., :3] / np.maximum(rgb, np.float32(SHADOW_DARK))
@@ -5875,13 +5883,16 @@ def in_boxes(points, boxes, margin):
     return inside
 
 
-def character_kept(lk, view, z, full_z):
+def character_kept(lk, view, z, full_z, world_z=None):
     """Pixels of a characters-only frame (depth z) that show in the full frame (depth full_z): short of the sky
-    (CHARACTER_DEPTH_MAX) with nothing in the full frame in front, and inside the bounds of a skinned object no
-    bigger than CHARACTER_BOX_MAX (the Hideout's sky domes come as near as ~20000 units through its windows). Hard
-    0/1: the game draws no AA on their edges."""
+    (CHARACTER_DEPTH_MAX) with nothing in front in the full frame (HOLDOUT_SLACK) or in a world-only frame (depth
+    world_z, WORLD_DEPTH_EPS), and inside the bounds of a skinned object no bigger than CHARACTER_BOX_MAX (the
+    Hideout's sky domes come as near as ~20000 units through its windows). Hard 0/1: the game draws no AA on their
+    edges."""
     in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
     kept = (z < CHARACTER_DEPTH_MAX) & (z <= in_front)
+    if world_z is not None:
+        kept &= z <= world_z * np.float32(1.0 + WORLD_DEPTH_EPS)
     try:
         boxes = skinned_boxes(lk)
     except (OSError, TimeoutError):
