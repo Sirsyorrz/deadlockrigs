@@ -60,7 +60,7 @@
  "rest": [{"move": "smirk", "by": [-3.7, 0, -4.9]}, {"move": "hook_{s}", "by": [0, 0, -2], "sym": true}],
  "hold": "seam",
  "ride": [{"region": "brow_cards", "on": "brow_skin", "near": 6, "smooth": 4}],
- "tongue": {"tip": -84, "root": -70, "top": -28, "width": 28, "height": 6, "gap": 0.3, "lift": -26, "reach": 15, "droop": 5, "spread": 0.9, "hold": 0.5,
+ "tongue": {"tip": -77, "root": -69, "top": -28, "width": 28, "height": 6, "gap": 0.3, "lift": -26, "reach": 22, "droop": 5, "spread": 0.9, "hold": 0.5,
             "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "bag": {"region": {"box": [0, -78, -26], "size": [26, 12, 10], "soft": 0.05}, "inner": 0.5, "deep": 2, "spread": 15,
          "dark": {"all": [{"piece": "skin"}, {"box": [0, -74, -26], "size": [22, 10, 10], "soft": 0.1}, {"half": [0, -85.5, 0], "n": [0, 1, 0], "soft": 1}]}},
