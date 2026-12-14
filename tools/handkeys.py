@@ -382,6 +382,11 @@ class Face:
             return self.key(sub(o['key'], side), t) * o.get('times', 1.0)
         if 'morph' in o:
             return self.morph(o, side, mirror, t)
+        if 'shell' in o:
+            # a combo corrective (a * b driver): the summed keys' sphere moves drift off the sphere by about
+            # a.b / r, so put the full sum back on it
+            s = sum(self.key(sub(k, side)) for k in o['shell'])
+            return (self.onto_sphere(s, self.point(o['about'], side, mirror)) - s) * t
         kind = next(k for k in ('move', 'turn', 'scale', 'push', 'lid') if k in o)
         w = self.region(o[kind], side, mirror)
         if not o.get('balls'):
@@ -427,7 +432,17 @@ class Face:
             out = rot_axis(p, c, m, np.radians(gap * o['close'] * sign) * t * w) - p
         elif kind == 'push':
             out = self.h.wnrm * (w * o['by'] / 1000 * t)[:, None]
+        if 'sphere' in o and kind in ('move', 'turn', 'scale'):
+            # pieces lying on a round surface (Viscous' eyes on the goo dome) keep their distance from its centre,
+            # or a flat squash or slide sinks their far edge under the surface
+            out = self.onto_sphere(out, self.point(o['sphere'], side, mirror))
         return out
+
+    def onto_sphere(self, out, c):
+        p = self.p
+        q = p + out - c
+        n = np.linalg.norm(q, axis=1, keepdims=True)
+        return c + q * (np.linalg.norm(p - c, axis=1, keepdims=True) / np.maximum(n, 1e-9)) - p
 
     def morph(self, o, side, mirror, t):
         """The game's own morph (dump.py's morph_<name>), eyeballs included; at half the key, the morph's own
