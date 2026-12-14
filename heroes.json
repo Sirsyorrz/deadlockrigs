@@ -56,6 +56,30 @@
     "mouthLeft": 1.4,
     "mouthRight": 1.4
    }
+  },
+  "parts": [
+   {"key": "flask", "name": "Flask", "bones": ["flask"]},
+   {"key": "glasses", "name": "Glasses", "bones": ["glasses_main_0"]}
+  ],
+  "split": {
+   "Flask": {
+    "mats": [
+     "abrams_upper_body"
+    ],
+    "bones": [
+     "flask"
+    ],
+    "mesh": "abrams_model"
+   },
+   "Glasses": {
+    "mats": [
+     "abrams_head"
+    ],
+    "bones": [
+     "glasses_main_0"
+    ],
+    "mesh": "abrams_model"
+   }
   }
  },
  {
@@ -299,6 +323,22 @@
     "model": "models/heroes_staging/bebop/bebop_sticky_bomb.vmdl",
     "at": "hand_R"
    }
+  },
+  "parts": [
+   {"key": "monocle", "name": "Monocle", "bones": ["monocle"]},
+   {"key": "canisters", "name": "Canisters", "bones": ["backContainer_0_R", "sideContainer_0_L"]}
+  ],
+  "split": {
+   "Canisters": {
+    "mats": [
+     "bebop_lower_body"
+    ],
+    "bones": [
+     "backContainer_0_R",
+     "sideContainer_0_L"
+    ],
+    "mesh": "body"
+   }
   }
  },
  {
@@ -412,8 +452,22 @@
      "deapack_weapon_glass"
     ],
     "mesh": "deadpack_model"
+   },
+   "Jetpack": {
+    "mats": [
+     "deadpack_jetpack",
+     "deadpack_jetpack_glass",
+     "deadpack_upperbody"
+    ],
+    "bones": [
+     "jetpack"
+    ],
+    "mesh": "deadpack_model"
    }
-  }
+  },
+  "parts": [
+   {"key": "jetpack", "name": "Jetpack", "bones": ["jetpack"]}
+  ]
  },
  {
   "slug": "drifter",
@@ -478,6 +532,30 @@
      0.0
     ]
    }
+  },
+  "parts": [
+   {"key": "bag", "name": "Bag", "bones": ["backpack_0"]},
+   {"key": "bracelet", "name": "Bracelet", "bones": ["bracelet_center"]}
+  ],
+  "split": {
+   "Bag": {
+    "mats": [
+     "necro_bag"
+    ],
+    "bones": [
+     "backpack_0"
+    ],
+    "mesh": "necro"
+   },
+   "Bracelet": {
+    "mats": [
+     "necro_upper"
+    ],
+    "bones": [
+     "bracelet_center"
+    ],
+    "mesh": "necro"
+   }
   }
  },
  {
@@ -510,7 +588,10 @@
      1
     ]
    }
-  }
+  },
+  "parts": [
+   {"key": "quiver", "name": "Quiver", "bones": ["quiver"]}
+  ]
  },
  {
   "slug": "haze",
@@ -602,7 +683,9 @@
   "model": "models/heroes_wip/inferno/inferno.vmdl",
   "parts": [
    {"key": "hat", "name": "Hat", "bones": ["hat_0"]},
-   {"key": "toothpick", "name": "Toothpick", "bones": ["toothpick_0"]}
+   {"key": "toothpick", "name": "Toothpick", "bones": ["toothpick_0"]},
+   {"key": "glasses", "name": "Glasses", "bones": ["glasses_0", "shotglasses_0_L", "shotglasses_0_R"]},
+   {"key": "muddler", "name": "Muddler", "bones": ["muddler_0"]}
   ],
   "split": {
    "Head": {
@@ -619,6 +702,26 @@
     ],
     "bones": [
      "toothpick_0"
+    ],
+    "mesh": "inferno"
+   },
+   "Glasses": {
+    "mats": [
+     "inferno_clothes"
+    ],
+    "bones": [
+     "glasses_0",
+     "shotglasses_0_L",
+     "shotglasses_0_R"
+    ],
+    "mesh": "inferno"
+   },
+   "Muddler": {
+    "mats": [
+     "inferno_clothes"
+    ],
+    "bones": [
+     "muddler_0"
     ],
     "mesh": "inferno"
    }
@@ -663,6 +766,16 @@
      1.9475
     ],
     "r": 0.045
+   },
+   "Wings": {
+    "mats": [
+     "ivy_wingsv3"
+    ],
+    "bones": [
+     "wing_0_L",
+     "wing_0_R"
+    ],
+    "mesh": "ivy"
    }
   },
   "face": {
@@ -692,7 +805,10 @@
     "clips": true,
     "at": "hand_L"
    }
-  }
+  },
+  "parts": [
+   {"key": "wings", "name": "Wings", "bones": ["wing_0_L", "wing_0_R"]}
+  ]
  },
  {
   "slug": "kelvin",
@@ -703,7 +819,26 @@
    "Head": [
     "kelvin_explorer_head",
     "kelvin_explorer_eye"
-   ]
+   ],
+   "Backpack": {
+    "mats": [
+     "kelvin_explorer_backpack"
+    ],
+    "bones": [
+     "backpack_0"
+    ],
+    "mesh": "body"
+   },
+   "Canisters": {
+    "mats": [
+     "kelvin_explorer_lower"
+    ],
+    "bones": [
+     "canister_a_0_L",
+     "canister_b_0_L"
+    ],
+    "mesh": "body"
+   }
   },
   "face": {
    "part": "Head",
@@ -723,7 +858,11 @@
      0.0
     ]
    }
-  }
+  },
+  "parts": [
+   {"key": "backpack", "name": "Backpack", "bones": ["backpack_0"]},
+   {"key": "canisters", "name": "Canisters", "bones": ["canister_a_0_L", "canister_b_0_L"]}
+  ]
  },
  {
   "slug": "lady_geist",
@@ -758,7 +897,9 @@
   "codename": "lash",
   "model": "models/heroes_wip/lash/lash.vmdl",
   "parts": [
-   {"key": "glove", "name": "Glove", "bones": ["glove"]}
+   {"key": "glove", "name": "Glove", "bones": ["glove"]},
+   {"key": "can", "name": "Can", "bones": ["can_0"]},
+   {"key": "wieners", "name": "Wieners", "bones": ["wieners_0"]}
   ],
   "split": {
    "Head": {
@@ -767,6 +908,24 @@
     ],
     "bones": [
      "head"
+    ],
+    "mesh": "lash_body"
+   },
+   "Can": {
+    "mats": [
+     "lash_gear"
+    ],
+    "bones": [
+     "can_0"
+    ],
+    "mesh": "lash_body"
+   },
+   "Wieners": {
+    "mats": [
+     "lash_gear"
+    ],
+    "bones": [
+     "wieners_0"
     ],
     "mesh": "lash_body"
    }
@@ -853,6 +1012,34 @@
      -4,
      0.0
     ]
+   }
+  },
+  "parts": [
+   {"key": "backpack", "name": "Backpack", "bones": ["backPlate_0"]},
+   {"key": "pockets", "name": "Pockets", "bones": ["pocket_0_L", "pocket_0_R"]}
+  ],
+  "split": {
+   "Backpack": {
+    "mats": [
+     "mcginnis_backpack",
+     "mcginnis_tubes",
+     "mcginnis_greenglass",
+     "mcginnis_greengoo"
+    ],
+    "bones": [
+     "backPlate_0"
+    ],
+    "mesh": "body"
+   },
+   "Pockets": {
+    "mats": [
+     "mcginnis_waistgear"
+    ],
+    "bones": [
+     "pocket_0_L",
+     "pocket_0_R"
+    ],
+    "mesh": "body"
    }
   }
  },
@@ -982,6 +1169,31 @@
      -1,
      0.0
     ]
+   }
+  },
+  "parts": [
+   {"key": "glasses", "name": "Glasses", "bones": ["glasses_0"]}
+  ],
+  "split": {
+   "Glasses": {
+    "mats": [
+     "nurse_upper",
+     "nurse_lens"
+    ],
+    "bones": [
+     "glasses_0"
+    ],
+    "mesh": "nurse_model"
+   },
+   "Glasses (nurse_with_knees_model)": {
+    "mats": [
+     "nurse_upper",
+     "nurse_lens"
+    ],
+    "bones": [
+     "glasses_0"
+    ],
+    "mesh": "nurse_with_knees_model"
    }
   }
  },
@@ -1228,6 +1440,16 @@
      "shiv_head"
     ],
     "mesh": "body"
+   },
+   "Reliquary": {
+    "mats": [
+     "shiv_reliquary",
+     "shiv_reliquary_gem"
+    ],
+    "bones": [
+     "reliquary_base"
+    ],
+    "mesh": "body"
    }
   },
   "face": {
@@ -1252,7 +1474,10 @@
     "model": "models/heroes_staging/shiv/shiv_dagger_model.vmdl",
     "at": "hand_L"
    }
-  }
+  },
+  "parts": [
+   {"key": "reliquary", "name": "Reliquary", "bones": ["reliquary_base"]}
+  ]
  },
  {
   "slug": "silver",
@@ -1312,6 +1537,20 @@
      -1.2,
      0.0
     ]
+   }
+  },
+  "parts": [
+   {"key": "tophat", "name": "Top Hat", "bones": ["tophat"]}
+  ],
+  "split": {
+   "Top Hat": {
+    "mats": [
+     "magician"
+    ],
+    "bones": [
+     "tophat"
+    ],
+    "mesh": "magician_body"
    }
   }
  },
@@ -1491,6 +1730,31 @@
      0.0
     ]
    }
+  },
+  "parts": [
+   {"key": "crossbow", "name": "Crossbow", "bones": ["crossbow_hang_pivot"]},
+   {"key": "shotgun", "name": "Shotgun", "bones": ["weapon_alt_a_0"]}
+  ],
+  "split": {
+   "Crossbow": {
+    "mats": [
+     "priest_gun_crossbow",
+     "priest_stake"
+    ],
+    "bones": [
+     "crossbow_hang_pivot"
+    ],
+    "mesh": "priest"
+   },
+   "Shotgun": {
+    "mats": [
+     "priest_shotgun"
+    ],
+    "bones": [
+     "weapon_alt_a_0"
+    ],
+    "mesh": "priest"
+   }
   }
  },
  {
@@ -1531,7 +1795,16 @@
   "split": {
    "Head": [
     "vindicta_headv2"
-   ]
+   ],
+   "Bell": {
+    "mats": [
+     "vindicta_props"
+    ],
+    "bones": [
+     "bell_0"
+    ],
+    "mesh": "body"
+   }
   },
   "face": {
    "part": "Head",
@@ -1553,7 +1826,10 @@
      1.5
     ]
    }
-  }
+  },
+  "parts": [
+   {"key": "bell", "name": "Bell", "bones": ["bell_0"]}
+  ]
  },
  {
   "slug": "violet",
@@ -1575,7 +1851,25 @@
    ],
    "Brush": [
     "artist_weapon"
-   ]
+   ],
+   "Beret": {
+    "mats": [
+     "artist_upperbody"
+    ],
+    "bones": [
+     "beret"
+    ],
+    "mesh": "Body"
+   },
+   "Bracelet": {
+    "mats": [
+     "artist_upperbody"
+    ],
+    "bones": [
+     "bracelet_R"
+    ],
+    "mesh": "Body"
+   }
   },
   "props": [
    {
@@ -1601,6 +1895,10 @@
     "apron_inner_0_R",
     "apron_outer_0_R"
    ]
+  ],
+  "parts": [
+   {"key": "beret", "name": "Beret", "bones": ["beret"]},
+   {"key": "bracelet", "name": "Bracelet", "bones": ["bracelet_R"]}
   ]
  },
  {
@@ -1687,6 +1985,33 @@
      "head"
     ],
     "mesh": "body"
+   },
+   "Club": {
+    "mats": [
+     "warden_temp"
+    ],
+    "bones": [
+     "club_parent"
+    ],
+    "mesh": "body"
+   },
+   "Club (backfaces_rear_coat)": {
+    "mats": [
+     "warden_temp"
+    ],
+    "bones": [
+     "club_parent"
+    ],
+    "mesh": "backfaces_rear_coat"
+   },
+   "Keys": {
+    "mats": [
+     "warden_temp"
+    ],
+    "bones": [
+     "keys_parent"
+    ],
+    "mesh": "body"
    }
   },
   "face": {
@@ -1721,7 +2046,11 @@
      0.0
     ]
    }
-  }
+  },
+  "parts": [
+   {"key": "club", "name": "Club", "bones": ["club_parent"]},
+   {"key": "keys", "name": "Keys", "bones": ["keys_parent"]}
+  ]
  },
  {
   "slug": "wraith",
