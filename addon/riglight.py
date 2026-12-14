@@ -40,10 +40,10 @@ FACES_VERSION = 1
 REFLECTION_GROUP = 'Deadlock reflections'
 RIG_GROUP = 'Deadlock rig light'
 NODE = 'dlr_rig_light'
-VERSION = 6
+VERSION = 7
 OBJECT_GROUP = 'Deadlock object light'
 OBJECT_NODE = 'dlr_object_light'
-OBJECT_VERSION = 1
+OBJECT_VERSION = 2
 MAP_BAKED_GROUP = 'Deadlock baked light'
 REFLECTION_STRENGTH = 0.1
 
@@ -176,6 +176,11 @@ class Graph:
 
     def sat(self, x):
         return self.math('MAXIMUM', self.math('MINIMUM', x, 1.0), 0.0)
+
+    def camera_only(self, x):
+        """x on camera rays, 0 on the rest: the probe light is the game's ambient, not a light source. Cycles would
+        otherwise light the map and other rigs with it (EEVEE doesn't)."""
+        return self.math('MULTIPLY', x, self.nodes.new('ShaderNodeLightPath').outputs['Is Camera Ray'])
 
     def lerp(self, a, b, f):
         return self.math('ADD', a, self.math('MULTIPLY', self.math('SUBTRACT', b, a), f))
@@ -332,7 +337,7 @@ def build_rig_group(tree, faces_group, reflections=None):
     if reflections is not None:
         specular = add_reflections(g, reflections, inp, bounce, normal, ao, control)
         total = g.vec('ADD', total, g.vec('SCALE', specular, scale=g.value('Reflection strength', REFLECTION_STRENGTH)))
-    total = g.vec('SCALE', total, scale=g.math('MULTIPLY', inp.outputs['Alpha'], strength))
+    total = g.vec('SCALE', total, scale=g.math('MULTIPLY', inp.outputs['Alpha'], g.camera_only(strength)))
     g.links.new(total, out.inputs['Emission'])
     tree['dlr_version'] = VERSION
     tree['dlr_reflections'] = reflections is not None
@@ -382,7 +387,7 @@ def build_object_group(tree, probes, reflections=None):
                          g.vec('MULTIPLY', multi, irradiance))
         keep = g.vec('MAXIMUM', g.vec('SUBTRACT', (1.0, 1.0, 1.0), g.vec('ADD', single, multi)), (0.0, 0.0, 0.0))
         total = g.vec('ADD', g.vec('MULTIPLY', diffuse, keep), specular)
-    total = g.vec('SCALE', total, scale=g.math('MULTIPLY', inp.outputs['Alpha'], strength))
+    total = g.vec('SCALE', total, scale=g.math('MULTIPLY', inp.outputs['Alpha'], g.camera_only(strength)))
     g.links.new(total, out.inputs['Emission'])
     tree['dlr_version'] = OBJECT_VERSION
     tree['dlr_reflections'] = reflections is not None

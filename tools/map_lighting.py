@@ -276,6 +276,9 @@ def baked_light_group(dc_path=None, band_paths=(), reflections=None):
         albedo_light = add_env_specular(g, reflections, inp.outputs['Base Color'], metallic,
                                         inp.outputs['Roughness'], g.vec('NORMALIZE', inp.outputs['Normal']),
                                         irradiance, g.vec('MULTIPLY', diffuse_albedo, irradiance), lightmap_at)
+    # camera rays only: Cycles would light the map and rigs a second time with it (it is already the light the
+    # surface got, bounces included); EEVEE doesn't
+    scale = g.math('MULTIPLY', scale, g.node('ShaderNodeLightPath').outputs['Is Camera Ray'])
     g.links.new(g.vec('SCALE', albedo_light, scale), out.inputs['Emission'])
     return tree
 
@@ -379,6 +382,12 @@ def add_baked_light(mat, group):
     links.new(add.outputs[0], output.inputs['Surface'])
     emission.location = node.location.x + 250, node.location.y
     add.location = output.location.x, output.location.y - 200
+    # the material's own glow (self-illum, lit windows) for camera rays only too: the lightmap has its light already
+    strength = bsdf.inputs['Emission Strength']
+    if strength.is_linked or strength.default_value != 0:
+        g = Graph(mat.node_tree)
+        g.put(strength, g.math('MULTIPLY', source_of(strength) or strength.default_value,
+                               g.node('ShaderNodeLightPath').outputs['Is Camera Ray']))
     return True
 
 
