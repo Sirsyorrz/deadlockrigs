@@ -382,6 +382,13 @@ def add_baked_light(mat, group):
     links.new(add.outputs[0], output.inputs['Surface'])
     emission.location = node.location.x + 250, node.location.y
     add.location = output.location.x, output.location.y - 200
+    bloom = bloom_input(mat)
+    if bloom is not None:
+        alpha = source_of(bsdf.inputs['Alpha'])
+        if alpha:
+            links.new(alpha, bloom.node.inputs['Alpha'])
+        else:
+            bloom.node.inputs['Alpha'].default_value = bsdf.inputs['Alpha'].default_value
     # the material's own glow (self-illum, lit windows) for camera rays only too: the lightmap has its light already
     strength = bsdf.inputs['Emission Strength']
     if strength.is_linked or strength.default_value != 0:
@@ -847,11 +854,18 @@ BLOOM_GROUP = 'Deadlock bloom'
 # Edits to an output node in a material (an AOV output too) rescan every node tree in the file like a linked
 # Material Output (detach_outputs): ~0.9 ms each on Midtown. Inside a group they don't, and EEVEE and Cycles still
 # write the AOV from there.
+# Cycles adds a material's AOV on every transparent layer a camera ray passes before an opaque hit (alpha cards
+# of the tree lights summed to 2.7x their amount, cut-out parts included); EEVEE writes the visible surface's. The
+# amount times the surface's alpha (add_baked_light links it) leaves only what is drawn.
 def bloom_group():
-    def build(g, amount):
-        g.put(g.node('ShaderNodeOutputAOV', aov_name=BLOOM_AOV).inputs['Value'], amount)
+    def build(g, amount, alpha):
+        g.put(g.node('ShaderNodeOutputAOV', aov_name=BLOOM_AOV).inputs['Value'], g.math('MULTIPLY', amount, alpha))
         return []
-    return node_group(BLOOM_GROUP, [('Amount', 'Float')], [], build)
+    exists = bpy.data.node_groups.get(BLOOM_GROUP) is not None
+    tree = node_group(BLOOM_GROUP, [('Amount', 'Float'), ('Alpha', 'Float')], [], build)
+    if not exists:
+        tree.interface.items_tree['Alpha'].default_value = 1.0
+    return tree
 
 
 def bloom_input(mat):
