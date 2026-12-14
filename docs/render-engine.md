@@ -48,9 +48,6 @@ to a normal game launch.
   area). **Light Fog** makes it shine in the game's volumetric fog, for
   visible beams (only where there is fog). A moved light is put back in the game once it stops, so its shadows
   fit where it is.
-- **Add Game Fog**: a box of volumetric fog the game draws, lit like the map's own fog. Scale the empty to size it; a
-  Sphere display makes it a ball. **Fog Strength** is how quickly it thickens inside the box; how thick it gets at
-  most is the map's. Changes show once the empty stops for a moment.
 - **Map**: choose what of the map is in the game (Patrons, Walkers, Guardians, Mid-boss, troopers, neutral camps and
   more), then **Reload Map** to apply it. Reloading brings everything back as at the start of a match (10 to 15
   seconds).
