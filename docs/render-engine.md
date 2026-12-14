@@ -100,7 +100,8 @@ warns, since the edges would be stretched.
   objects get their own IDs where they line up with the game's depth; the rest of the frame is one
   "Deadlock world" ID.
 - **Layers** (View Layer tab): render only World, Characters or Effects, with soft edges and alpha, so they can be
-  composited separately. **Viewport** picks which layer the viewport shows.
+  composited separately. **Shadows** is what the characters' shadows darken on the map (white elsewhere): Multiply
+  it over World to get the map as the Combined shows it. **Viewport** picks which layer the viewport shows.
 - Props, rigs, lights and effects disabled in renders are left out of F12 renders; objects hidden only in the
   viewport still render.
 - Clip effects fire in the game at the clip's age, also in paused replays.

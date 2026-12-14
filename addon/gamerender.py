@@ -110,6 +110,13 @@ LAYER_CLASSES = {
     'Effects': {'ParticleSystem'},
 }
 LIGHTING_CLASSES = {'BarnLight', 'OmniLight', 'DirectionalLight', 'LightProbeVolume', 'EnvMap'}
+# Not a class set: what the characters darken on the world (their shadows, drop shadows, contact shading), as the
+# world with them over the world without. World x Shadows is the world as the Combined shows it. F12 only.
+SHADOW_LAYER = 'Shadows'
+RENDER_LAYERS = (*LAYER_CLASSES, SHADOW_LAYER)
+SHADOW_DARK = 1e-3  # world darker than this reads no shadow (the ratio is noise there)
+# Both frames have the same poses, so any nearer depth is a character (feet on the floor too).
+SHADOW_DEPTH_EPS = 1e-3
 # The map's sky is skinned too (Hideout: objects 40000+ units out): characters stop here.
 CHARACTER_DEPTH_MAX = 32768.0
 # Characters the full frame shows something nearer than are held out (Midtown's map has skinned props behind its
@@ -5300,7 +5307,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         for name, (rgba, layer_z) in game_layers.items():
             rgba = _resample(rgba, view, proj, width, height)
             layer_z = _resample_nearest(layer_z, view, proj, width, height) * np.float32(UNIT)
-            if name != 'Effects':  # no depth of their own: drawn over whatever is behind
+            # Effects: no depth of their own, drawn over whatever is behind. Shadows: a multiplier, opaque everywhere.
+            if name not in ('Effects', SHADOW_LAYER):
                 rgba, layer_z = _clip_far(rgba, layer_z, far, transparent)
             layers[name] = (rgba, layer_z)
         if use_dof and defocus:
@@ -5504,8 +5512,8 @@ def _defocus_layers(layers, z, camera, depsgraph, proj, width, height):
 
 
 def wanted_layers(view_layer):
-    """The render layers (LAYER_CLASSES) ticked in View Layer > Passes, in that order."""
-    return [name for name in LAYER_CLASSES if getattr(view_layer, f'dlr_game_layer_{name.lower()}', False)]
+    """The render layers (RENDER_LAYERS) ticked in View Layer > Passes, in that order."""
+    return [name for name in RENDER_LAYERS if getattr(view_layer, f'dlr_game_layer_{name.lower()}', False)]
 
 
 def _load_linear(path):
@@ -5728,6 +5736,9 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False):
     layers = {}
     try:
         for name in names:
+            if name == SHADOW_LAYER:
+                layers[name] = capture_shadows(lk, view, classes, linear)
+                continue
             lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_frame(lk, view, linear)
@@ -5755,6 +5766,32 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False):
         lk.show_classes(None)
         time.sleep(LAYER_SETTLE)
     return layers
+
+
+def capture_shadows(lk, view, classes, linear=False):
+    """(RGBA, depth) of the Shadows layer: the world frame with the characters over the one without them, per
+    channel, 1 where nothing is darkened and on the characters themselves (and CHARACTER_EDGE_PX round them, where
+    their edges blend into the world). Opaque; the depth is the world's."""
+    world = LAYER_CLASSES['World'] | LIGHTING_CLASSES
+    lk.show_classes(world | LAYER_CLASSES['Characters'], classes)
+    time.sleep(LAYER_SETTLE)
+    lit, lit_z = capture_frame(lk, view, linear)
+    lk.show_classes(world, classes)
+    time.sleep(LAYER_SETTLE)
+    bare, z = capture_frame(lk, view, linear)
+    return shadow_factor(lit, lit_z, bare, z), z
+
+
+def shadow_factor(lit, lit_z, bare, z):
+    """lit / bare (RGBA frames with and without the characters, depths lit_z and z) as an opaque multiplier."""
+    in_front = lit_z < z * np.float32(1.0 - SHADOW_DEPTH_EPS)
+    away = _min_filter(np.where(in_front, np.float32(0), np.float32(1)), CHARACTER_EDGE_PX) > 0
+    rgb = bare[..., :3]
+    ratio = lit[..., :3] / np.maximum(rgb, np.float32(SHADOW_DARK))
+    keep = away[..., None] & (rgb > SHADOW_DARK)
+    out = np.ones(lit.shape, np.float32)
+    out[..., :3] = np.where(keep, np.clip(ratio, 0.0, 1.0), np.float32(1))
+    return out
 
 
 # The white half of the alpha pair: a linear HDR clear of 0.25 shows as ~0.47 at the centre, leaving headroom
@@ -6887,7 +6924,7 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col.prop(context.view_layer, 'use_pass_emit', text='Emission')
         uitext.label(context, col, 'What glows (effects, self-illumination), in Scene Linear units', icon='INFO')
         col = layout.column(heading='Layers')
-        for name in LAYER_CLASSES:
+        for name in RENDER_LAYERS:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
         layout.prop(context.view_layer, 'dlr_game_viewport_layer', text='Viewport')
         col = layout.column(heading='Cryptomatte')
@@ -7182,6 +7219,8 @@ LAYER_DESCRIPTIONS = {
     'Characters': 'A pass with only heroes, NPCs and animated props, transparent around them (F12 only)',
     'Effects': 'A pass with only particle effects over black, alpha 0: Alpha Over or Add puts them on top '
                '(F12 only)',
+    SHADOW_LAYER: 'What the characters\' shadows darken on the map, white elsewhere: Multiply it over the World '
+                  'layer (F12 only)',
 }
 
 
