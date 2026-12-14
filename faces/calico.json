@@ -75,7 +75,7 @@
   "jawForward": [{"move": "jaw", "by": [0, -7, 0]}],
   "jawLeft": [{"turn": "jaw", "about": [0, -35, -18], "axis": [0, 0, 1], "deg": 5}, {"turn": "upper_mouth", "about": [0, -35, -18], "axis": [0, 0, 1], "deg": 4}],
   "jawRight": [{"turn": "jaw", "about": [0, -35, -18], "axis": [0, 0, 1], "deg": -5}, {"turn": "upper_mouth", "about": [0, -35, -18], "axis": [0, 0, 1], "deg": -4}],
-  "eyeBlink{S}": [{"lid": "lid_up_{s}", "eye": "{s}", "close": 0.85}, {"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.2, "part": "lower"}],
+  "eyeBlink{S}": [{"lid": "lid_up_{s}", "eye": "{s}", "close": 0.9}, {"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.25, "part": "lower"}],
   "eyeWide{S}": [{"turn": "lid_up_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": -8}, {"turn": "lid_lo_{s}", "about": "eye_{s}", "axis": "lid_{s}", "deg": 4}],
   "eyeSquint{S}": [{"lid": "lid_lo_{s}", "eye": "{s}", "close": 0.3, "part": "lower"}, {"lid": "lid_up_{s}", "eye": "{s}", "close": 0.1}, {"move": "cheek_{s}", "by": [0, 0, 4]}],
   "browDown{S}": [{"move": "brow_{s}", "by": [-2, 0, -5]}, {"move": "brow_in_{s}", "by": [-2, 0, -2]}, {"lid": "lid_up_{s}", "eye": "{s}", "close": 0.12}],
