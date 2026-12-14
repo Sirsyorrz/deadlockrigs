@@ -36,17 +36,23 @@ SHORTENED, LOADED = 0.08, 0.48
 
 def short_clip_glb(path):
     """Copy of the glb with clips named by their last path part. Blender cuts action names at 63 bytes, so long
-    model paths (models/npc/boss_tier_01_brazier_guardian/clips/...) lost the clip name's end. Bare duplicates of
-    clips (e.g. 'weapon_stand_idle' vs '.../clips/weapon_stand_idle') are dropped, the first one wins."""
+    model paths (models/npc/boss_tier_01_brazier_guardian/clips/...) lost the clip name's end. Of clips sharing a
+    name the first AnimGraph2 clip wins (named by its path, '.../clips/weapon_stand_idle'): the bare names are the
+    model's older sequences, which the game no longer plays and which can differ from the clip (Lash's
+    ability_grapple_start_grab: 16 frames, the game's clip 50)."""
     data = open(path, 'rb').read()
     jlen = struct.unpack_from('<I', data, 12)[0]
     gltf = json.loads(data[20:20 + jlen])
-    seen, anims = set(), []
+    chosen = {}
     for a in gltf.get('animations', []):
-        a['name'] = a.get('name', '').rsplit('/', 1)[-1]
-        if a['name'] not in seen:
-            seen.add(a['name'])
-            anims.append(a)
+        full = a.get('name', '')
+        short = full.rsplit('/', 1)[-1]
+        if short not in chosen or ('/' in full and '/' not in chosen[short][0]):
+            chosen[short] = (full, a)
+    anims = []
+    for short, (_full, a) in chosen.items():
+        a['name'] = short
+        anims.append(a)
     gltf['animations'] = anims
     js = json.dumps(gltf, separators=(',', ':')).encode()
     js += b' ' * (-len(js) % 4)
