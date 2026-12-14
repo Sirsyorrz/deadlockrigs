@@ -57,11 +57,12 @@ to a normal game launch.
   while you animate. The game draws both in the same frames, so it runs at about half its usual frame rate. The
   view looking through the camera is the main one: Clip Start and the render layer come from it, and the game's
   depth of field (set from the main view) applies to both. A third Rendered view only shows a message.
-- **Add Collision** (once connected): adds the loaded map's collision as a hidden mesh that lines up with the game.
-  Shift+Right-click and snapping land on the game's floors and walls, and simulations (cloth, rigid bodies,
-  fluids, particles) collide with them. It never goes to the game or into renders. The first one of a map takes a
-  few seconds (Midtown about 10). **Remove Collision** takes it out. Prop collision is a few cm off the prop, and
-  some small props have none.
+- **Map collision**: connecting adds the loaded map's collision as a hidden mesh that lines up with the game
+  (Deadlock Collision collection). Shift+Right-click and snapping land on the game's floors and walls, and
+  simulations (cloth, rigid bodies, fluids, particles) collide with them. It never goes to the game or into
+  renders. The first one of a map takes a few seconds (Midtown about 10). Delete it in the Outliner if you don't
+  want it: it stays gone until the game loads another map. Prop collision is a few cm off the prop, and some small
+  props have none.
 - **Fluids**: to make a rig push a fluid, give its meshes a Fluid modifier of type Effector before baking.
 - **Volume in Game** (smoke domains and OpenVDB volumes): the game draws the volume itself, in front of and behind
   its own scene, under its bloom and colour. Bake the smoke first (cache type All, or play the timeline through a

@@ -2,7 +2,8 @@
 """Map collision: the map's own collision model (maps/<map>/world_physics.vmdl_c, what players and physics props
 collide with) as a mesh in the scene. It lines up with built maps and with the game, so Blender's own tools work
 against the map while the game draws it: Shift+Right-click puts the 3D cursor on its floors and walls, snapping
-lands on them, and simulations use it as a collider. It is never sent to the game and stays out of renders."""
+lands on them, and simulations use it as a collider. It is never sent to the game and stays out of renders. Added
+on its own when Blender connects to the game."""
 import importlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 import bpy
@@ -21,6 +23,7 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CACHE_VERSION = 1
 KEY = 'dlr_collision'  # on the collision object: its map (riglight.MAP_OBJECT_KEYS keeps it out of the game)
 COLLECTION = 'Deadlock Collision'
+ADDED_KEY = 'dlr_collision_added'  # on the scene: the map whose collision was last added on connect
 TITLES = {'dl_hideout': 'Hideout', 'dl_midtown': 'Midtown'}
 # Physics groups that aren't surfaces anyone stands on: invisible walls (player/NPC clip, sky clip), line-of-sight
 # blockers and foliage volumes heroes walk through.
@@ -75,22 +78,23 @@ def _map_vpk(game, map_name):
     return os.path.join(game or '', 'citadel', 'maps', f'{map_name}.vpk')
 
 
-def load(map_name, game):
-    """(positions, triangles) of the map's solid collision, from the cache or a fresh Source2Viewer export."""
+def load(map_name, game, cache_dir, s2v_dir, find_s2v):
+    """(positions, triangles) of the map's solid collision, from the cache or a fresh Source2Viewer export. Runs off
+    the main thread: everything that touches bpy is passed in."""
     vpk = _map_vpk(game, map_name)
     if not os.path.isfile(vpk):
         raise FileNotFoundError(f'{map_name} not found in the game files (set the Deadlock folder in the add-on '
                                 'preferences)')
     stamp = f'{CACHE_VERSION}:{os.path.getmtime(vpk)}:{os.path.getsize(vpk)}'
-    cache = os.path.join(_addon().user_dir('map_collision'), f'{map_name}.npz')
+    cache = os.path.join(cache_dir, f'{map_name}.npz')
     try:
         with np.load(cache, allow_pickle=False) as f:
             if str(f['stamp']) == stamp:
                 return f['positions'], f['triangles']
     except (OSError, KeyError, ValueError):
         pass
-    s2v = _addon().tools_module('pipeline').find_s2v(cache=_addon().user_dir('s2v'))
-    tmp = tempfile.mkdtemp(prefix='collision_', dir=_addon().user_dir('map_collision'))
+    s2v = find_s2v(cache=s2v_dir)
+    tmp = tempfile.mkdtemp(prefix='collision_', dir=cache_dir)
     try:
         model = f'maps/{map_name}/world_physics.vmdl_c'
         run = subprocess.run([s2v, '-i', vpk, '-f', model, '-o', tmp, '--gltf_export_format', 'glb', '-q'],
@@ -152,51 +156,6 @@ def make_object(scene, map_name, positions, triangles):
     return obj
 
 
-class DLR_OT_collision_import(bpy.types.Operator):
-    bl_idname = 'dlr.collision_import'
-    bl_label = 'Add Collision'
-    bl_description = ("Add the collision of the map the game has loaded (what heroes and props collide with) as a "
-                      'mesh the game view doesn\'t show: Shift+Right-click on the game\'s floors and walls puts the '
-                      '3D cursor there, snapping lands on them and simulations collide with them. Never sent to the '
-                      'game, out of renders. The first one of a map takes a few seconds (Midtown about 10), later '
-                      'ones come from a cache')
-    bl_options = {'UNDO'}
-
-    map_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})  # empty: ask the game
-
-    @classmethod
-    def poll(cls, context):
-        from . import gamerender
-        lk = gamerender._link
-        return lk is not None and lk.running
-
-    def execute(self, context):
-        from . import gamerender
-        scene = context.scene
-        map_name = self.map_name or gamerender._link.map_name()
-        if not map_name:
-            self.report({'ERROR'}, 'Could not tell which map the game has loaded')
-            return {'CANCELLED'}
-        for old in collision_objects(scene):
-            if old.get(KEY) == map_name:
-                self.report({'INFO'}, f'{old.name} is already in the scene')
-                return {'CANCELLED'}
-        t = time.time()
-        context.window.cursor_set('WAIT')
-        try:
-            positions, triangles = load(map_name, gamerender.game_dir())
-        except Exception as error:  # noqa: BLE001 (Source2Viewer download/export errors reach the user as text)
-            self.report({'ERROR'}, f'Map collision: {error}')
-            return {'CANCELLED'}
-        finally:
-            context.window.cursor_set('DEFAULT')
-        for old in collision_objects(scene):
-            remove(old)  # another map's, from before a map change
-        obj = make_object(scene, map_name, positions, triangles)
-        self.report({'INFO'}, f'{obj.name}: {len(triangles):,} triangles ({time.time() - t:.1f} s)')
-        return {'FINISHED'}
-
-
 def remove(obj):
     mesh = obj.data
     bpy.data.objects.remove(obj)
@@ -207,38 +166,59 @@ def remove(obj):
         bpy.data.collections.remove(coll)
 
 
-class DLR_OT_collision_remove(bpy.types.Operator):
-    bl_idname = 'dlr.collision_remove'
-    bl_label = 'Remove Collision'
-    bl_description = "Take the map's collision mesh out of the scene"
-    bl_options = {'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return collision_object(context.scene) is not None
-
-    def execute(self, context):
-        for obj in collision_objects(context.scene):
-            remove(obj)
-        return {'FINISHED'}
+_job = {}  # the collision being loaded: {scene, map, result, error, thread}
 
 
-def draw(context, layout, connected):
-    """Game panel row above Add Game Model: Add Collision while connected, Remove Collision once one is in."""
-    if collision_object(context.scene) is not None:
-        layout.operator(DLR_OT_collision_remove.bl_idname, icon='X')
-    elif connected:
-        layout.operator(DLR_OT_collision_import.bl_idname, icon='MOD_PHYSICS')
+def auto_add(scene, map_name, game):
+    """Add the collision of the map the game has loaded, once per scene and map: one the user deleted stays gone
+    until the game loads another map. Another map's collision goes. Loads in a thread (Midtown's first export takes
+    about 10 s), the mesh is made once it is done."""
+    if not map_name or scene.get(ADDED_KEY) == map_name or _job:
+        return
+    if any(o.get(KEY) == map_name for o in collision_objects(scene)):
+        scene[ADDED_KEY] = map_name
+        return
+    find_s2v = _addon().tools_module('pipeline').find_s2v
+    args = (map_name, game, _addon().user_dir('map_collision'), _addon().user_dir('s2v'), find_s2v)
+    _job.update(scene=scene.name, map=map_name, result=None, error=None, started=time.time())
+    _job['thread'] = threading.Thread(target=_load_job, args=args, daemon=True)
+    _job['thread'].start()
+    bpy.app.timers.register(_finish_job, first_interval=0.5)
 
 
-CLASSES = (DLR_OT_collision_import, DLR_OT_collision_remove)
+def _load_job(*args):
+    try:
+        _job['result'] = load(*args)
+    except Exception as error:  # noqa: BLE001 (Source2Viewer download/export errors reach the user as text)
+        _job['error'] = error
+
+
+def _finish_job():
+    if _job['thread'].is_alive():
+        return 0.5
+    job = dict(_job)
+    _job.clear()
+    scene = bpy.data.scenes.get(job['scene'])
+    if job['error'] is not None:
+        gamelaunch.log(f'map collision {job["map"]}: {job["error"]}')
+        from . import gamerender
+        if gamerender._link is not None:
+            gamerender._link.error = f'Map collision: {job["error"]}'
+        return None
+    if scene is None:
+        return None
+    for old in collision_objects(scene):
+        remove(old)
+    positions, triangles = job['result']
+    obj = make_object(scene, job['map'], positions, triangles)
+    scene[ADDED_KEY] = job['map']
+    gamelaunch.log(f'{obj.name}: {len(triangles)} triangles ({time.time() - job["started"]:.1f} s)')
+    return None
 
 
 def register():
-    for c in CLASSES:
-        bpy.utils.register_class(c)
+    pass
 
 
 def unregister():
-    for c in reversed(CLASSES):
-        bpy.utils.unregister_class(c)
+    pass

@@ -6234,6 +6234,11 @@ def connect(context, port=PORT, setup=(), launched=False):
     if cam and context.screen:
         jump_viewports(context, *cam)
     show_game_in_viewports(context)
+    try:
+        map_name = _link.map_name()
+    except OSError:
+        map_name = None
+    collision.auto_add(context.scene, map_name, game_dir())
 
 
 def show_game_in_viewports(context):
@@ -6890,7 +6895,6 @@ class DLR_PT_game(bpy.types.Panel):
                     if late.kind == 'prop' and late.entity is not None and late.until == float('inf'):
                         away = f' ({late.distance:.0f} m away)' if late.distance is not None else ''
                         uitext.label(context, col, f'{name}: shows once the view gets near it{away}', icon='TIME')
-                collision.draw(context, col, True)
                 col.operator('dlr.game_model_browser', icon='ADD')
                 col.operator('dlr.game_effect_browser', icon='PARTICLES')
                 col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
@@ -6924,7 +6928,6 @@ class DLR_PT_game(bpy.types.Panel):
                 row = uitext.buttons(context, col, DLR_OT_game_start.bl_label, DLR_OT_game_connect.bl_label)
                 row.operator(DLR_OT_game_start.bl_idname, icon='PLAY')
                 row.operator(DLR_OT_game_connect.bl_idname, icon='UNLINKED')
-            collision.draw(context, col, False)
             col.operator('dlr.game_model_browser', icon='ADD')
             col.operator('dlr.game_effect_browser', icon='PARTICLES')
             col.operator(DLR_OT_game_add_light.bl_idname, icon='LIGHT_SPOT')
