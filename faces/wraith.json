@@ -115,7 +115,7 @@
   "mouthRollLower": [{"turn": "roll_lo", "about": [0, -131.6, -44.4], "axis": [1, 0, 0], "deg": -20}],
   "mouthShrugUpper": [{"turn": "roll_up", "about": [0, -138.5, -37.6], "axis": [1, 0, 0], "deg": -10}],
   "mouthShrugLower": [{"move": "lip_lo_mid", "by": [0, -3, 4]}],
-  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0, -25, 0], "axis": [1, 0, 0], "deg": -9}, {"move": "close_up", "by": [0, -1, -2]}, {"move": "lip_lo_bow_{s}", "by": [0, 0, 1.5], "sym": true}],
+  "jawOpen_mouthClose": [{"turn": "close_lo", "about": [0, -25, 0], "axis": [1, 0, 0], "deg": -9}, {"move": "close_lo", "by": [0, -5, 0]}, {"move": "close_up", "by": [0, -1, -2]}, {"move": "lip_lo_bow_{s}", "by": [0, 0, 1.5], "sym": true}],
   "tongueOut": [{"key": "jawOpen", "times": 0.5}, {"move": "tongue_lip_lo", "by": [0, -3, -6]},
                 {"move": "lip_up_mid", "by": [0, 0, 3]}],
   "tongueOut_jawOpen": [{"key": "jawOpen", "times": -0.5}]
