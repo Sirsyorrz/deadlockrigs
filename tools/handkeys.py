@@ -690,8 +690,15 @@ class Face:
         deg = deg.reshape((-1,) + (1,) * (next(iter(out.values())).ndim - 1))
         # keys in "own" keep the piece's own moves on top of the skin's (Violet's visor lash card sits in front of
         # her closed lid only with an extra push forward on blink)
-        own = {n2 for n in cfg.get('own', []) for s in 'LR' for n1 in (sub(n, s),) for n2 in (n1, n1 + '_mid')}
+        def names(key):
+            return {n2 for n in cfg.get(key, []) for s in 'LR' for n1 in (sub(n, s),) for n2 in (n1, n1 + '_mid')}
+        own = names('own')
+        # keys in "skip" leave the piece on its own moves (Celeste's winged lash cards follow the lid op on blink:
+        # riding the margin there leaves the wing above the closed line)
+        skip = names('skip')
         for k in out:
+            if k in skip:
+                continue
             v = out[k][src].mean(1)
             for _ in range(cfg.get('smooth', 4)):
                 v = 0.5 * v + 0.5 * (a @ v) / deg
