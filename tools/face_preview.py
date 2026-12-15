@@ -1,7 +1,8 @@
 """blender -b -P face_preview.py -- <hero> out_dir [keys] [views] [centre_mm] [size_mm] [regions]
 
 Renders a hand-made face (handkeys.py) straight from data/keys.npz on the base build's head, without rebuilding:
-one image per key (key or key=value, '+' joins keys into one image) per view, and a contact sheet (sheet.png).
+one image per key (key or key=value, '+' joins keys into one image, a
+value on the last applies to those without one) per view, and a contact sheet (sheet.png).
 views: side, rside, front, 34 (three-quarter), below; centre/size frame the head in mm from the head bone.
 regions (comma list): heat maps of data/regions.npz (handkeys.py --regions) instead of keys.
 """
@@ -178,8 +179,9 @@ if regions:
 else:
     shoot('neutral')
     for w in wanted or [k for k in keys.files if not k.endswith('_mid') and k.count('_') == 0]:
-        name, _, val = w.partition('=')
-        shoot(w, {k: float(val or 1) for k in name.split('+')})
+        terms = [t.partition('=') for t in w.split('+')]
+        default = float(terms[-1][2] or 1)
+        shoot(w, {k: float(v) if v else default for k, _, v in terms})
 try:
     cmd = ['magick', 'montage'] + [a for label, f in shots for a in ('-label', label, f)] + \
         ['-tile', f'{len(views) * (4 if len(views) == 1 else 2)}x', '-geometry', '320x320+2+2',
