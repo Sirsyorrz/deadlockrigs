@@ -7,6 +7,12 @@
 //!   dlr_demo unpack <out>                     -> a zstd replay download from stdin, unpacked to <out> (Valve's
 //!                                                replay servers send zstd under a .dem.bz2 name)
 //!
+//!   dlr_demo poses <demo> <from> <to> <out>   -> every animated entity's network pose state per demo tick in
+//!                                                [from, to] (heroes and NPCs that run an AnimGraph2), plus the
+//!                                                animation string tables
+//!   dlr_demo dump <demo> <tick> <class> <field>  -> the string tables, and the fields (names containing <field>) of
+//!                                                the first entity of each class containing <class>, at a tick
+//!
 //! heroes file: b"DLRD", u32 version, u32 json length, JSON header, then records of HERO_RECORD (little endian):
 //! i32 tick, entity, hero_id, team, lifestate, health, f32 x y z (game units), body yaw, eye pitch, eye yaw.
 
@@ -191,12 +197,253 @@ fn unpack(out: &str) -> Res<()> {
     Ok(())
 }
 
+fn value_text(v: &boon::FieldValue) -> String {
+    match v {
+        boon::FieldValue::String(b) => match std::str::from_utf8(b) {
+            Ok(t) if t.chars().all(|c| !c.is_control()) => format!("{t:?}"),
+            _ => format!("bytes[{}] {}", b.len(), b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+const DUMP_BYTES: usize = 100000;
+
+const POSES_VERSION: u32 = 1;
+const SKEL: &str = "CBodyComponent.m_skeletonInstance.";
+const ANIM: &str = "CBodyComponent.m_animationController.";
+const RECIPE_SLOTS: usize = 32;
+const NO_TOPOLOGY: u16 = u16::MAX;
+
+struct PoseKeys {
+    cell: [Option<u64>; 3],
+    offset: [Option<u64>; 3],
+    rotation: Option<u64>,
+    scale: Option<u64>,
+    model: Option<u64>,
+    mesh_groups: Option<u64>,
+    hero: Option<u64>,
+    team: Option<u64>,
+    life: Option<u64>,
+    health: Option<u64>,
+    graph: Option<u64>,
+    graph_iteration: Option<u64>,
+    context_iteration: Option<u64>,
+    version: Option<u64>,
+    slot: Option<u64>,
+    topology: Vec<Option<u64>>,
+    length: Option<u64>,
+    bytes: Vec<Option<u64>>,
+}
+
+impl PoseKeys {
+    fn new(s: &boon::Serializer) -> Self {
+        let skel = |f: &str| s.resolve_field_key(&format!("{SKEL}{f}"));
+        let anim = |f: &str| s.resolve_field_key(&format!("{ANIM}{f}"));
+        PoseKeys {
+            cell: [skel("m_vecOrigin.m_cellX"), skel("m_vecOrigin.m_cellY"), skel("m_vecOrigin.m_cellZ")],
+            offset: [skel("m_vecOrigin.m_vecX"), skel("m_vecOrigin.m_vecY"), skel("m_vecOrigin.m_vecZ")],
+            rotation: skel("m_angRotation"),
+            scale: skel("m_flScale"),
+            model: skel("m_modelState.m_hModel"),
+            mesh_groups: skel("m_modelState.m_MeshGroupMask"),
+            hero: s.resolve_field_key("m_CCitadelHeroComponent.m_spawnedHero.m_nHeroID"),
+            team: s.resolve_field_key("m_iTeamNum"),
+            life: s.resolve_field_key("m_lifeState"),
+            health: s.resolve_field_key("m_iHealth"),
+            graph: anim("m_primaryGraphId"),
+            graph_iteration: anim("m_nServerGraphInstanceIteration"),
+            context_iteration: anim("m_nServerSerializationContextIteration"),
+            version: anim("m_nSerializePoseRecipeVersionAG2"),
+            slot: anim("m_nSerializePoseRecipeAG2ActiveSlot"),
+            topology: (0..RECIPE_SLOTS)
+                .map(|i| anim(&format!("m_SerializePoseRecipeAG2Slots.{i}.m_topology")))
+                .collect(),
+            length: anim("m_SerializePoseRecipeAG2Dynamic"),
+            bytes: Vec::new(),
+        }
+    }
+
+    fn recipe(&mut self, s: &boon::Serializer, e: &boon::Entity) -> Vec<u8> {
+        let length = e.get_i64(self.length).max(0) as usize;
+        while self.bytes.len() < length {
+            let i = self.bytes.len();
+            self.bytes.push(s.resolve_field_key(&format!("{ANIM}m_SerializePoseRecipeAG2Dynamic.{i}")));
+        }
+        self.bytes[..length].iter().map(|k| e.get_i64(*k) as u8).collect()
+    }
+}
+
+// Writes POSES_VERSION files: b"DLRA", u32 version, u32 json length, JSON header (build, server_start_tick,
+// classes, topologies as hex, string table writes), then one record per entity per tick where anything changed:
+// i32 tick, entity, u32 serial, u16 class, u16 topology (NO_TOPOLOGY: none), i32 hero_id, team, lifestate, health,
+// i32 recipe version, f32 x y z (game units), pitch yaw roll, scale, u64 model, graph, mesh group mask,
+// u32 graph iteration, context iteration, u16 recipe length, recipe bytes. A recipe's first 4 bytes are the server
+// tick it was made on: server tick = demo tick + server_start_tick, so older ones are held poses.
+fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
+    let parser = boon::Parser::from_file(Path::new(path))?;
+    let mut head = header(&parser)?;
+    head["from"] = from.into();
+    head["to"] = to.into();
+    let classes: Vec<String> = parser.parse_class_info()?.classes().iter()
+        .map(|c| c.network_name.to_string())
+        .filter(|n| n == PAWN || n.starts_with("CNPC_"))
+        .collect();
+    let filter: HashSet<&str> = classes.iter().map(String::as_str).collect();
+    let class_index: BTreeMap<&str, u16> = classes.iter().enumerate().map(|(i, n)| (n.as_str(), i as u16)).collect();
+
+    let mut keys: BTreeMap<String, PoseKeys> = BTreeMap::new();
+    let mut topologies: Vec<Vec<u8>> = Vec::new();
+    let mut topology_index: BTreeMap<Vec<u8>, u16> = BTreeMap::new();
+    let mut tables: Vec<serde_json::Value> = Vec::new();
+    let mut tables_seen = false;
+    let mut last: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut error: Option<String> = None;
+    // From signon: a full packet's string table snapshot leaves out the names of entries added after the
+    // match started (141782555 tick 34561: AnimAssetData 46..80 unnamed), and graphs are found by name.
+    parser.decode_segment(None, to, &filter, |ctx| {
+        let tick = ctx.tick();
+        if tick > to || error.is_some() {
+            return;
+        }
+        for t in ctx.string_tables().tables() {
+            if !t.name().starts_with("Anim") {
+                continue;
+            }
+            let indices: Vec<usize> = if tables_seen { t.dirty_indices().to_vec() } else { (0..t.entries().len()).collect() };
+            for i in indices {
+                let Some(e) = t.get(i) else { continue };
+                let data = e.user_data.as_deref().unwrap_or(&[]);
+                tables.push(json!({"tick": tick, "table": t.name(), "index": i, "name": e.string,
+                                   "data": data.iter().map(|x| format!("{x:02x}")).collect::<String>()}));
+            }
+        }
+        tables_seen = true;
+        if tick < from {
+            return;
+        }
+        for (index, e) in ctx.entities().iter() {
+            let Some(&class) = class_index.get(e.class_name.as_ref()) else { continue };
+            let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
+            let k = keys.entry(e.class_name.to_string()).or_insert_with(|| PoseKeys::new(s));
+            if e.get_i64(k.graph) == 0 {
+                continue;
+            }
+            let slot = e.get_i64(k.slot);
+            let topology = usize::try_from(slot).ok()
+                .and_then(|i| k.topology.get(i).copied().flatten())
+                .and_then(|key| e.get_bytes(Some(key)))
+                .map(|b| {
+                    let next = topology_index.len() as u16;
+                    *topology_index.entry(b.to_vec()).or_insert_with(|| {
+                        topologies.push(b.to_vec());
+                        next
+                    })
+                })
+                .unwrap_or(NO_TOPOLOGY);
+            let recipe = k.recipe(s, e);
+            let [x, y, z] = boon::world_position(e, k.cell, k.offset);
+            let [pitch, yaw, roll] = e.get_qangle(k.rotation);
+            let scale = if k.scale.is_some() { e.get_f32(k.scale) } else { 1.0 };
+            let mut row = Vec::with_capacity(96 + recipe.len());
+            row.extend_from_slice(&e.serial.to_le_bytes());
+            row.extend_from_slice(&class.to_le_bytes());
+            row.extend_from_slice(&topology.to_le_bytes());
+            for v in [e.get_i64(k.hero), e.get_i64(k.team), e.get_i64(k.life), e.get_i64(k.health),
+                      e.get_i64(k.version)] {
+                row.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+            for v in [x, y, z, pitch, yaw, roll, scale] {
+                row.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [e.get_u64(k.model), e.get_u64(k.graph), e.get_u64(k.mesh_groups)] {
+                row.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+            }
+            for v in [e.get_i64(k.graph_iteration), e.get_i64(k.context_iteration)] {
+                row.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            if recipe.len() > u16::MAX as usize {
+                error = Some(format!("entity {index}: recipe of {} bytes", recipe.len()));
+                return;
+            }
+            row.extend_from_slice(&(recipe.len() as u16).to_le_bytes());
+            row.extend_from_slice(&recipe);
+            if last.get(&index) == Some(&row) {
+                continue;
+            }
+            body.extend_from_slice(&tick.to_le_bytes());
+            body.extend_from_slice(&index.to_le_bytes());
+            body.extend_from_slice(&row);
+            last.insert(index, row);
+        }
+    })?;
+    if let Some(e) = error {
+        return Err(e.into());
+    }
+    head["classes"] = classes.into();
+    head["topologies"] = topologies.iter()
+        .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()).collect::<Vec<_>>().into();
+    head["tables"] = tables.into();
+    let text = head.to_string();
+    let mut file = BufWriter::new(File::create(out)?);
+    file.write_all(b"DLRA")?;
+    file.write_all(&POSES_VERSION.to_le_bytes())?;
+    file.write_all(&(text.len() as u32).to_le_bytes())?;
+    file.write_all(text.as_bytes())?;
+    file.write_all(&body)?;
+    file.flush()?;
+    Ok(())
+}
+
+// Field and string table survey at one tick, for finding what the demo networks.
+fn dump(path: &str, tick: i32, class: &str, field: &str) -> Res<()> {
+    let parser = boon::Parser::from_file(Path::new(path))?;
+    let ctx = parser.parse_to_tick(tick)?;
+    println!("tick {}", ctx.tick());
+    for t in ctx.string_tables().tables() {
+        println!("table {} entries {}", t.name(), t.entries().len());
+        if t.name().starts_with("Anim") {
+            for (i, e) in t.entries().iter().enumerate() {
+                let data = e.user_data.as_deref().unwrap_or(&[]);
+                let head: String = data.iter().take(DUMP_BYTES).map(|x| format!("{x:02x}")).collect();
+                println!("  {i} {:?} data[{}] {head}", e.string, data.len());
+            }
+        }
+    }
+    let mut shown = HashSet::new();
+    for (index, e) in ctx.entities().iter() {
+        if !e.class_name.contains(class) || !shown.insert(e.class_name.to_string()) {
+            continue;
+        }
+        let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
+        println!("entity {index} {} active {}", e.class_name, e.active);
+        let mut rows: Vec<(String, String)> = e.fields.iter()
+            .filter_map(|(k, v)| s.field_name_for_key(*k).map(|n| (n, value_text(v))))
+            .filter(|(n, _)| n.contains(field))
+            .collect();
+        rows.sort();
+        for (n, v) in rows {
+            println!("  {n} = {v}");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("info") if args.len() == 3 => info(&args[2]),
         Some("events") if args.len() == 3 => events(&args[2]),
         Some("unpack") if args.len() == 3 => unpack(&args[2]),
+        Some("poses") if args.len() == 6 => match (args[3].parse(), args[4].parse()) {
+            (Ok(from), Ok(to)) if from <= to => poses(&args[2], from, to, &args[5]),
+            _ => Err("from/to must be tick numbers, from <= to".into()),
+        },
+        Some("dump") if args.len() == 6 => match args[3].parse() {
+            Ok(tick) => dump(&args[2], tick, &args[4], &args[5]),
+            Err(_) => Err("tick must be a number".into()),
+        },
         Some("heroes") if args.len() == 6 || args.len() == 7 => {
             let step = args.get(6).map_or(Ok(1), |s| s.parse::<i32>());
             match (args[3].parse(), args[4].parse(), step) {
@@ -204,7 +451,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | dlr_demo heroes <demo> <from> <to> <out> [step] | dlr_demo events <demo> | dlr_demo unpack <out>".into()),
+        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> | events <demo> | unpack <out> | dump <demo> <tick> <class> <field>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
