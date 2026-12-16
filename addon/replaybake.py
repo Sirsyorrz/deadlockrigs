@@ -85,8 +85,11 @@ def tracks(records, slugs):
 
 
 def _entity_quaternion(angles):
-    """Source QAngle (pitch, yaw, roll, degrees) as an xyzw quaternion: Rz(yaw) Ry(pitch) Rx(roll)."""
+    """The drawn rotation of an entity's model from its networked QAngle (pitch, yaw, roll, degrees): Rz(yaw)
+    Ry(pitch) Rx(roll) turned half a circle. The networked yaw is 180 deg off what the game draws (heroes: eye yaw
+    + 180 on every tick, troopers walk toward yaw + 180; 155078479, game 6913), checked against game frames."""
     p, y, r = (math.radians(a) for a in angles)
+    y += math.pi
     qz = np.array([0, 0, math.sin(y / 2), math.cos(y / 2)])
     qy = np.array([0, math.sin(p / 2), 0, math.cos(p / 2)])
     qx = np.array([math.sin(r / 2), 0, 0, math.cos(r / 2)])
