@@ -214,6 +214,7 @@ const SKEL: &str = "CBodyComponent.m_skeletonInstance.";
 const ANIM: &str = "CBodyComponent.m_animationController.";
 const RECIPE_SLOTS: usize = 32;
 const NO_TOPOLOGY: u16 = u16::MAX;
+const GONE: u16 = u16::MAX - 1;
 
 struct PoseKeys {
     cell: [Option<u64>; 3],
@@ -298,6 +299,7 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
     let mut tables: Vec<serde_json::Value> = Vec::new();
     let mut tables_seen = false;
     let mut last: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
+    let mut present: HashSet<i32> = HashSet::new();
     let mut body: Vec<u8> = Vec::new();
     let mut error: Option<String> = None;
     // From signon: a full packet's string table snapshot leaves out the names of entries added after the
@@ -323,13 +325,15 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
         if tick < from {
             return;
         }
+        let mut seen: HashSet<i32> = HashSet::new();
         for (index, e) in ctx.entities().iter() {
             let Some(&class) = class_index.get(e.class_name.as_ref()) else { continue };
             let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
             let k = keys.entry(e.class_name.to_string()).or_insert_with(|| PoseKeys::new(s));
-            if e.get_i64(k.graph) == 0 {
+            if !e.active || e.get_i64(k.graph) == 0 {
                 continue;
             }
+            seen.insert(index);
             let slot = e.get_i64(k.slot);
             let topology = usize::try_from(slot).ok()
                 .and_then(|i| k.topology.get(i).copied().flatten())
@@ -377,6 +381,16 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
             body.extend_from_slice(&row);
             last.insert(index, row);
         }
+        for index in present.difference(&seen) {
+            if let Some(row) = last.remove(index) {
+                body.extend_from_slice(&tick.to_le_bytes());
+                body.extend_from_slice(&index.to_le_bytes());
+                body.extend_from_slice(&row[..6]);
+                body.extend_from_slice(&GONE.to_le_bytes());
+                body.extend_from_slice(&row[8..]);
+            }
+        }
+        present = seen;
     })?;
     if let Some(e) = error {
         return Err(e.into());
