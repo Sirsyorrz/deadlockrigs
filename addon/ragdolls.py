@@ -27,7 +27,7 @@ CAMERA_BACK = 260.0  # game units from the body, horizontally
 CAMERA_UP = 160.0
 CAMERA_PITCH = 30.0
 CAMERA_VFOV = 60.0
-FORMAT = 1
+FORMAT = 2
 
 
 def _addon():
@@ -56,7 +56,8 @@ def captured_keys(demo):
 
 
 def captured(demo):
-    """{(victim entity, death tick): {ticks, bones (samples, bones, 8) game world, names, gone}} of a replay."""
+    """{(victim entity, death tick): {ticks, bones (samples, bones, 8) game world, names, parents, gone}} of a
+    replay."""
     out = {}
     folder = cache_dir(demo)
     for name in os.listdir(folder):
@@ -67,8 +68,8 @@ def captured(demo):
                 if int(f['format']) != FORMAT:
                     continue
                 victim, tick = (int(x) for x in name[:-4].split('_'))
-                out[(victim, tick)] = {'ticks': f['ticks'], 'bones': f['bones'],
-                                       'names': json.loads(str(f['names'])), 'gone': bool(f['gone'])}
+                out[(victim, tick)] = {'ticks': f['ticks'], 'bones': f['bones'], 'names': json.loads(str(f['names'])),
+                                       'parents': f['parents'], 'gone': bool(f['gone'])}
         except (OSError, ValueError, KeyError):
             continue
     return out
@@ -87,6 +88,19 @@ def deaths(demo, victims, first_tick, last_tick):
     reach = LONGEST * TICK_RATE
     return [(e['victim'], e['tick']) for e in _EVENTS[key]
             if e['kind'] == 'kill' and e['victim'] in victims and first_tick - reach <= e['tick'] <= last_tick]
+
+
+def _built(bones):
+    """Bones the game set: the rest stay at the zero transform it starts a ragdoll's buffer with (root helpers on
+    its first frame; bones only skeleton setup moves, when the body was off screen)."""
+    return ~((bones[:, :3] == 0).all(1) & (bones[:, 4:7] == 0).all(1))
+
+
+def _centre(bones, names=None):
+    built = _built(bones)
+    if names and 'pelvis' in names and built[names.index('pelvis')]:
+        return bones[names.index('pelvis'), :3].astype(np.float64)
+    return bones[built, :3].mean(0) if built.any() else None
 
 
 def _view(target, yaw):
@@ -145,7 +159,7 @@ class CaptureJob:
         model, yaw, where = pawn['model'], pawn['angles'][1], np.array(pawn['origin'], float)
         # the ragdoll is a new entity with the hero's model; ones there already are older ragdolls
         before = poses.entities(model) | set(lk.replay_stale)
-        ragdoll, names, samples, ticks, gone = None, None, [], [], False
+        ragdoll, names, parents, samples, ticks, gone = None, None, None, [], [], False
         step = 1.0 / CAPTURE_FPS
         t = start
         target = where + (0.0, 0.0, 40.0)
@@ -154,21 +168,21 @@ class CaptureJob:
             lk.capture_stream(_view(target, yaw))  # a frame drawn with the body on screen after the step
             if ragdoll is None:
                 got = [(e, poses.entity_bones(e)) for e in sorted(poses.entities(model) - before)]
-                got = [(e, g) for e, g in got if g is not None and g['bones'][:, 3].max() > 0]
+                got = [(e, g) for e, g in got if g is not None and _centre(g['bones']) is not None]
                 if got:
-                    ragdoll = min(got, key=lambda eg: np.linalg.norm(np.median(eg[1]['bones'][:, :3], 0) - where))[0]
-                    names = poses.entity_skeleton(ragdoll)[0]
+                    ragdoll = min(got, key=lambda eg: np.linalg.norm(_centre(eg[1]['bones']) - where))[0]
+                    names, parents = poses.entity_skeleton(ragdoll)
                 elif t - start > BEFORE + NO_RAGDOLL:
                     return None
             if ragdoll is not None:
                 got = poses.entity_bones(ragdoll)
-                if got is None or got['model'] != model or not got['bones'][:, 3].max() > 0:
+                if got is None or got['model'] != model or _centre(got['bones'], names) is None:
                     gone = True
                     break
                 bones = got['bones'].copy()
                 samples.append(bones)
                 ticks.append(t * TICK_RATE - lk.replay.start_tick - INTERP_TICKS)
-                target = np.median(bones[:, :3], 0)  # the first frame has the root bones at 0
+                target = _centre(bones, names)
                 # cloth chains (hoses, straps) keep twitching on a body that lies still: most bones decide
                 settled = len(samples) > SETTLED_FRAMES and np.percentile(
                     np.abs(np.array(samples[-SETTLED_FRAMES:])[..., :3] - bones[:, :3]).max((0, 2)), 90) < SETTLED
@@ -177,48 +191,81 @@ class CaptureJob:
         if not samples or self.cancel:
             return None  # a cut-off capture would count as done
         return {'ticks': np.array(ticks), 'bones': np.array(samples, np.float32), 'names': json.dumps(names),
+                'parents': np.array(parents, np.int32),
                 'gone': gone}
 
+
+
+def _local(parent, child):
+    """child's transform in parent's space; rows of pos xyz, scale, quat xyzw."""
+    inv = poserecipe.qinv(parent[..., 4:])
+    out = np.empty_like(child)
+    out[..., :3] = poserecipe.qrot(inv, child[..., :3] - parent[..., :3]) / parent[..., 3:4]
+    out[..., 3] = child[..., 3] / parent[..., 3]
+    out[..., 4:] = poserecipe.qmul(inv, child[..., 4:])
+    return out
+
+
+def _compose(parent, local):
+    out = np.empty_like(local)
+    out[..., :3] = parent[..., :3] + parent[..., 3:4] * poserecipe.qrot(parent[..., 4:], local[..., :3])
+    out[..., 3] = parent[..., 3] * local[..., 3]
+    out[..., 4:] = poserecipe.qmul(parent[..., 4:], local[..., 4:])
+    return out
 
 
 def splice(ev, deaths_found, frames):
     """Put captured ragdolls into an evaluated hero track (replaybake.Evaluated) at the bake's frames (demo ticks):
     world bones become model space under the entity transform the hero last had alive, which the armature holds
-    meanwhile. Frames after the ragdoll stay empty (the rig folds away until the hero is back)."""
+    meanwhile. Bones the game didn't set keep their last alive pose under their parent. Frames after the ragdoll stay
+    empty (the rig folds away until the hero is back)."""
     frames = np.asarray(frames, float)
     lower = {n.lower(): j for j, n in enumerate(ev.bones)}
     for (victim, tick), cap in sorted(deaths_found.items()):
         if victim != ev.track.entity:
             continue
         ticks, bones = cap['ticks'], cap['bones'].astype(np.float64)
-        cols = [(lower[n.lower()], i) for i, n in enumerate(cap['names']) if n.lower() in lower]
-        if not cols:
+        src = np.array([i for i, n in enumerate(cap['names']) if n.lower() in lower])
+        if not len(src):
             continue
+        dst = np.array([lower[cap['names'][i].lower()] for i in src])
         at = np.nonzero((frames >= ticks[0]) & (frames <= ticks[-1]))[0]
         if not len(at):
             continue
         alive = np.nonzero(ev.have[:at[0]])[0]
         if len(alive):
-            entity = ev.entity[alive[-1]]
+            entity = ev.entity[alive[-1]].copy()
+            rest = ev.data[alive[-1], dst].copy()
         else:
-            root = np.median(bones[0, :, :3], 0)
-            entity = np.array([*root, 1.0, 0.0, 0.0, 0.0, 1.0])
+            entity = np.array([*_centre(bones[0]), 1.0, 0.0, 0.0, 0.0, 1.0])
+            rest = None
+        # each captured bone's place among the spliced ones, and its parent's (-1: none spliced)
+        place = {int(i): k for k, i in enumerate(src)}
+        parent_at = np.array([place.get(int(cap['parents'][i]), -1) for i in src])
+        local = None
+        if rest is not None:
+            local = rest.copy()
+            has = parent_at >= 0
+            local[has] = _local(rest[parent_at[has]], rest[has])
         inv = poserecipe.qinv(entity[4:])
-        dst = np.array([c[0] for c in cols])
-        src = np.array([c[1] for c in cols])
+        last = len(ticks) - 1
         for f in at:
-            k = min(np.searchsorted(ticks, frames[f], side='right') - 1, len(ticks) - 2)
-            k = max(k, 0)
-            span = ticks[k + 1] - ticks[k] if len(ticks) > 1 else 1.0
-            w = float(np.clip((frames[f] - ticks[k]) / span, 0.0, 1.0)) if len(ticks) > 1 else 0.0
-            a = bones[k, src]
-            b = bones[min(k + 1, len(ticks) - 1), src]
-            pos = a[:, :3] + (b[:, :3] - a[:, :3]) * w
-            q = poserecipe.slerp(a[:, 4:], b[:, 4:], np.full(len(src), w))
+            k = int(np.clip(np.searchsorted(ticks, frames[f], side='right') - 1, 0, max(last - 1, 0)))
+            k1 = min(k + 1, last)
+            w = float(np.clip((frames[f] - ticks[k]) / (ticks[k1] - ticks[k]), 0.0, 1.0)) if k1 > k else 0.0
+            a, b = bones[k, src], bones[k1, src]
             row = np.empty((len(src), 8))
-            row[:, :3] = poserecipe.qrot(inv, pos - entity[:3])
+            row[:, :3] = poserecipe.qrot(inv, a[:, :3] + (b[:, :3] - a[:, :3]) * w - entity[:3])
             row[:, 3] = a[:, 3] + (b[:, 3] - a[:, 3]) * w
-            row[:, 4:] = poserecipe.qmul(inv, q)
+            row[:, 4:] = poserecipe.qmul(inv, poserecipe.slerp(a[:, 4:], b[:, 4:], np.full(len(src), w)))
+            unset = ~(_built(a) & _built(b))
+            if unset.any():
+                if local is None:
+                    continue  # nothing to hang them on: leave the frame to the fold
+                # parents come before their children in a model skeleton
+                for k2 in np.nonzero(unset)[0]:
+                    p = parent_at[k2]
+                    row[k2] = _compose(row[p], local[k2]) if p >= 0 else rest[k2]
             ev.data[f, dst] = row
             ev.entity[f] = entity
             ev.have[f] = True

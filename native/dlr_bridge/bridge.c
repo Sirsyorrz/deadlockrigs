@@ -2482,6 +2482,7 @@ static DWORD WINAPI net_thread(void *arg) {
             u32 index = *(const u32 *)(packet + 4), first = *(const u32 *)(packet + 8);
             u32 what = *(const u32 *)(packet + 12);
             uptr instance, node = entity_node(index, &instance), bones, globals, handle, model, names, parents;
+            u32 named = 0;
             memset(&q, 0, QUERY_HEAD);
             memcpy(q.magic, "DLRQ", 4);
             q.first = first;
@@ -2504,18 +2505,27 @@ static DWORD WINAPI net_thread(void *arg) {
                         !safe_read(bones + 32 * (u64)first, q.data, 32 * (u64)q.count))
                         q.count = 0;
                 } else if (safe_read(node + NODE_MODEL_STATE + STATE_MODEL, &handle, 8) &&
-                           safe_read(handle, &model, 8) && safe_read(model + MODEL_BONE_NAMES, &names, 8) &&
+                           safe_read(handle, &model, 8) && safe_read(model + MODEL_BONE_COUNT, &named, 4) &&
+                           safe_read(model + MODEL_BONE_NAMES, &names, 8) &&
                            safe_read(model + MODEL_BONE_PARENTS, &parents, 8)) {
+                    // the model state has more bones than the model skeleton names (Haze 167 of 120): the rest
+                    // go nameless
                     for (u32 i = 0; i < q.count; i++) {
                         uptr name;
                         i16 parent = -1;
                         i32 wide;
                         u8 *out = q.data + 64 * i;
-                        safe_read(parents + 2 * (u64)(first + i), &parent, 2);
+                        memset(out, 0, 64);
+                        if (first + i < named) {
+                            safe_read(parents + 2 * (u64)(first + i), &parent, 2);
+                            if (safe_read(names + 8 * (u64)(first + i), &name, 8) && !safe_read(name, out + 4, 59)) {
+                                // a short name near the end of a readable page
+                                u64 room = 0x1000 - (name & 0xfff);
+                                safe_read(name, out + 4, room < 59 ? room : 59);
+                            }
+                        }
                         wide = parent;
                         memcpy(out, &wide, 4);
-                        if (safe_read(names + 8 * (u64)(first + i), &name, 8))
-                            safe_read(name, out + 4, 59);
                     }
                 } else {
                     q.count = 0;
