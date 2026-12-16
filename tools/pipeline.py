@@ -49,6 +49,13 @@ S2V_TAG = 's2v-' + S2V_VERSION
 # the release's asset names; it has no Intel macOS build, which builds from source instead
 S2V_ASSETS = {'linux-x64': 'linux-x64', 'linux-arm64': 'linux-arm64', 'win-x64': 'windows-x64',
               'win-arm64': 'windows-arm64', 'osx-arm64': 'macos-arm64'}
+# GitHub's digests of the 21.1 assets: checks downloads and zips the user saved by hand
+S2V_SHA256 = {'linux-x64': '6c76b646485977480b9f25bcf5026c30856f70e5d138a1eb127b52d768156843',
+              'linux-arm64': 'ec201982d304b8b00c0c7a1ff5167f63cb503ea1e27b80163f1514f95834f023',
+              'windows-x64': 'cd01665e4d31d70c1081546a697eb5654f30718000fef1a2bb0654ae044d659e',
+              'windows-arm64': 'd8e76238cd8b2bfe0c598bf69192532b38afc3d0f37a1bc396a03edeaac7cdab',
+              'macos-arm64': 'fdd1c7ae632af3b948560b38979e2e350fc18c328720ffe6efee38c6baf0ae06'}
+DOWNLOAD_TIMEOUT = 30
 S2V_URL = os.environ.get('S2V_URL', 'https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download/'
                          f'{S2V_VERSION}/cli-{{asset}}.zip')
 S2V_REPO = 'https://github.com/ValveResourceFormat/ValveResourceFormat'
@@ -170,8 +177,33 @@ def find_blender(given=None):
     raise BuildError('Blender not found; give it with --blender')
 
 
-def find_s2v(given=None, cache=None, fetch=True):
-    """Source2Viewer-CLI's path; fetch=False gives None instead of downloading it."""
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def saved_s2v_zip(asset, cache):
+    """The release zip saved by hand (browser download when the add-on can't reach GitHub), or None."""
+    want = S2V_SHA256.get(asset)
+    if not want:
+        return None
+    found = []
+    for folder in (cache, os.path.expanduser('~/Downloads')):
+        # browsers name repeat downloads 'cli-windows-x64 (1).zip'
+        found += glob.glob(os.path.join(glob.escape(folder), f'cli-{asset}*.zip'))
+    for path in sorted(found, key=os.path.getmtime, reverse=True):
+        if os.path.getsize(path) > 0 and sha256(path) == want:
+            return path
+        log(f'{path} is not the Source2Viewer-CLI {S2V_VERSION} release zip, skipped')
+    return None
+
+
+def find_s2v(given=None, cache=None, fetch=True, progress=None):
+    """Source2Viewer-CLI's path; fetch=False gives None instead of downloading it. progress(0..1) follows the
+    download."""
     given = given or os.environ.get('S2V')
     if given:
         if not os.path.isfile(given):
@@ -187,33 +219,56 @@ def find_s2v(given=None, cache=None, fetch=True):
         return cli
     if not fetch:
         return None
-    url = S2V_URL.format(rid=runtime_id(), asset=S2V_ASSETS.get(runtime_id(), runtime_id()))
-    log(f'downloading Source2Viewer-CLI ({runtime_id()}) from {url}')
+    asset = S2V_ASSETS.get(runtime_id(), runtime_id())
+    url = S2V_URL.format(rid=runtime_id(), asset=asset)
     os.makedirs(target, exist_ok=True)
-    zpath = target + '.zip'
-    try:
-        download(url, zpath)
-    except OSError as e:
-        log(f'download failed: {e}')
-        if shutil.which('dotnet') and shutil.which('git'):
-            try:
-                return build_s2v(target)
-            except (OSError, subprocess.CalledProcessError) as be:
-                log(f'source build failed: {be}')
-        raise BuildError(f'could not download Source2Viewer-CLI from {url} ({e}). Check your internet connection and '
-                         'try again') from e
-    with zipfile.ZipFile(zpath) as z:
-        z.extractall(target)
-    os.remove(zpath)
+    saved = saved_s2v_zip(asset, cache)
+    if saved:
+        log(f'using Source2Viewer-CLI from {saved}')
+        with zipfile.ZipFile(saved) as z:
+            z.extractall(target)
+    else:
+        log(f'downloading Source2Viewer-CLI ({runtime_id()}) from {url}')
+        zpath = target + '.zip'
+        try:
+            download(url, zpath, progress)
+            want = S2V_SHA256.get(asset)
+            if want and not os.environ.get('S2V_URL') and sha256(zpath) != want:
+                raise OSError('the downloaded zip is damaged or was changed on the way (antivirus, proxy)')
+        except OSError as e:
+            log(f'download failed: {e}')
+            if os.path.exists(zpath):
+                os.remove(zpath)
+            if shutil.which('dotnet') and shutil.which('git'):
+                try:
+                    return build_s2v(target)
+                except (OSError, subprocess.CalledProcessError) as be:
+                    log(f'source build failed: {be}')
+            log(f'Download {url} in a browser and save it to Downloads or {cache}, then build again')
+            raise BuildError(f'Could not download Source2Viewer-CLI from GitHub. Open {url} in a browser (it saves '
+                             'to Downloads), then build again') from e
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(target)
+        os.remove(zpath)
     if not os.path.isfile(cli):
         raise BuildError(f'{url} has no {exe("Source2Viewer-CLI")}')
     os.chmod(cli, os.stat(cli).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return cli
 
 
-def download(url, path):
+def download(url, path, progress=None):
+    """Fails after DOWNLOAD_TIMEOUT seconds without a connection or data, instead of hanging (blocked networks)."""
     try:
-        urllib.request.urlretrieve(url, path)
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as r, open(path, 'wb') as f:
+            total = int(r.headers.get('Content-Length') or 0)
+            got = 0
+            for chunk in iter(lambda: r.read(1 << 16), b''):
+                f.write(chunk)
+                got += len(chunk)
+                if progress and total:
+                    progress(got / total)
+            if total and got < total:
+                raise OSError(f'connection closed after {got} of {total} bytes')
         return
     except OSError as e:
         first = e
@@ -223,9 +278,11 @@ def download(url, path):
     if not curl:
         raise first
     log(f'urllib download failed ({first}), retrying with curl')
-    r = subprocess.run([curl, '-fsSL', '--retry', '2', '-o', path, url], capture_output=True, text=True)
+    r = subprocess.run([curl, '-fsSL', '--retry', '2', '--connect-timeout', str(DOWNLOAD_TIMEOUT), '--speed-limit',
+                        '1000', '--speed-time', str(DOWNLOAD_TIMEOUT), '-o', path, url], capture_output=True, text=True)
     if r.returncode != 0:
-        raise OSError(f'{first}; curl: {r.stderr.strip() or r.returncode}')
+        curl_error = ' '.join(r.stderr.split()) or r.returncode
+        raise OSError(f'{first}; curl: {curl_error}')
 
 
 def build_s2v(target):
@@ -261,6 +318,7 @@ class Builder:
         if args.exports:
             os.environ['DLRIG_EXPORTS'] = '1'
         self.span = self.step_span = (0.0, 1.0)
+        self.frac = 0.0
         self.shown_progress = None
 
     def begin_step(self, i, n, name, lo=None, hi=None):
@@ -277,6 +335,7 @@ class Builder:
         self.progress(0.0)
 
     def progress(self, frac):
+        self.frac = frac
         lo, hi = self.span
         text = f'PROGRESS {lo + (hi - lo) * min(max(frac, 0.0), 1.0):.3f}'
         # tools that count lines would flood the add-on's console otherwise
@@ -293,8 +352,16 @@ class Builder:
     @property
     def s2v(self):
         if not self._s2v or not os.path.isfile(self._s2v):
-            self._s2v = find_s2v(self._s2v, self.args.s2v_cache)
+            self._s2v = find_s2v(self._s2v, self.args.s2v_cache, progress=self.download_progress)
+            self.progress(self.frac)
         return self._s2v
+
+    def download_progress(self, frac):
+        # the whole bar for the download while the add-on says "Downloading"
+        text = f'PROGRESS {min(max(frac, 0.0), 1.0):.2f}'
+        if text != self.shown_progress:
+            self.shown_progress = text
+            log(text)
 
     @property
     def pak(self):
