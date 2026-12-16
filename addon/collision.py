@@ -167,13 +167,22 @@ def remove(obj):
 
 
 _job = {}  # the collision being loaded: {scene, map, result, error, thread}
+_queued = {}  # the map asked for while another was loading: {scene, map, game}; the newest ask wins
 
 
 def auto_add(scene, map_name, game):
     """Add the collision of the map the game has loaded, once per scene and map: one the user deleted stays gone
     until the game loads another map. Another map's collision goes. Loads in a thread (Midtown's first export takes
     about 10 s), the mesh is made once it is done."""
-    if not map_name or scene.get(ADDED_KEY) == map_name or _job:
+    if not map_name:
+        return
+    if _job:
+        if _job['map'] != map_name or _job['scene'] != scene.name:
+            _queued.update(scene=scene.name, map=map_name, game=game)
+        else:
+            _queued.clear()
+        return
+    if scene.get(ADDED_KEY) == map_name:
         return
     if any(o.get(KEY) == map_name for o in collision_objects(scene)):
         scene[ADDED_KEY] = map_name
@@ -198,6 +207,17 @@ def _finish_job():
         return 0.5
     job = dict(_job)
     _job.clear()
+    _apply(job)
+    if _queued:
+        queued = dict(_queued)
+        _queued.clear()
+        scene = bpy.data.scenes.get(queued['scene'])
+        if scene is not None:
+            auto_add(scene, queued['map'], queued['game'])
+    return None
+
+
+def _apply(job):
     scene = bpy.data.scenes.get(job['scene'])
     if job['error'] is not None:
         gamelaunch.log(f'map collision {job["map"]}: {job["error"]}')

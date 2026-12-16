@@ -2327,6 +2327,7 @@ class Link:
         self.stream_restarted = 0.0
         self.time_step = 0
         self.replay = None  # replay.Replay while a demo plays: the timeline picks the game time
+        self.loaded_map = None  # the game's map when connected (a replay's from the console log), or None
         self.seek_lock = threading.Lock()  # renders and the timeline's seek thread both move a replay
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
@@ -4499,10 +4500,23 @@ class Link:
         return bool(self.world_removed - self.world_off)
 
     def map_name(self):
-        reply = self.con.request('status', 'loaded spawngroup(  1)', timeout=3.0)
-        # 'loaded spawngroup(  1)  : SV:  [1: dl_midtown | main lump | mapload]'
-        if reply and '[1:' in reply:
-            return reply.split('[1:')[1].split('|')[0].strip()
+        # status prints its spawn groups a moment after the rest (after an echo sent behind it)
+        con = self.con
+        mark = con.mark()
+        con.send('status')
+        end = time.time() + 3.0
+        inactive = None
+        while time.time() < end:
+            for line in con.since(mark):
+                line = line.strip()
+                # 'loaded spawngroup(  1)  : SV:  [1: dl_midtown | main lump | mapload]'
+                if line.startswith('loaded spawngroup(  1)') and '[1:' in line:
+                    return line.split('[1:')[1].split('|')[0].strip()
+                if line == 'Server:  Inactive':  # a replay or live match: no server spawn groups to wait for
+                    inactive = inactive or time.time()
+            if inactive and time.time() - inactive > 0.5:
+                return logged_map()
+            time.sleep(0.02)
         return None
 
     def _purge(self):
@@ -6282,7 +6296,36 @@ def connect(context, port=PORT, setup=(), launched=False):
         map_name = _link.map_name()
     except OSError:
         map_name = None
-    collision.auto_add(context.scene, map_name, game_dir())
+    _link.loaded_map = map_name
+    if map_name:
+        collision.auto_add(context.scene, map_name, game_dir())
+    else:
+        threading.Thread(target=_learn_map, args=(_link, context.scene.name), daemon=True).start()
+
+
+MAP_RETRY = 2.0
+MAP_RETRY_FOR = 40.0
+
+
+def _learn_map(lk, scene_name):
+    """Asks the map again for a while: right after a load (leaving a replay for the Hideout) status can come too
+    late or without the spawn groups."""
+    end = time.time() + MAP_RETRY_FOR
+    while time.time() < end and lk is _link and lk.running:
+        time.sleep(MAP_RETRY)
+        try:
+            name = lk.map_name()
+        except OSError:
+            continue
+        if name:
+            def apply():
+                scene = bpy.data.scenes.get(scene_name)
+                if lk is _link and scene is not None:
+                    lk.loaded_map = name
+                    collision.auto_add(scene, name, game_dir())
+                    _redraw_properties()
+            bpy.app.timers.register(apply)
+            return
 
 
 def show_game_in_viewports(context):
@@ -6484,6 +6527,29 @@ def _redraw_properties():
                 area.tag_redraw()
 
 
+LOGGED_MAP = re.compile(rb'CL:  \[\d+: (\w+) \| main lump \| mapload\]')
+LOG_TAIL = 1 << 20
+LOG_FRESH = 60.0
+
+
+def logged_map():
+    """The map a replay or live match plays, from the console log (-condebug, Start's sessions): the game runs no
+    server then, so status lists no spawn groups. The client loads a 'start' group before the map. None if the log
+    isn't being written (a game launched another way)."""
+    game = game_dir()
+    path = os.path.join(game, 'citadel', 'console.log') if game else ''
+    try:
+        if time.time() - os.path.getmtime(path) > LOG_FRESH:
+            return None
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - LOG_TAIL))
+            tail = f.read()
+    except OSError:
+        return None
+    found = [m for m in LOGGED_MAP.findall(tail) if m != b'start']
+    return found[-1].decode() if found else None
+
+
 def reconnect_after_load(lk, label, setup=None, then=()):
     """The game is loading something new (map, replay): drop the link and connect again once it draws steadily.
     then: console commands sent once connected (unlike setup, not kept for later reloads)."""
@@ -6520,6 +6586,41 @@ class DLR_OT_game_reload_map(bpy.types.Operator):
         lk.con.send(f'map {name}')
         time.sleep(0.5)
         reconnect_after_load(lk, name, setup)
+        return {'FINISHED'}
+
+
+MAPS = (('dl_hideout', 'Hideout'), ('dl_midtown', 'Midtown'))
+
+
+class DLR_OT_game_change_map(bpy.types.Operator):
+    bl_idname = 'dlr.game_change_map'
+    bl_label = 'Change Map'
+    bl_description = ('Load another map in the connected game, leaving a replay or live match. Rigs, models and '
+                      'lights are spawned again and the map collision follows. Takes 20-60 s')
+    DETAIL = ('Leaves a replay or live match. Rigs, models and lights are spawned again and the map collision '
+              'follows. Takes 20-60 s')
+
+    map: bpy.props.EnumProperty(name='Map', items=[(m, title, '') for m, title in MAPS])
+
+    @classmethod
+    def poll(cls, context):
+        return _link is not None and _link.running and _reload is None
+
+    @classmethod
+    def description(cls, context, properties):
+        return f'Load the {dict(MAPS)[properties.map]} in the connected game. {cls.DETAIL}'
+
+    def execute(self, context):
+        from . import replay
+        lk = _link
+        replay.stop_watching()
+        # a map loaded by console starts without a hero; the camera bridge needs one in the game
+        setup = () if self.map == 'dl_hideout' else ('jointeam 2', 'selecthero hero_atlas')
+        lk.replay = None
+        lk.remove_spawned()
+        lk.con.send(f'map {self.map}')
+        time.sleep(0.5)
+        reconnect_after_load(lk, dict(MAPS)[self.map], setup)
         return {'FINISHED'}
 
 
@@ -6920,6 +7021,10 @@ class DLR_PT_game(bpy.types.Panel):
             shown = len(context.scene.dlr_game_world) + context.scene.dlr_game_ziplines
             row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS) + 1} in the game', icon='WORLD')
             row.operator(DLR_OT_game_reload_map.bl_idname, text='', icon='FILE_REFRESH')
+            others = [(m, title) for m, title in MAPS if m != lk.loaded_map]
+            row = uitext.buttons(context, col, *(f'Load {title}' for _m, title in others))
+            for m, title in others:
+                row.operator(DLR_OT_game_change_map.bl_idname, text=f'Load {title}', icon='WORLD').map = m
             if lk.needs_reload:
                 col.operator(DLR_OT_game_reload_map.bl_idname, icon='FILE_REFRESH')
             if lk.poses and lk.replay is None:  # a replay's clock follows the timeline
@@ -7088,7 +7193,8 @@ CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_
            DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
            DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_motion_blur,
            DLR_PT_game_motion_blur_curve, DLR_PT_game_passes, DLR_PT_game,
-           DLR_OT_game_use_engine, DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_PT_game_world, DLR_OT_game_hero_shading)
+           DLR_OT_game_use_engine, DLR_OT_game_plate, DLR_OT_game_reload_map, DLR_OT_game_change_map, DLR_PT_game_world,
+           DLR_OT_game_hero_shading)
 
 
 # Blender panels list the engines they show for; a custom engine has to add itself. Output settings (format,
