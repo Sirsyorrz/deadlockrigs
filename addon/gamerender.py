@@ -83,6 +83,7 @@ _RENDER_SIZE_STATUS = struct.Struct('<4s9I')
 _POSE_HEAD = struct.Struct('<4sIIII64s')  # slot, entity index (0 = newest unclaimed by model), flags, count, model
 _POSE_REPLY = struct.Struct('<4sIII3f96s')
 _BIND_HEAD = struct.Struct('<4sIII')
+_QUERY_HEAD = struct.Struct('<4sIIIIif3f96s')  # DLRQ: found, total, first, count, tickcount, curtime, origin, model
 _BIND_BONE = struct.Struct('<8fi60s')
 _CLIENT_HEAD = struct.Struct('<4sIII64s')  # request, op, entity index, classname
 _CLIENT_REPLY = struct.Struct('<4sIIIi64s')  # request, state, available, entity index, message
@@ -807,6 +808,49 @@ class PoseChannel:
                 names.append(f[9].split(b'\0')[0].decode())
             if len(names) >= total or not count:
                 return names, parents, inv_binds
+
+    def _query(self, entity, what):
+        """DLRQ in chunks: (head dict, bytes of every bone's entry), or None when the entity has no model."""
+        head, data = None, b''
+        entry = 64 if what else 32
+        while True:
+            reply = self._exchange(struct.pack('<4sIII', b'DLRQ', entity, len(data) // entry, what))
+            f = _QUERY_HEAD.unpack_from(reply)
+            if not f[1]:
+                return None
+            if head is None:
+                head = {'total': f[2], 'tickcount': f[5], 'curtime': f[6], 'origin': f[7:10],
+                        'model': f[10].split(b'\0')[0].decode(errors='replace')}
+            if f[3] != len(data) // entry or f[2] != head['total']:
+                raise ConnectionError('the entity changed while its bones were read')
+            data += reply[_QUERY_HEAD.size:_QUERY_HEAD.size + entry * f[4]]
+            if len(data) // entry >= head['total'] or not f[4]:
+                return head, data
+
+    def entity_bones(self, entity):
+        """The world-space bones (pos xyz, scale, quat xyzw, game units) the game last built for any model entity,
+        ragdolls too, as a (count, 8) array, with the clock: {total, tickcount, curtime, origin, model, bones}. The
+        game builds them only while the model is on screen. None: no such entity. Bridges before status version 4
+        don't answer (TimeoutError)."""
+        found = self._query(entity, 0)
+        if found is None:
+            return None
+        head, data = found
+        head['bones'] = np.frombuffer(data, dtype='<f4').reshape(-1, 8)
+        return head
+
+    def entity_skeleton(self, entity):
+        """(names, parents) of any model entity's skeleton, or None."""
+        found = self._query(entity, 1)
+        if found is None:
+            return None
+        _head, data = found
+        names, parents = [], []
+        for i in range(len(data) // 64):
+            parent, name = struct.unpack_from('<i60s', data, 64 * i)
+            parents.append(parent)
+            names.append(name.split(b'\0')[0].decode(errors='replace'))
+        return names, parents
 
     def close(self):
         self.sock.close()

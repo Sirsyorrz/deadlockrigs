@@ -172,8 +172,8 @@ struct Status {
     float game_aspect;
     char message[96];
 };
-// version 3: game settings (DLRG)
-static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 3};
+// version 3: game settings (DLRG); 4: entity bones (DLRQ)
+static struct Status gStatus = {{'D', 'L', 'R', 'S'}, 4};
 
 static void wcopy(WCHAR *dst, const WCHAR *src) {
     while ((*dst++ = *src++))
@@ -690,6 +690,18 @@ static void pose_node(uptr node) {
         }
     }
 }
+
+#define QUERY_CHUNK 256
+struct Query {
+    char magic[4];
+    u32 found, total, first, count;
+    i32 tickcount;
+    float curtime;
+    float origin[3];
+    char model[96];
+    u8 data[QUERY_CHUNK * 64];
+};
+#define QUERY_HEAD __builtin_offsetof(struct Query, data)
 
 // The node's scene object while the entity at `index` still owns that node (an entity removed behind Blender's back
 // frees it), else 0.
@@ -2459,6 +2471,57 @@ static DWORD WINAPI net_thread(void *arg) {
                 bind.total = 0;
             }
             sendto(s, (const char *)&bind, 16 + bind.count * sizeof(bind.bones[0]), 0, &from, from_len);
+            continue;
+        }
+        if (n == 16 && bytes_equal(packet, (const u8 *)"DLRQ", 4)) {
+            // entity index, first bone, what (0 = the world-space bones the game last built, 1 = parents + names)
+            // -> "DLRQ", found, total, first, count, tickcount, curtime, origin[3], model[96], count x 32 bytes
+            // (pos, scale, quat xyzw) or count x (i32 parent, name[60]). The game builds a skeleton only for
+            // models on screen (ragdolls too): off screen the bones stay where they were last drawn.
+            static struct Query q;
+            u32 index = *(const u32 *)(packet + 4), first = *(const u32 *)(packet + 8);
+            u32 what = *(const u32 *)(packet + 12);
+            uptr instance, node = entity_node(index, &instance), bones, globals, handle, model, names, parents;
+            memset(&q, 0, QUERY_HEAD);
+            memcpy(q.magic, "DLRQ", 4);
+            q.first = first;
+            q.tickcount = -1;
+            q.curtime = -1;
+            if (gClientGlobals && safe_read(gClientGlobals, &globals, 8) && globals) {
+                safe_read(globals + GLOBALS_TICKCOUNT, &q.tickcount, 4);
+                safe_read(globals + GLOBALS_CURTIME, &q.curtime, 4);
+            }
+            u32 entry = what ? 64 : 32;
+            if (node && node_model(node, q.model, sizeof(q.model)) &&
+                safe_read(node + NODE_MODEL_STATE + STATE_BONE_COUNT, &q.total, 4) && q.total <= MAX_BONES) {
+                q.found = 1;
+                safe_read(node + NODE_ABS_ORIGIN, q.origin, 12);
+                q.count = first < q.total ? q.total - first : 0;
+                if (q.count > QUERY_CHUNK)
+                    q.count = QUERY_CHUNK;
+                if (!what) {
+                    if (!safe_read(node + NODE_MODEL_STATE + STATE_BONES, &bones, 8) || !bones ||
+                        !safe_read(bones + 32 * (u64)first, q.data, 32 * (u64)q.count))
+                        q.count = 0;
+                } else if (safe_read(node + NODE_MODEL_STATE + STATE_MODEL, &handle, 8) &&
+                           safe_read(handle, &model, 8) && safe_read(model + MODEL_BONE_NAMES, &names, 8) &&
+                           safe_read(model + MODEL_BONE_PARENTS, &parents, 8)) {
+                    for (u32 i = 0; i < q.count; i++) {
+                        uptr name;
+                        i16 parent = -1;
+                        i32 wide;
+                        u8 *out = q.data + 64 * i;
+                        safe_read(parents + 2 * (u64)(first + i), &parent, 2);
+                        wide = parent;
+                        memcpy(out, &wide, 4);
+                        if (safe_read(names + 8 * (u64)(first + i), &name, 8))
+                            safe_read(name, out + 4, 59);
+                    }
+                } else {
+                    q.count = 0;
+                }
+            }
+            sendto(s, (const char *)&q, (int)(QUERY_HEAD + entry * q.count), 0, &from, from_len);
             continue;
         }
         if (n >= 84 && bytes_equal(packet, (const u8 *)"DLRP", 4)) {
