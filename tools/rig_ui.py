@@ -1438,7 +1438,7 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
     frames = sorted(k for k in goals if isinstance(k, int))
     sub = settings['substeps']
     dt = 1.0 / fps / sub
-    g = Vector((0, 0, -9.81 * settings['gravity'])) * dt * dt
+    g = 9.81 * settings['gravity'] * dt * dt
     damp = 1.0 - (1.0 - settings['damping']) ** (1.0 / sub)
     collide = settings['collide']
     chains = cfg['chains']
@@ -1519,6 +1519,7 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
     for kind, seq in passes:
         for f in seq:
             gl, cp = goals[f], caps[f]
+            gf = Vector(settings['down'][f]) * g
             for k in range(1, sub + 1):
                 w = k / sub
                 Gs = []
@@ -1536,7 +1537,7 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
                             continue
                         v = (P[j] - Q[j]) * (1.0 - damp)
                         Q[j] = P[j].copy()
-                        P[j] = P[j] + v + g * js[j]['gravity']
+                        P[j] = P[j] + v + gf * js[j]['gravity']
                         P[j] = P[j].lerp(G[j], pull[ci][j])
                 for ci in range(len(chains)):
                     chain_pass(ci, Gs[ci], cp, w)
@@ -1568,7 +1569,7 @@ def simulate_cloth(cloth, goals, caps, fps, settings, allow, seq):
     rad = np.array([nd['radius'] for nd in nodes])
     sub = settings['substeps']
     dt = 1.0 / fps / sub
-    grav = np.array([0, 0, -9.81 * settings['gravity']]) * dt * dt
+    grav = 9.81 * settings['gravity'] * dt * dt
     gscale = np.array([nd['gravity'] for nd in nodes])[:, None]
     damp = 1.0 - (1.0 - settings['damping']) ** (1.0 / sub)
     # both attractions applied per 1/240 s (the game's cloth runs several iterations a tick; at 60 Hz Grey Talon's
@@ -1588,13 +1589,14 @@ def simulate_cloth(cloth, goals, caps, fps, settings, allow, seq):
     out = {}
     for key in seq:
         G1 = goals[key]
+        gk = np.array(settings['down'][key]) * grav
         for i in range(1, sub + 1):
             w = i / sub
             Gp, G = G, last + (G1 - last) * w
             vg = G - Gp
             v = vg + (P - Q - vg) * keep
             Q = P.copy()
-            P = P + v + grav * gscale
+            P = P + v + gk * gscale
             P += (G - P) * pull
             P[~free] = G[~free]
             for _ in range(8):
@@ -1756,6 +1758,9 @@ Uses the game's own cloth settings and body collision capsules"""
         # looping clip jumps back to its start every cycle
         root = {k: mats[k]['root_motion'] if 'root_motion' in need else mw for k in seq}
         inv = {k: m.inverted() for k, m in root.items()}
+        # gravity in that frame: root_motion's rest axes have y up (static poses, the warm-up from rest), a clip's
+        # keys turn it z up
+        settings['down'] = {k: (m.to_3x3() @ Vector((0, 0, -1))).normalized() for k, m in inv.items()}
         lgoals = {k: [[inv[k] @ p for p in ch] for ch in goals[k]] for k in seq}
         lcaps = {k: [(inv[k] @ a0, inv[k] @ a1, inv[k] @ b0, inv[k] @ b1, r0, r1)
                      for a0, a1, b0, b1, r0, r1 in caps2[k]] for k in seq}
