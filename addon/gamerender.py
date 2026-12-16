@@ -100,7 +100,7 @@ GAME_DOF = 'r_citadel_depthoffield_'
 GAME_DOF_FOCUS_MAX = 10000.0
 GAME_DOF_APERTURE_MAX = 3.0
 GAME_DOF_SENSOR = (0.5, 3.0)
-# Render layers (Deadlock Dolly's layer modes): scene system classes (sc_showclasses) each layer draws. Classes not
+# Render layers: scene system classes (sc_showclasses) each layer draws. Classes not
 # listed are hidden from every layer, so something new can't leak into one. Lights and probes draw nothing
 # themselves but light the layer: kept in all of them (without, characters lose ~2% and effects most of their light).
 LAYER_CLASSES = {
@@ -202,7 +202,7 @@ MESH_SETTLE = 0.4
 LIGHT_SETTLE = 0.3
 # citadel_hud_visible 0 alone leaves the own health bar (shown once the hero leaves the Hideout's main room) and the
 # health bars over units: photomode hides both, cl_drawhud 0 (cheat) the rest of the HUD layer. The game fades heroes
-# near the camera (a long lens up close loses the hero); the near opacities at 1 turn that off (Dolly's opacity fix).
+# near the camera (a long lens up close loses the hero); the near opacities at 1 turn that off.
 # Photomode also hides the local hero, which in a replay is the one the spectator follows, and the game gives the
 # spectator a hero again after a demo seek even with the auto-director off: replays use REPLAY_SETUP instead.
 # fps_max 60: unfocused (engine_no_focus_sleep 0) and uncapped the game draws hundreds of frames a second nobody
@@ -1483,6 +1483,9 @@ EFFECT_SLACK = 0.15
 EFFECT_PULSES = 3  # pulses a paused demo gets at most to make a new effect's particle system
 MAX_PULSE_LEAD = 0.5
 EFFECT_TICKS = 2  # server ticks a render frame's clock steps after firing an effect, so it draws
+# A frame where fewer of Blender's ID samples than this met the game depth is logged (game.log) and warned about.
+CRYPTO_POOR_MATCH = 0.05
+CRYPTO_LOG_OBJECTS = 8
 
 
 def game_effect(holder):
@@ -5040,13 +5043,51 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         props = {name: prop.model for name, prop in list(link.props.items())
                  if not prop.unscaled} if link is not None else {}
         game = game_dir()
+        stats = {}
         try:
-            return crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
-                                 depsgraph.view_layer.pass_cryptomatte_depth, self.characters, props,
-                                 lambda model: modelgeo.triangles(model, game))
+            out = crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
+                                depsgraph.view_layer.pass_cryptomatte_depth, self.characters, props,
+                                lambda model: modelgeo.triangles(model, game), stats)
         except Exception as error:
+            gamelaunch.log(f'cryptomatte: no passes: {error!r}')
             self.report({'WARNING'}, f'Deadlock (game): no Cryptomatte passes: {error}')
             return {}, None
+        self._log_cryptomatte(scene, link, stats)
+        return out
+
+    def _log_cryptomatte(self, scene, link, stats):
+        """game.log lines on how the scene's objects met the game depth: the first frame of a render, then frames
+        that match poorly. A failed match leaves every ID on the game's fallbacks with no error anywhere else."""
+        drawn, matched = stats.get('drawn', 0), stats.get('matched', 0)
+        share = matched / drawn if drawn else 0.0
+        poor = stats.get('draws', 0) > 0 and share < CRYPTO_POOR_MATCH
+        first = not self.__dict__.get('crypto_logged')
+        if not (first or poor):
+            return
+        self.crypto_logged = True
+        names = stats.get('names', {})
+        bridge = link.bridge if link is not None else None
+        width, height = stats.get('size', (0, 0))
+        gamelaunch.log(
+            f'cryptomatte: frame {scene.frame_current} render {width}x{height} x{stats.get("side")} samples, game '
+            f'{bridge.size if bridge else None}, near {getattr(link, "near_z", None)} u, '
+            f'{stats.get("draws", 0)} meshes drawn, game depth {stats.get("game_finite", 0)}/{stats.get("pixels", 0)} '
+            f'px finite: matched {matched}/{drawn} samples ({share:.1%})'
+            + (', ID buffer empty' if stats.get('draws') and not drawn else ''))
+        objects = sorted(stats.get('objects', {}).items(), key=lambda kv: -kv[1][0])
+        if objects:
+            gamelaunch.log('cryptomatte:   objects ' + ', '.join(
+                f'{names.get(h, hex(h))} {m}/{n}' for h, (n, m) in objects[:CRYPTO_LOG_OBJECTS])
+                + (f', +{len(objects) - CRYPTO_LOG_OBJECTS} more' if len(objects) > CRYPTO_LOG_OBJECTS else ''))
+        if stats.get('misses'):
+            ratio = stats.get('ratio')
+            gamelaunch.log('cryptomatte:   unmatched blender/game z median '
+                           + (f'{ratio:.3f}' if ratio is not None else 'n/a (game depth empty there)') + ', at '
+                           + ', '.join(f'({x},{y}) {bz:.3f}/{gz:.3f} m' for x, y, bz, gz in stats['misses']))
+        if poor:
+            self._warn_once('crypto_match', 'Deadlock (game): Cryptomatte: almost none of the scene\'s objects '
+                                            'matched the game\'s depth, their IDs fell back to the game\'s '
+                                            '(details in the add-on\'s game.log, Export Logs)')
 
     def _warn_once(self, key, text):
         warned = self.__dict__.setdefault('warned', set())  # animation renders come through here every frame
@@ -5868,10 +5909,9 @@ def effects_alpha(lk, view, black, classes, linear=False):
 
 
 def pair_alpha(lk, view, black, classes, linear=False):
-    """Alpha of what is shown now, drawn over the black clear as black (Deadlock Dolly's black/white pair): the
-    same classes again over a forced scene clear, then that clear with nothing drawn (the background with the
-    game's vignette). With the tonemap undone (linear: HDR frames, nothing to undo), alpha = 1 - (white - black)
-    / background in luminance. None if the bridge can't force the clear."""
+    """Alpha of what is shown now, drawn over the black clear as black: the same classes again over a forced scene
+    clear, then that clear with nothing drawn (the background with the game's vignette). With the tonemap undone
+    (linear: HDR frames, nothing to undo), alpha = 1 - (white - black) / background in luminance. None if the bridge can't force the clear."""
     if lk.scene_clear_missing or not lk.poses or not _force_clear(lk, WHITE_CLEAR):
         return None
     try:

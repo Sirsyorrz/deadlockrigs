@@ -6,10 +6,8 @@
 // CViewRender::SetUpView and, while Blender sends camera packets over UDP 127.0.0.1:BRIDGE_PORT, replaces the view's
 // eye, angles and FOV after the game has set it up. The player's hero is left where it is.
 //
-// Offsets and the camera-cache decoding come from Deadlock Dolly (cravvnn/deadlock-dolly, MIT): profile
-// deadlock-2026-11-11-6861-complete, native_camera_view.hpp (layout revision 1); Copyright (c) 2026 Deadlock
-// Dolly contributors, MIT licence in LICENSE-dolly.txt. Every value is checked against
-// the loaded client.dll before anything is written; a different build leaves the game untouched.
+// Addresses and layouts are checked against the loaded client.dll and tier0.dll before anything is written; a build
+// that doesn't match leaves the game untouched.
 //
 // Freestanding (no CRT): build.sh links it with clang + lld-link against import libs made from the .def files.
 
@@ -105,7 +103,8 @@ static const u8 kSkeletonPrologue[16] = {0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x5
                                          0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41};
 #define ENTRY_STOLEN 5  // skeleton: mov [rsp+8], rcx; scene bounds: mov [rsp+0x10], rdi
 
-// CViewSetup fields, relative to the SetUpView object + 0x10 (layout revision 1).
+// CViewSetup fields, relative to the SetUpView object + 0x10. SetUpView's delegate writes the game's eye to the
+// origin, aux origin and extra origin and its angles to the angles and aux angles (resolve_camera_copy checks it).
 #define VIEW_WIDTH 0x430
 #define VIEW_HEIGHT 0x438
 #define VIEW_FOV 0x498
@@ -116,22 +115,7 @@ static const u8 kSkeletonPrologue[16] = {0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x5
 #define VIEW_AUX_ORIGIN 0x554
 #define VIEW_AUX_ANGLES 0x560
 #define VIEW_EXTRA_ORIGIN 0x56c
-
-static const u8 kCachePattern[] = {
-    0x4c, 0x8d, 0x0d, 0, 0, 0, 0, 0xf3, 0x0f, 0x11, 0x86, 0xd0, 0x1c, 0, 0, 0x4c, 0x8d, 0x05, 0, 0, 0, 0,
-    0x48, 0x8d, 0x15, 0, 0, 0, 0, 0x48, 0x8d, 0x8e, 0xc8, 0x04, 0, 0, 0xe8, 0, 0, 0, 0, 0xf2, 0x0f, 0x10,
-    0x86, 0xb0, 0x04, 0, 0, 0x48, 0x8b, 0x5c, 0x24, 0x30, 0xf2, 0x0f, 0x11, 0x05, 0, 0, 0, 0, 0x8b, 0x86,
-    0xb8, 0x04, 0, 0, 0x89, 0x05, 0, 0, 0, 0, 0xf2, 0x0f, 0x10, 0x86, 0xc8, 0x04, 0, 0, 0xf2, 0x0f, 0x11,
-    0x05, 0, 0, 0, 0, 0x8b, 0x86, 0xd0, 0x04, 0, 0, 0x89, 0x05, 0, 0, 0, 0};
-static const u8 kCacheMasked[] = {3, 18, 25, 37, 58, 70, 86, 98};  // rel32 operands, 4 bytes each
-static const u8 kAuxiliaryCopy[] = {
-    0xf2, 0x0f, 0x10, 0x4c, 0x24, 0x40, 0x8b, 0x44, 0x24, 0x48, 0xf2, 0x0f, 0x11, 0x8d, 0xa0, 0x04, 0, 0,
-    0xf2, 0x0f, 0x11, 0x8d, 0x54, 0x05, 0, 0, 0xf2, 0x0f, 0x11, 0x8d, 0x6c, 0x05, 0, 0, 0xf2, 0x0f, 0x10,
-    0x4c, 0x24, 0x50, 0x89, 0x85, 0xa8, 0x04, 0, 0, 0x89, 0x85, 0x5c, 0x05, 0, 0, 0x89, 0x85, 0x74, 0x05,
-    0, 0, 0x8b, 0x44, 0x24, 0x58, 0xf2, 0x0f, 0x11, 0x8d, 0xb8, 0x04, 0, 0, 0xf2, 0x0f, 0x11, 0x8d, 0x60,
-    0x05, 0, 0, 0x89, 0x85, 0xc0, 0x04, 0, 0, 0x89, 0x85, 0x68, 0x05, 0, 0};
-static const u8 kBasisEntry[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48,
-                                 0x89, 0x70, 0x10, 0x57, 0x48, 0x83, 0xec, 0x70};
+#define DELEGATE_SCAN 0x300
 
 typedef void(__fastcall *AngleVectors)(const float *, float *, float *, float *);
 typedef void(__fastcall *SetupFn)(void *, uptr);
@@ -139,11 +123,12 @@ typedef u64(__fastcall *SkeletonFn)(uptr, u64, u64, u64);
 typedef void(__fastcall *BoundsFn)(uptr);
 typedef void *(*Factory)(const char *, int *);
 
-// Global camera copies SetUpView also writes (used by culling, audio, effects).
+// SetUpView's global copy of the camera (culling, audio and effects read it).
 static struct {
     uptr origin, angles, forward, right, up;
     AngleVectors basis;
 } gCache;
+#define SETUP_SCAN 0xd0
 
 static HANDLE gModule;
 static uptr gClient;
@@ -378,46 +363,72 @@ static int resolve_client(void) {
            bytes_equal((const u8 *)gSetup, kSetupPrologue, 30);
 }
 
-// Dolly's decode_updated: find where SetUpView stores the global camera copies and the AngleVectors helper.
-static int resolve_cache(void) {
+// The delegate stores the eye and angles with movsd [rbp+field], xmm1 (f2 0f 11 8d disp32).
+static int delegate_writes(u32 field) {
+    const u8 *code = (const u8 *)gSetupDelegate;
+    for (u64 i = 0; i + 8 <= DELEGATE_SCAN; i++)
+        if (code[i] == 0xf2 && code[i + 1] == 0x0f && code[i + 2] == 0x11 && code[i + 3] == 0x8d &&
+            *(const u32 *)(code + i + 4) == field)
+            return 1;
+    return 0;
+}
+
+// A RIP-relative operand at `at` that ends its instruction (lea, movsd/mov stores without an immediate).
+static uptr rip_operand(const u8 *at) {
+    return (uptr)((i64)(uptr)at + 4 + *(const i32 *)at);
+}
+
+static int rip_refers(const u8 *code, u64 size, uptr target) {
+    for (u64 i = 0; i + 4 <= size; i++)
+        if (rip_operand(code + i) == target)
+            return 1;
+    return 0;
+}
+
+// SetUpView passes the copy's forward, right and up vectors to AngleVectors (lea rdx / r8 / r9 just before the call),
+// and stores the eye and angles 32 and 16 bytes before forward.
+static int resolve_camera_copy(void) {
     uptr data, text;
     u64 data_size, text_size;
     if (!section_range(gClient, ".data", &data, &data_size) || !section_range(gClient, ".text", &text, &text_size))
         return 0;
-    const u8 *producer = (const u8 *)gSetupDelegate;
-    u8 all[sizeof(kAuxiliaryCopy)];
-    memset(all, 1, sizeof(all));
-    u64 at;
-    if (count_pattern(producer, 0x2ad, kAuxiliaryCopy, all, sizeof(kAuxiliaryCopy), &at) != 1)
+    if (!delegate_writes(VIEW_ORIGIN) || !delegate_writes(VIEW_AUX_ORIGIN) || !delegate_writes(VIEW_EXTRA_ORIGIN) ||
+        !delegate_writes(VIEW_ANGLES) || !delegate_writes(VIEW_AUX_ANGLES))
         return 0;
-    u8 mask[sizeof(kCachePattern)];
-    memset(mask, 1, sizeof(mask));
-    for (u64 i = 0; i < sizeof(kCacheMasked); i++)
-        memset(mask + kCacheMasked[i], 0, 4);
+    uptr basis = SIGNATURE(gClient, ANGLE_VECTORS);
     const u8 *code = (const u8 *)gSetup;
-    u64 offset;
-    if (count_pattern(code, 0xc9, kCachePattern, mask, sizeof(kCachePattern), &offset) != 1)
+    u64 call = 0;
+    for (u64 i = 48; i + 5 <= SETUP_SCAN && !call; i++)
+        if (code[i] == 0xe8 && basis && rip_operand(code + i + 1) == basis)
+            call = i;
+    if (!call)
         return 0;
-#define TARGET(op) ((uptr)((i64)(gSetup + offset + (op) + 4) + *(const i32 *)(code + offset + (op))))
-    gCache.up = TARGET(3);
-    gCache.right = TARGET(18);
-    gCache.forward = TARGET(25);
-    gCache.origin = TARGET(58);
-    gCache.angles = TARGET(86);
-    uptr basis = TARGET(37);
-    if (TARGET(70) != gCache.origin + 8 || TARGET(98) != gCache.angles + 8 || gCache.angles != gCache.origin + 16 ||
-        gCache.forward != gCache.angles + 16 || gCache.right != gCache.forward + 16 ||
-        gCache.up != gCache.right + 16 || gCache.origin % 4 || !within(gCache.origin, 76, data, data_size) ||
-        !within(basis, 32, text, text_size) || !bytes_equal((const u8 *)basis, kBasisEntry, sizeof(kBasisEntry)))
+    gCache.forward = gCache.right = gCache.up = 0;
+    for (u64 i = call - 48; i < call; i++) {
+        u8 rex = code[i], op = code[i + 1], modrm = code[i + 2];
+        if (op != 0x8d)
+            continue;
+        if (rex == 0x48 && modrm == 0x15)
+            gCache.forward = rip_operand(code + i + 3);
+        else if (rex == 0x4c && modrm == 0x05)
+            gCache.right = rip_operand(code + i + 3);
+        else if (rex == 0x4c && modrm == 0x0d)
+            gCache.up = rip_operand(code + i + 3);
+    }
+    gCache.origin = gCache.forward - 32;
+    gCache.angles = gCache.forward - 16;
+    if (!gCache.forward || gCache.right != gCache.forward + 16 || gCache.up != gCache.forward + 32 ||
+        gCache.origin % 4 || !within(gCache.origin, 76, data, data_size) || !within(basis, 32, text, text_size) ||
+        !rip_refers(code + call, SETUP_SCAN - call, gCache.origin) ||
+        !rip_refers(code + call, SETUP_SCAN - call, gCache.angles))
         return 0;
-#undef TARGET
     gCache.basis = (AngleVectors)basis;
     return 1;
 }
 
-// Entities (client 6861). The entity list global and identity layout are Dolly's reviewed FollowTarget values.
-// Scene node fields match schema_detailed_class_layout; the model state was found at node+0x140 in memory (its
-// model name at +0x1e8), not the schema's 0x120.
+// Entities. CEntityIdentity (the entity list's 512-entry chunks): entity at +0, handle at +0x10, 0x70 bytes, as the
+// schema has it; the entity points back to it at +0x10. Scene node fields match schema_detailed_class_layout; the
+// model state was found at node+0x140 in memory (its model name at +0x1e8), not the schema's 0x120.
 #define IDENTITY_STRIDE 0x70
 #define IDENTITY_HANDLE 0x10
 #define ENTITY_IDENTITY 0x10
@@ -836,7 +847,8 @@ static void apply(uptr view, const float *xyz, const float *angles) {
     memcpy((void *)(view + VIEW_AUX_ORIGIN), xyz, 12);
     memcpy((void *)(view + VIEW_AUX_ANGLES), angles, 12);
     memcpy((void *)(view + VIEW_EXTRA_ORIGIN), xyz, 12);
-    // Bit 2 makes the auxiliary view use its own pose; the main view's matrices must drive it (Dolly).
+    // With bit 2 set the renderer builds this view from the aux pose instead (client 6913: test [view+0x551], 4
+    // ahead of the reads of 0x554/0x560); cleared, the main pose drives everything.
     *(u8 *)(view + VIEW_FLAGS) &= (u8)~4u;
     gCache.basis(angles, (float *)gCache.forward, (float *)gCache.right, (float *)gCache.up);
     memcpy((void *)gCache.origin, xyz, 12);
@@ -848,11 +860,12 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 // time and runs more frames than it draws, so a frozen game still creeps on (~0.1 s a second at ~700 fps): each step
 // aims at a target game time (the client's globals) instead, frozen time + n x the step seconds, so the creep is
 // taken off the next step rather than added up.
-// tier0 ConVar ABI from Dolly's reviewed profile for this tier0 (sha 29eae7e1..., image 0x3fa000).
+// tier0's CCvar (VEngineCvar007, vtable through RTTI ".?AVCCvar@@"): slot 11 finds a cvar by name (hashes it with
+// seed 0x31415926), slot 41 returns a cvar's data by index (0xffff = none).
 #define CVAR_FIND_SLOT 11
 #define CVAR_DATA_SLOT 41
-// u16: 0 bool, 5 int32, 9 float32, 10 float64, 13-15 float vectors (this tier0 numbers every type but bool 2 higher
-// than older builds)
+// u16 index into tier0's cvar type table (0x58-byte entries named bool, int8, ..., int32 = 5, float32 = 9, float64 =
+// 10, vector2 = 13, vector4 = 15); the setter reads it from the data at +0x28
 #define CVAR_TYPE 0x28
 #define CVAR_BOOL 0
 #define CVAR_INT32 5
@@ -2153,7 +2166,7 @@ static int install_hook(void) {
     if (!VirtualProtect(target, STOLEN, 0x40, &old))
         return 0;
     // One 16-byte store would be atomic on x64 only if aligned; the main thread is not in SetUpView during the
-    // loading screen this runs in, and Dolly's MinHook patch is no more careful.
+    // loading screen this runs in.
     memcpy(target, patch, STOLEN);
     VirtualProtect(target, STOLEN, old, &old);
     FlushInstructionCache(GetCurrentProcess(), target, STOLEN);
@@ -2568,7 +2581,7 @@ static DWORD WINAPI worker(void *arg) {
         return 0;
     }
     find_decal_branch();
-    if (!resolve_cache()) {
+    if (!resolve_camera_copy()) {
         gStatus.state = 2;
         set_message("camera cache layout differs: camera hook not installed");
         return 0;

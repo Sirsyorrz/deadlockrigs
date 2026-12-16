@@ -28,6 +28,9 @@ TARGETS = [
     ('SETUP', 'client', 'func', 0x1a107a0),
     ('CALLER', 'client', 'ret', 0x1a0a1c4),
     ('SETUP_DELEGATE', 'client', 'func', 0x5ef290),
+    # AngleVectors(angles, forward, right, up): SetUpView calls it to fill the vectors of its global camera copy
+    # (bridge.c resolve_camera_copy). Added from client 6913: its rva is that build's
+    ('ANGLE_VECTORS', 'client', 'func', 0x22e7160),
     ('SKELETON', 'client', 'func', 0x1889c80),
     ('ENTITY_LIST', 'client', 'ref', 0x362ea68),
     # Recomputes a scene object's world bounds from its matrix and hands them to the scene system (called right after
@@ -210,6 +213,9 @@ def gen(only=()):
     if only:
         src = open(path).read()
         for name, block in blocks.items():
+            if f'kSig{name}[]' not in src:
+                src = src.rstrip('\n') + '\n\n' + block + '\n'
+                continue
             src = re.sub(rf'static const u8 kSig{name}\[\].*?#define SIG_{name}_KIND \d+', lambda _: block, src, flags=re.S)
         lines = [src]
     open(path, 'w').write('\n'.join(lines))

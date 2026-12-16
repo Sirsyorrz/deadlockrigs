@@ -82,10 +82,6 @@ Questions and bug reports: the [DeadlockForge Discord](https://discord.gg/DkwQ2b
 - Miruneko, [Deadlock Map Optimizer](https://github.com/Miruneko0/Deadlock-Map-Optimizer): the idea behind Crop.
 - spenzo: his Blender port of Midtown and merging its objects.
 - Divined, Deadlock Bridge: particle simulation and shading (`tools/deadlock_bridge`, GPL-3.0-or-later).
-- [Cravvnn](https://github.com/cravvnn), [RenderLock](https://github.com/cravvnn/RenderLock): Source 2 lighting in
-  Blender.
-- [Deadlock Dolly](https://github.com/cravvnn/deadlock-dolly): the game offsets and camera decoding the render
-  engine's bridge is built on (MIT).
 - [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) (MIT): mouth shapes for Lip Sync, downloaded
   on first use.
 - [Source 2 Viewer / ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat): map export and

@@ -150,3 +150,8 @@ static const u8 kSigMATCH_METADATA[] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x83
 static const u8 kSigMATCH_METADATAMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 #define SIG_MATCH_METADATA_DELTA 0
 #define SIG_MATCH_METADATA_KIND 0
+
+static const u8 kSigANGLE_VECTORS[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10, 0x57, 0x48, 0x83, 0xec, 0x70, 0xf3, 0x0f, 0x10, 0x01, 0x49, 0x8b, 0xf8, 0x0f, 0x29, 0x70, 0xe8, 0x4c, 0x8d, 0x40, 0xa8};
+static const u8 kSigANGLE_VECTORSMask[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+#define SIG_ANGLE_VECTORS_DELTA 0
+#define SIG_ANGLE_VECTORS_KIND 0

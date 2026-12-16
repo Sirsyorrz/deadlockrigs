@@ -762,10 +762,10 @@ static void hook_barrier2(void) {
         vk.barrier2 = 0;
 }
 
-// Forced scene clear (render layer alpha, Deadlock Dolly's black/white pair): the scene colour's clear value swapped
-// while enabled. The scene pass is the one dynamic rendering pass that clears depth and 2+ colour targets, the
-// HDR scene colour first (build 6865: 5 targets at render size, R16G16B16A16_SFLOAT first, once per frame);
-// shadow/cubemap passes clear depth with no colour target.
+// Forced scene clear (render layer alpha: the layer drawn over a black and a white clear): the scene colour's clear
+// value swapped while enabled. The scene pass is the one dynamic rendering pass that clears depth and 2+ colour
+// targets, the HDR scene colour first (build 6865: 5 targets at render size, R16G16B16A16_SFLOAT first, once per
+// frame); shadow/cubemap passes clear depth with no colour target.
 #define VK_LOAD_CLEAR 1u
 #define RENDERING_INFO 72
 #define RENDERING_ATTACHMENT 72

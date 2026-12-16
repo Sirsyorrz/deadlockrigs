@@ -278,10 +278,10 @@ def on_main_thread(fn, timeout=120.0):
     return out['value']
 
 
-def resolve(ids, blender_z, game_z, side, characters=None):
+def resolve(ids, blender_z, game_z, side, characters=None, stats=None):
     """Per sample IDs after the depth test: a Blender ID where its depth agrees with the game depth of the pixel or
     one of its 8 neighbours (anti-aliased edges), GAME_WORLD where the game drew something else (GAME_CHARACTERS on
-    the pixels of the characters mask), 0 for the sky."""
+    the pixels of the characters mask), 0 for the sky. stats: a dict filled with match_stats."""
     h, w = game_z.shape
     samples = blender_z.reshape(h, side, w, side)
     with np.errstate(invalid='ignore'):
@@ -320,7 +320,35 @@ def resolve(ids, blender_z, game_z, side, characters=None):
         fallback = np.where(characters, np.uint32(name_hash(GAME_CHARACTERS)), fallback)
     fallback = fallback[:, None, :, None, None]
     out = np.where(agree[..., None], ids.reshape(h, side, w, side, -1), fallback)
+    if stats is not None:
+        stats.update(match_stats(ids[..., 0].reshape(h, side, w, side), samples, game_z, agree))
     return out.astype(np.uint32, copy=False).reshape(ids.shape)
+
+
+def match_stats(object_ids, samples, game_z, agree, examples=4):
+    """How well Blender's objects met the game depth, for the log: a render where almost nothing matches looks fine
+    otherwise (every ID just falls back to the game's). objects: {object hash: (samples drawn, matched)}; ratio: the
+    median Blender / game depth of the unmatched samples (a constant one is a scale mismatch: render scale,
+    upscaling, the near plane); misses: a few (x, y, Blender z, game z) of them, y bottom-up."""
+    h, w = game_z.shape
+    drawn = np.isfinite(samples)
+    hit = drawn & agree
+    found, counts = np.unique(object_ids[drawn], return_counts=True)
+    matched = dict(zip(*(a.tolist() for a in np.unique(object_ids[hit], return_counts=True))))
+    stats = {'drawn': int(drawn.sum()), 'matched': int(hit.sum()), 'ratio': None, 'misses': [],
+             'objects': {int(i): (int(n), int(matched.get(int(i), 0))) for i, n in zip(found, counts)},
+             'game_finite': int(np.isfinite(game_z).sum()), 'pixels': h * w, 'size': (w, h)}
+    miss = np.flatnonzero(drawn & ~agree)
+    if miss.size:
+        y, _, x, _ = np.unravel_index(miss, samples.shape)
+        blender = samples.reshape(-1)[miss]
+        game = game_z[y, x]
+        usable = np.isfinite(game) & (game > 0)
+        if usable.any():
+            stats['ratio'] = float(np.median(blender[usable] / game[usable]))
+        for k in np.linspace(0, miss.size - 1, min(examples, miss.size)).astype(int):
+            stats['misses'].append((int(x[k]), int(y[k]), float(blender[k]), float(game[k])))
+    return stats
 
 
 def ranked(sample_ids, height, width, side, levels, rows=64):
@@ -355,17 +383,23 @@ def samples_side(width, height):
     return side
 
 
-def passes(depsgraph, view_matrix, proj, game_z, kinds, levels, characters=None, props=None, model_geometry=None):
+def passes(depsgraph, view_matrix, proj, game_z, kinds, levels, characters=None, props=None, model_geometry=None,
+           stats=None):
     """{f'Crypto{kind}{i:02d}': (H, W, 4) float32} and {kind: names} for the wanted kinds; game_z is the game's
     view-axis depth in metres at the render size, rows bottom-up, inf for the sky; characters (bool, same shape or
-    None) marks where the game drew its own skinned objects in front; props and model_geometry as gather's."""
+    None) marks where the game drew its own skinned objects in front; props and model_geometry as gather's.
+    stats: a dict filled with match_stats, the samples per side and the object names by hash."""
     height, width = game_z.shape
     side = samples_side(width, height)
     meshes, draws, names = gather(depsgraph, props, model_geometry)
     data = on_main_thread(lambda: draw_ids(meshes, draws, view_matrix, proj, width * side, height * side))
     ids = np.ascontiguousarray(data[..., :3]).view(np.uint32)
     blender_z = data[..., 3]
-    sample_ids = resolve(ids, blender_z, game_z, side, characters)
+    sample_ids = resolve(ids, blender_z, game_z, side, characters, stats)
+    if stats is not None:
+        stats['side'] = side
+        stats['draws'] = len(draws)
+        stats['names'] = {name_hash(name): name for name in names['Object']}
     out = {}
     for k, kind in enumerate(KINDS):
         if kind not in kinds:
