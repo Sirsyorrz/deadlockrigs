@@ -2,12 +2,13 @@
 
 dlr_demo poses gives every animated entity's networked transform and pose recipe per tick, poserecipe evaluates the
 recipes on the game's clips. Each hero and NPC becomes its rig with an action on its game bones in world space (the
-armature stays at the origin, Blender world = game world as maps are built), so the same result plays on an
+armature object follows the entity, Blender world = game world as maps are built), so the same result plays on an
 imported map and as puppets in the Deadlock render engine.
 
-Game bone -> rig: a bone's game world transform W is entity transform x model-space pose. The puppet code maps rig
-poses to the game as W = G * ArmatureWorld * Pose * Rest^-1 * K * Bind (gamerender.Puppet); the bake solves that for
-Pose, with Bind from the model's skeleton (the rig's rest is built from it)."""
+Game bone -> rig: a bone's game world transform W is entity transform E x model-space pose M. The puppet code maps
+rig poses to the game as W = G * ArmatureWorld * Pose * Rest^-1 * K * Bind (gamerender.Puppet). The armature object
+is keyed to carry E (ArmatureWorld = K E G), so the rig's control bones the bake doesn't key travel with the entity,
+and the bones are solved for M with the armature at rest: Pose = K M Bind^-1 K^-1 Rest."""
 import math
 import os
 import tempfile
@@ -115,11 +116,12 @@ def _entity_quaternion(angles):
 
 
 class Evaluated:
-    """A track's world-space game bones at the scene's frames: data (frames, bones, 8) rows of pos xyz, scale,
-    quat xyzw, have (frames,) where the entity is there and alive."""
+    """A track at the scene's frames: data (frames, bones, 8) its game bones in model space (entity scale in), and
+    entity (frames, 8) its drawn transform in game world space, rows of pos xyz, scale, quat xyzw; have (frames,)
+    where the entity is there and alive."""
 
-    def __init__(self, track, bones, data, have):
-        self.track, self.bones, self.data, self.have = track, bones, data, have
+    def __init__(self, track, bones, data, entity, have):
+        self.track, self.bones, self.data, self.entity, self.have = track, bones, data, entity, have
 
 
 def evaluate(track, library, tables, head, frames, wanted):
@@ -128,9 +130,12 @@ def evaluate(track, library, tables, head, frames, wanted):
     topologies = {}
     ev = poserecipe.Evaluator(library, tables, track.records[0].graph)
     sk = ev.skeleton
-    names = [b for b in wanted if b in sk.index]
-    idx = np.array([sk.index[b] for b in names], int)
+    # model and animation skeletons can differ in case (Mo & Krill: rider_arm_upper_L / rider_arm_upper_l)
+    lower = {b.lower(): i for b, i in sk.index.items()}
+    names = [b for b in wanted if b.lower() in lower]
+    idx = np.array([lower[b.lower()] for b in names], int)
     data = np.zeros((len(frames), len(names), 8))
+    entity = np.zeros((len(frames), 8))
     have = np.zeros(len(frames), bool)
     records = track.records
     r_at = 0
@@ -146,10 +151,10 @@ def evaluate(track, library, tables, head, frames, wanted):
         r = records[r_at] if records[r_at].tick <= tick else None
         state = None
         if r is not None and r.topology not in (poserecipe.GONE, poserecipe.NO_TOPOLOGY):
+            if r.topology not in topologies:
+                topologies[r.topology] = poserecipe.topology(bytes.fromhex(head['topologies'][r.topology]),
+                                                             tables.task_names)
             if r.recipe != last_recipe:
-                if r.topology not in topologies:
-                    topologies[r.topology] = poserecipe.topology(bytes.fromhex(head['topologies'][r.topology]),
-                                                                 tables.task_names)
                 try:
                     pose = ev.evaluate(r, topologies[r.topology])
                     last_recipe = r.recipe
@@ -158,8 +163,11 @@ def evaluate(track, library, tables, head, frames, wanted):
                         raise
             if pose is not None:
                 q, t, s = sk.model(pose)
+                # a recipe sampling no clip is the graph at rest: the game hides the hero then (Mo & Krill
+                # burrowed: reference pose, 3 m under the street)
+                shown = any(n == 'CNmSampleTask' for n, _ in topologies[r.topology])
                 state = (tick, q[idx], t[idx], s[idx], np.array(r.origin, float), _entity_quaternion(r.angles),
-                         r.scale, r.life == ALIVE or not track.hero)
+                         r.scale, (r.life == ALIVE or not track.hero) and shown)
         while f_at < len(frames) and frames[f_at] <= tick:
             f = frames[f_at]
             if state is not None and prev is not None and prev[0] < f:
@@ -168,12 +176,12 @@ def evaluate(track, library, tables, head, frames, wanted):
             else:
                 cur = state
             if cur is not None and cur[7]:
-                data[f_at] = _world(cur)
+                data[f_at], entity[f_at] = _rows(cur)
                 have[f_at] = True
             f_at += 1
         prev = state
         tick += 1
-    return Evaluated(track, names, data, have)
+    return Evaluated(track, names, data, entity, have)
 
 
 def _lerp_state(a, b, w):
@@ -182,13 +190,36 @@ def _lerp_state(a, b, w):
             poserecipe.slerp(a[5][None], b[5][None], np.array([w]))[0], a[6] + (b[6] - a[6]) * w, a[7] and b[7])
 
 
-def _world(state):
-    """Rows (pos xyz, scale, quat xyzw) in game world space of model-space bones under an entity transform."""
+def _rows(state):
+    """(bone rows in model space with the entity's scale, entity row in game world space), rows of pos xyz, scale,
+    quat xyzw."""
     _tick, q, t, s, origin, rot, scale, _alive = state
     out = np.empty((len(q), 8))
-    out[:, :3] = origin + poserecipe.qrot(rot, t * scale)
+    out[:, :3] = t * scale
     out[:, 3] = s * scale
-    out[:, 4:] = poserecipe.qmul(np.broadcast_to(rot, q.shape), q)
+    out[:, 4:] = q
+    return out, np.array([*origin, 1.0, *rot])
+
+
+# game world -> Blender world as a quaternion (xyzw): maps are built turned -90 deg about Z
+_TURN = np.array([0.0, 0.0, -math.sin(math.pi / 4), math.cos(math.pi / 4)])
+
+
+def object_keys(entity, have):
+    """Keyed (property, values, key frame indices) of the armature object carrying the entity: Blender location,
+    rotation_quaternion (wxyz). The armature's own space is then game model space through K (as at rest)."""
+    rows = entity[:, None].copy()
+    _fill_gaps(rows, have)
+    rows = rows[:, 0]
+    loc = poserecipe.qrot(_TURN, rows[:, :3]) * gamerender.UNIT
+    q = poserecipe.qmul(_TURN, poserecipe.qmul(rows[:, 4:], poserecipe.qinv(_TURN)))
+    flips = np.sum(q[1:] * q[:-1], -1) < 0
+    q *= np.concatenate([[1.0], np.where(np.cumsum(flips) % 2, -1.0, 1.0)])[:, None]
+    wxyz = q[:, [3, 0, 1, 2]]
+    out = []
+    for prop, values, tol in (('location', loc, LOC_TOLERANCE), ('rotation_quaternion', wxyz, ROT_TOLERANCE)):
+        keys = _key_frames(values[None], np.array([tol]))[0]
+        out.append((None, prop, values, np.nonzero(keys)[0]))
     return out
 
 
@@ -416,7 +447,8 @@ class BakePlan:
 
 
 def write_action(arm, groups, first, name):
-    """A layered action with LINEAR keys from solved groups, set on the rig."""
+    """A layered action with LINEAR keys from solved groups (bone None: the object's own property), set on the
+    rig."""
     action = bpy.data.actions.new(name)
     slot = action.slots.new('OBJECT', arm.name)
     strip = action.layers.new('Replay').strips.new(type='KEYFRAME')
@@ -424,7 +456,10 @@ def write_action(arm, groups, first, name):
     for n, prop, values, keys in groups:
         frames = keys + float(first)
         for c in range(values.shape[1]):
-            curve = bag.fcurves.new(f'pose.bones["{n}"].{prop}', index=c, group_name=n)
+            if n is None:
+                curve = bag.fcurves.new(prop, index=c, group_name='Object Transforms')
+            else:
+                curve = bag.fcurves.new(f'pose.bones["{n}"].{prop}', index=c, group_name=n)
             curve.keyframe_points.add(len(keys))
             co = np.empty(2 * len(keys))
             co[0::2] = frames
@@ -564,6 +599,13 @@ class BakeJob:
     def busy(self):
         return not self.done_reading or bool(self.ready)
 
+    @property
+    def progress(self):
+        """0..1 over reading (a tenth), working out poses and putting them on rigs."""
+        if not self.total:
+            return 0.05 if not self.done_reading else 1.0
+        return 0.1 + 0.45 * self.evaluated / self.total + 0.45 * self.baked / self.total
+
     def step(self):
         """Puts the entities read so far on rigs. False when the job is over."""
         with self.lock:
@@ -612,12 +654,13 @@ class BakeJob:
             group.children.link(coll)
         arm = npcs.rig_of(coll)
         arm.matrix_world = Matrix.Identity(4)
+        arm.rotation_mode = 'QUATERNION'
         arm['dlr_replay_entity'] = track.entity
         clip_mode(arm)
         solved = solver_bones(arm, ev.bones)
         order = [ev.bones.index(n) for n in solved]
         plan = BakePlan(arm, solved, bind)
-        groups = plan.solve(ev.data[:, order], ev.have)
+        groups = plan.solve(ev.data[:, order], ev.have) + object_keys(ev.entity, ev.have)
         write_action(arm, groups, self.first_frame, f'{coll.name} replay')
         self.baked += 1
 
@@ -649,10 +692,10 @@ def _job_poll():
 
 
 def bake_range(scene):
-    """(first, last) frames: the timeline's preview range (In / Out), or None when it is off."""
-    if not scene.use_preview_range:
-        return None
-    return scene.frame_preview_start, scene.frame_preview_end
+    """(first, last) frames to bake: the timeline's preview range when it is on, else its start and end."""
+    if scene.use_preview_range:
+        return scene.frame_preview_start, scene.frame_preview_end
+    return scene.frame_start, scene.frame_end
 
 
 class DLR_OT_replay_read(bpy.types.Operator):
@@ -683,12 +726,25 @@ class DLR_OT_replay_read(bpy.types.Operator):
 class DLR_OT_replay_bake(bpy.types.Operator):
     bl_idname = 'dlr.replay_bake'
     bl_label = 'Bake'
-    bl_description = ('Put the ticked heroes, and the NPCs picked below, on their rigs with what they did between '
-                      'the timeline\'s In and Out (preview range). Reads the replay file: no game needed')
+    bl_description = ('Put the ticked heroes, and the NPCs picked below, on their rigs with what they did over the '
+                      'timeline (its preview range when that is on). Reads the replay file: no game needed')
 
     @classmethod
     def poll(cls, context):
-        return (_job[0] is None or not _job[0].busy) and bake_range(context.scene) is not None
+        return _job[0] is None or not _job[0].busy
+
+    def invoke(self, context, event):
+        scene = context.scene
+        rate = scene.render.fps / scene.render.fps_base
+        first, last = bake_range(scene)
+        seconds = (last - first) / rate
+        if seconds > LONG_RANGE:
+            return context.window_manager.invoke_confirm(
+                self, event, title='Bake a long stretch?',
+                message=f'{seconds / 60:.0f} minutes of replay: this can take a long time. Set Start and End (or the '
+                        f'preview range) around what you want first',
+                confirm_text='Bake', icon='WARNING')
+        return self.execute(context)
 
     def execute(self, context):
         scene = context.scene
@@ -740,36 +796,31 @@ class DLR_PT_replay_bake(bpy.types.Panel):
         scene = context.scene
         job = _job[0]
         if job is not None and job.busy:
-            uitext.label(context, col, job.status, icon='TIME')
-            if job.baked:
-                uitext.label(context, col, f'{job.baked} of {job.total} on rigs')
+            status = job.status if job.baked == 0 else f'Putting them on rigs ({job.baked} of {job.total})'
+            col.progress(factor=job.progress, type='BAR', text=status)
             col.operator(DLR_OT_replay_bake_cancel.bl_idname, icon='CANCEL')
             return
         if not scene.dlr_replay_path:
             uitext.label(context, col, 'Choose a replay above', icon='INFO')
             return
-        span = bake_range(scene)
-        if span is None:
-            uitext.label(context, col, 'Set In and Out on the timeline (preview range, Ctrl P) around what to bake',
-                         icon='INFO')
-        else:
-            rate = scene.render.fps / scene.render.fps_base
-            a, b = (f / rate for f in span)
-            text = f'{int(a // 60)}:{a % 60:04.1f} to {int(b // 60)}:{b % 60:04.1f} ({b - a:.1f} s)'
-            uitext.label(context, col, text, icon='PREVIEW_RANGE')
-            if b - a > LONG_RANGE:
-                uitext.label(context, col, 'Long range: about a minute of baking per 30 s', icon='INFO')
+        rate = scene.render.fps / scene.render.fps_base
+        a, b = (f / rate for f in bake_range(scene))
+        source = 'Preview range' if scene.use_preview_range else 'Timeline'
+        text = f'{source}: {int(a // 60)}:{a % 60:04.1f} to {int(b // 60)}:{b % 60:04.1f} ({b - a:.1f} s)'
+        uitext.label(context, col, text, icon='PREVIEW_RANGE')
+        if b - a > LONG_RANGE:
+            uitext.label(context, col, 'Long range: about a minute of baking per 30 s', icon='INFO')
         if not scene.dlr_replay_players:
             col.operator(DLR_OT_replay_read.bl_idname, icon='FILE_REFRESH')
         else:
+            from .replay import player_row
             box = col.box()
             for p in scene.dlr_replay_players:
-                row = box.row()
-                name = f'{p.hero} ({p.player})' if p.player else p.hero
+                row = box.row(align=True)
                 row.prop(p, 'bake', text='')
-                uitext.label(context, row, name, boxed=1, buttons=1)
+                right = player_row(context, row, p, buttons=2)
                 if p.slug and not os.path.exists(_rig(p.slug, context)):
-                    row.label(text='', icon='ERROR')
+                    right.label(text='', icon='ERROR')
             missing = [p.hero for p in scene.dlr_replay_players
                        if p.bake and (not p.slug or not os.path.exists(_rig(p.slug, context)))]
             if missing:
