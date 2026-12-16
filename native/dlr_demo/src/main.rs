@@ -504,7 +504,12 @@ fn dump(path: &str, tick: i32, class: &str, field: &str) -> Res<()> {
     }
     let mut shown = HashSet::new();
     for (index, e) in ctx.entities().iter() {
-        if !e.class_name.contains(class) || !shown.insert(e.class_name.to_string()) {
+        // a number picks that entity, text the first entity of each class containing it
+        let wanted = match class.parse::<i32>() {
+            Ok(i) => index == i,
+            Err(_) => e.class_name.contains(class) && shown.insert(e.class_name.to_string()),
+        };
+        if !wanted {
             continue;
         }
         let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
