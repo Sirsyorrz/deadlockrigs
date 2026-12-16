@@ -866,6 +866,7 @@ def draw_download(context, col):
     else:
         row.operator(DLR_OT_replay_download.bl_idname, text='', icon='IMPORT')
     row.operator(DLR_OT_replay_watch_live.bl_idname, text='', icon='PLAY')
+    row.operator(DLR_OT_replay_limits.bl_idname, text='', icon='QUESTION')
     if job is not None and job.busy:
         uitext.label(context, col, job.status(), icon='TIME')
     elif job is not None and job.state == 'failed':
@@ -883,34 +884,68 @@ def draw_download(context, col):
             col.operator(DLR_OT_replay_download.bl_idname, text='Download Full Replay', icon='IMPORT').live = True
     if not bpy.app.online_access:
         uitext.label(context, col, 'Downloads need Allow Online Access (Preferences > System)', icon='INFO')
-    uitext.label(context, col, LIMIT_WARNING, icon='INFO')
+
+
+class DLR_OT_replay_limits(bpy.types.Operator):
+    bl_idname = 'dlr.replay_limits'
+    bl_label = 'Download Limits'
+    bl_description = LIMIT_WARNING
+
+    def execute(self, context):
+        self.report({'INFO'}, LIMIT_WARNING)
+        return {'FINISHED'}
 
 
 class DLR_OT_replay_focus(bpy.types.Operator):
     bl_idname = 'dlr.replay_focus'
     bl_label = 'Go to Hero'
-    bl_description = 'Move the view to this hero (the camera when you look through it)'
+    bl_description = ('Move the view to this hero (the camera when you look through it): where the game shows '
+                      'them, else their baked rig, else where the replay file has them at this frame')
     bl_options = {'REGISTER', 'UNDO'}
 
     entity: bpy.props.IntProperty()
 
-    @classmethod
-    def poll(cls, context):
+    def _where(self, context):
+        """The hero's feet in Blender, or an error text."""
+        from mathutils import Vector
         lk = gamerender._link
-        return lk is not None and lk.replay is not None and lk.poses is not None
+        if lk is not None and lk.replay is not None and lk.poses is not None:
+            try:
+                pawn = next((p for p in lk.poses.pawns()['pawns'] if p['entity'] == self.entity), None)
+            except OSError as error:
+                return f'The game did not answer: {error}'
+            if pawn is None:
+                return 'That hero is not in the game right now'
+            return gamerender.BLENDER_FROM_GAME @ Vector(pawn['origin'])
+        scene = context.scene
+        path = bpy.path.abspath(scene.dlr_replay_path)
+        for ob in scene.objects:
+            if ob.type != 'ARMATURE' or ob.get('dlr_replay_entity') != self.entity:
+                continue
+            if not any(c.get('dlr_replay_bake') == path for c in bpy.data.collections if ob.name in c.all_objects):
+                continue
+            pelvis = ob.pose.bones.get('pelvis')
+            if pelvis is not None and pelvis.scale.length > 1e-3:
+                return ob.matrix_world @ pelvis.head - Vector((0.0, 0.0, FOCUS_HEIGHT))
+        if not os.path.isfile(path):
+            return 'Pick a replay file (.dem) first'
+        from .replaybake import extract
+        tick = max(SEEK_MIN_TICK, round(scene.frame_current * TICK_RATE / fps(scene)))
+        try:
+            _head, records = extract(path, tick, tick, [self.entity], [], 0)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            return f'Could not read the replay: {error}'
+        if not records:
+            return 'That hero is not in the match at this frame'
+        return gamerender.BLENDER_FROM_GAME @ Vector(records[-1].origin)
 
     def execute(self, context):
         from mathutils import Vector
-        lk = gamerender._link
-        try:
-            pawn = next((p for p in lk.poses.pawns()['pawns'] if p['entity'] == self.entity), None)
-        except OSError as error:
-            self.report({'ERROR'}, f'The game did not answer: {error}')
+        where = self._where(context)
+        if isinstance(where, str):
+            self.report({'WARNING'}, where)
             return {'CANCELLED'}
-        if pawn is None:
-            self.report({'WARNING'}, 'That hero is not in the game right now')
-            return {'CANCELLED'}
-        target = gamerender.BLENDER_FROM_GAME @ Vector(pawn['origin']) + Vector((0.0, 0.0, FOCUS_HEIGHT))
+        target = where + Vector((0.0, 0.0, FOCUS_HEIGHT))
         scene = context.scene
         space = context.space_data if context.space_data and context.space_data.type == 'VIEW_3D' else None
         rv3d = space.region_3d if space else None
@@ -996,12 +1031,41 @@ class DLR_PT_game_replay(bpy.types.Panel):
     def draw(self, context):
         col = self.layout.column()
         scene = context.scene
-        lk = gamerender._link
         path = bpy.path.abspath(scene.dlr_replay_path)
         row = uitext.label(context, col, os.path.basename(path) if path else 'Choose a replay', icon='FILE_MOVIE',
                            buttons=1)
         row.operator(DLR_OT_replay_browse.bl_idname, text='', icon='FILEBROWSER')
         draw_download(context, col)
+
+
+def player_row(context, layout, p, buttons=0):
+    """A hero of the replay as a button going to them; returns the row for buttons after the name."""
+    row = layout.row(align=True)
+    name = f'{p.hero} ({p.player})' if p.player else p.hero
+    if uitext.fits(context, name, boxed=1, buttons=buttons):
+        left = row.row(align=True)
+        left.alignment = 'LEFT'
+        left.operator(DLR_OT_replay_focus.bl_idname, text=name, emboss=False).entity = p.entity
+    else:
+        uitext.label(context, row, name, boxed=1, buttons=buttons + 1)
+        row.operator(DLR_OT_replay_focus.bl_idname, text='', icon='ZOOM_SELECTED', emboss=False).entity = p.entity
+    right = row.row(align=True)
+    right.alignment = 'RIGHT'
+    return right
+
+
+class DLR_PT_game_replay_watch(bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Deadlock Rigs'
+    bl_label = 'Watch in Game'
+    bl_parent_id = 'DLR_PT_game_replay'
+    bl_order = 0
+
+    def draw(self, context):
+        col = self.layout.column()
+        scene = context.scene
+        lk = gamerender._link
         if _loading:
             uitext.label(context, col, f'Loading the replay ({time.time() - _loading["since"]:.0f} s)', icon='TIME')
             return
@@ -1023,18 +1087,7 @@ class DLR_PT_game_replay(bpy.types.Panel):
             uitext.label(context, col, 'Seeking', icon='TIME')
         box = col.box()
         for p in scene.dlr_replay_players:
-            row = box.row(align=True)
-            name = f'{p.hero} ({p.player})' if p.player else p.hero
-            if uitext.fits(context, name, boxed=1, buttons=1):
-                left = row.row(align=True)
-                left.alignment = 'LEFT'
-                go = left.operator(DLR_OT_replay_focus.bl_idname, text=name, emboss=False)
-            else:
-                uitext.label(context, row, name, boxed=1, buttons=2)
-                go = row.operator(DLR_OT_replay_focus.bl_idname, text='', icon='ZOOM_SELECTED', emboss=False)
-            go.entity = p.entity
-            right = row.row(align=True)
-            right.alignment = 'RIGHT'
+            right = player_row(context, box, p, buttons=1)
             right.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
         if replay.path is not None:
             col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
@@ -1042,8 +1095,8 @@ class DLR_PT_game_replay(bpy.types.Panel):
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,
            DLR_OT_replay_download_cancel, DLR_OT_replay_watch_live, DLR_OT_replay_watch_stop,
-           DLR_OT_replay_play_recorded, DLR_OT_replay_focus,
-           DLR_OT_replay_markers, DLR_PT_game_replay)
+           DLR_OT_replay_play_recorded, DLR_OT_replay_focus, DLR_OT_replay_limits,
+           DLR_OT_replay_markers, DLR_PT_game_replay, DLR_PT_game_replay_watch)
 
 
 def register():
