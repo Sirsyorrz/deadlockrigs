@@ -1452,6 +1452,8 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
             row.append(1.0 - (1.0 - k) ** (1.0 / sub))
         pull.append(row)
     bend = [[min(1.0, j['bend'] * 0.35 * settings['stiffness']) for j in c['joints']] for c in chains]
+    # rigs built before builder 10 have no stray radii: no limit, as before
+    stray = [[(j.get('stray', 0.0), j.get('stray_relax', 1.0)) for j in c['joints']] for c in chains]
     # free joints between two held ones (Venator's gun chain to its ring, Baba's beads): the forward pass alone only
     # hangs them off the first, so the last segment stretched and the rotations left the held end behind
     spans = []
@@ -1481,6 +1483,13 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
                     P[j] = P[j].lerp(want, bend[ci][j])
             if collide:
                 P[j] = collide_point(P[j], js[j]['radius'], cp, w, allow[ci][j])
+            # the game's leash on the animated place: keeps Venator's gun beads looped outside the gun, which
+            # has no collision
+            r, relax = stray[ci][j]
+            if r > 0:
+                d = P[j] - G[j]
+                if d.length > r:
+                    P[j] = P[j] - d * ((d.length - r) / d.length * relax)
             seg = P[j] - P[j - 1]
             L = lengths[ci][j - 1]
             P[j] = P[j - 1] + (seg.normalized() if seg.length > 1e-9 else (G[j] - G[j - 1]).normalized()) * L

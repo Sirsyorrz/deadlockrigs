@@ -57,6 +57,10 @@ for c in data.get('ClothChain', []):
             'radius': j.get('collision_radius', 0.0) * INCH,
             'stretch': j.get('stretch_spring', 1.0),
             'bend': j.get('bend_spring', 0.0),
+            # the FeModel's m_AnimStrayRadii: max distance from the animated place (0: none), and the share of the
+            # overshoot pulled back per iteration (flRelaxationFactor = 1 - stretchiness)
+            'stray': j.get('stray_radius', 0.0) * INCH,
+            'stray_relax': 1.0 - j.get('stray_radius_stretchiness', 0.0),
         })
     chains.append({'name': c['name'], 'joints': joints})
 
