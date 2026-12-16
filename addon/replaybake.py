@@ -19,7 +19,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion
 
-from . import gamerender, poserecipe, s2res, uitext
+from . import gamerender, poserecipe, ragdolls, s2res, uitext
 
 TICK_RATE = 64
 # gaps in an entity's poses up to this many frames are blended over; longer ones (dead, gone) fold the rig away
@@ -573,6 +573,7 @@ class BakeJob:
                     continue
                 todo.append(track)
             self.total = len(todo)
+            caught = ragdolls.captured(self.demo)
             binds = {}
             for track in todo:
                 if self.cancel:
@@ -583,6 +584,8 @@ class BakeJob:
                 bind = binds[track.slug]
                 try:
                     ev = evaluate(track, library, tables, head, self.frames, list(bind))
+                    if track.hero and caught:
+                        ragdolls.splice(ev, caught, self.frames)
                 except poserecipe.RecipeError as error:
                     self.skipped.append(f'{track.slug} ({error})')
                     continue
@@ -772,6 +775,110 @@ class DLR_OT_replay_bake(bpy.types.Operator):
         return {'FINISHED'}
 
 
+_capture = [None]
+
+
+def _capture_target(context):
+    """(link, demo path) while the game plays the chosen replay, else None."""
+    scene = context.scene
+    lk = gamerender._link
+    path = bpy.path.abspath(scene.dlr_replay_path)
+    if (lk is None or not lk.running or lk.replay is None or not lk.replay.path or not os.path.isfile(path)
+            or os.path.normcase(os.path.abspath(lk.replay.path)) != os.path.normcase(os.path.abspath(path))):
+        return None
+    return lk, path
+
+
+def _range_deaths(context, path):
+    scene = context.scene
+    rate = scene.render.fps / scene.render.fps_base
+    first, last = bake_range(scene)
+    victims = {p.entity for p in scene.dlr_replay_players if p.bake}
+    return ragdolls.deaths(path, victims, first * TICK_RATE / rate, last * TICK_RATE / rate)
+
+
+def _capture_poll():
+    job = _capture[0]
+    for area in bpy.context.screen.areas if bpy.context.screen else ():
+        if area.type == 'VIEW_3D':
+            area.tag_redraw()
+    if job is None or not job.finished:
+        return 0.3
+    from . import replay
+    scene = bpy.context.scene
+    replay.request_seek(scene.frame_current, replay.fps(scene))
+    return None
+
+
+class DLR_OT_replay_capture_deaths(bpy.types.Operator):
+    bl_idname = 'dlr.replay_capture_deaths'
+    bl_label = 'Capture Deaths'
+    bl_description = ('Play each death of the ticked heroes in the bake range in the game and record the ragdoll, '
+                      'so the bake has them fall as in the game instead of vanishing. Moves the game camera; '
+                      'about 15 s a death')
+
+    @classmethod
+    def poll(cls, context):
+        job = _capture[0]
+        return (job is None or job.finished) and _capture_target(context) is not None
+
+    def execute(self, context):
+        lk, path = _capture_target(context)
+        try:
+            todo = _range_deaths(context, path)
+        except Exception as error:
+            self.report({'ERROR'}, f'Could not read the replay: {error}')
+            return {'CANCELLED'}
+        done = ragdolls.captured_keys(path)
+        todo = [d for d in todo if d not in done]
+        if not todo:
+            self.report({'INFO'}, 'Every death in the range is captured already')
+            return {'CANCELLED'}
+        _capture[0] = ragdolls.CaptureJob(lk, path, todo)
+        bpy.app.timers.register(_capture_poll, first_interval=0.3)
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_capture_cancel(bpy.types.Operator):
+    bl_idname = 'dlr.replay_capture_cancel'
+    bl_label = 'Stop Capturing'
+    bl_description = 'Stop after the death being captured: the ones done so far are kept'
+
+    def execute(self, context):
+        if _capture[0] is not None:
+            _capture[0].cancel = True
+        return {'FINISHED'}
+
+
+def _draw_deaths(context, col):
+    scene = context.scene
+    path = bpy.path.abspath(scene.dlr_replay_path)
+    if not os.path.isfile(path):
+        return
+    job = _capture[0]
+    if job is not None and not job.finished:
+        at = min(job.done + 1, len(job.todo))
+        col.progress(factor=job.progress, type='BAR', text=f'Ragdoll {at} of {len(job.todo)}')
+        col.operator(DLR_OT_replay_capture_cancel.bl_idname, icon='CANCEL')
+        return
+    try:
+        wanted = _range_deaths(context, path)
+    except Exception:  # a replay dlr_demo can't read: the bake says why
+        return
+    if not wanted:
+        return
+    have = len(set(wanted) & ragdolls.captured_keys(path))
+    uitext.label(context, col, f'Ragdolls: {have} of {len(wanted)} deaths captured', icon='ARMATURE_DATA')
+    if have < len(wanted):
+        if _capture_target(context) is not None:
+            col.operator(DLR_OT_replay_capture_deaths.bl_idname, icon='REC')
+        else:
+            uitext.label(context, col, 'Play this replay in the game to capture them (without, those heroes '
+                                       'vanish when they die)', icon='INFO')
+    if job is not None and job.error:
+        uitext.label(context, col, f'Capture failed: {job.error}', icon='ERROR')
+
+
 class DLR_OT_replay_bake_cancel(bpy.types.Operator):
     bl_idname = 'dlr.replay_bake_cancel'
     bl_label = 'Cancel'
@@ -828,6 +935,7 @@ class DLR_PT_replay_bake(bpy.types.Panel):
             lk = gamerender._link
             if lk is None or lk.replay is None:
                 col.operator('dlr.replay_markers', icon='MARKER_HLT')
+            _draw_deaths(context, col)
         col.prop(scene, 'dlr_bake_npcs')
         if scene.dlr_bake_npcs != 'NONE':
             sub = col.column(align=True)
@@ -852,7 +960,8 @@ def _rig(slug, context):
     return rig_path(slug, context)
 
 
-CLASSES = (DLR_OT_replay_read, DLR_OT_replay_bake, DLR_OT_replay_bake_cancel, DLR_PT_replay_bake)
+CLASSES = (DLR_OT_replay_read, DLR_OT_replay_bake, DLR_OT_replay_bake_cancel, DLR_OT_replay_capture_deaths,
+           DLR_OT_replay_capture_cancel, DLR_PT_replay_bake)
 
 
 def register():
@@ -880,6 +989,10 @@ def unregister():
         bpy.app.timers.unregister(_job_poll)
     if _job[0] is not None:
         _job[0].cancel = True
+    if bpy.app.timers.is_registered(_capture_poll):
+        bpy.app.timers.unregister(_capture_poll)
+    if _capture[0] is not None:
+        _capture[0].cancel = True
     for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_troopers', 'dlr_bake_bosses', 'dlr_bake_neutrals'):
         delattr(bpy.types.Scene, name)
     for c in reversed(CLASSES):

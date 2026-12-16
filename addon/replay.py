@@ -223,7 +223,7 @@ def _seek_loop():
 def _live(scene):
     lk = gamerender._link
     if (lk is None or lk.replay is None or not lk.running or not lk.poses or not scene.dlr_replay_live
-            or lk.render_frame is not None or bpy.app.is_job_running('RENDER')):
+            or lk.render_frame is not None or lk.capturing or bpy.app.is_job_running('RENDER')):
         return None
     return lk
 

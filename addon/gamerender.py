@@ -2372,6 +2372,7 @@ class Link:
         self.time_step = 0
         self.replay = None  # replay.Replay while a demo plays: the timeline picks the game time
         self.loaded_map = None  # the game's map when connected (a replay's from the console log), or None
+        self.capturing = False  # ragdolls.CaptureJob steps the replay: the timeline doesn't drive it
         self.seek_lock = threading.Lock()  # renders and the timeline's seek thread both move a replay
         self.replay_hidden = {}  # replay hero entity -> pose slot folding it away
         self.replay_models = set()  # the replay's hero models: their entities that aren't pawns are ragdolls
