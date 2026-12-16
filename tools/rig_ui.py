@@ -1452,6 +1452,21 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
             row.append(1.0 - (1.0 - k) ** (1.0 / sub))
         pull.append(row)
     bend = [[min(1.0, j['bend'] * 0.35 * settings['stiffness']) for j in c['joints']] for c in chains]
+    # free joints between two held ones (Venator's gun chain to its ring, Baba's beads): the forward pass alone only
+    # hangs them off the first, so the last segment stretched and the rotations left the held end behind
+    spans = []
+    for c in chains:
+        row, a = [], 0
+        for j in range(1, len(c['joints'])):
+            if not c['joints'][j]['simulate']:
+                if j - a > 1:
+                    row.append((a, j))
+                a = j
+        spans.append(row)
+
+    def toward(p, q, L, fallback):
+        d = p - q
+        return q + (d.normalized() if d.length > 1e-9 else fallback.normalized()) * L
 
     def chain_pass(ci, G, cp, w):
         js = chains[ci]['joints']
@@ -1469,6 +1484,12 @@ def simulate(cfg, goals, caps, fps, settings, allow, warm, links=(), link_allow=
             seg = P[j] - P[j - 1]
             L = lengths[ci][j - 1]
             P[j] = P[j - 1] + (seg.normalized() if seg.length > 1e-9 else (G[j] - G[j - 1]).normalized()) * L
+        for a, b in spans[ci]:
+            for _ in range(4):
+                for j in range(b - 1, a, -1):
+                    P[j] = toward(P[j], P[j + 1], (G[j + 1] - G[j]).length, G[j] - G[j + 1])
+                for j in range(a + 1, b):
+                    P[j] = toward(P[j], P[j - 1], (G[j] - G[j - 1]).length, G[j] - G[j - 1])
 
     def link_pass(Gs, cp, w):
         for li, (ca, cb) in enumerate(links):
