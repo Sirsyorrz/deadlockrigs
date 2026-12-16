@@ -7,9 +7,12 @@
 //!   dlr_demo unpack <out>                     -> a zstd replay download from stdin, unpacked to <out> (Valve's
 //!                                                replay servers send zstd under a .dem.bz2 name)
 //!
-//!   dlr_demo poses <demo> <from> <to> <out>   -> every animated entity's network pose state per demo tick in
+//!   dlr_demo poses <demo> <from> <to> <out> [heroes npcs radius]
+//!                                             -> every animated entity's network pose state per demo tick in
 //!                                                [from, to] (heroes and NPCs that run an AnimGraph2), plus the
-//!                                                animation string tables
+//!                                                animation string tables. heroes: pawn indices (a,b,..), all or
+//!                                                none; npcs: NPC classes, all or none; radius: NPCs only if they
+//!                                                come this near (game units) a picked hero, 0 anywhere
 //!   dlr_demo dump <demo> <tick> <class> <field>  -> the string tables, and the fields (names containing <field>) of
 //!                                                the first entity of each class containing <class>, at a tick
 //!
@@ -60,6 +63,10 @@ fn players(parser: &boon::Parser, tick: i32) -> Res<Vec<serde_json::Value>> {
             "team": e.get_i64(s.resolve_field_key("m_iTeamNum")),
             "hero_id": e.get_i64(s.resolve_field_key("m_PlayerDataGlobal.m_nHeroID")),
             "pawn": pawn,
+            "model": pawn.and_then(|i| ctx.entities().get(i)).and_then(|p| {
+                let ps = ctx.serializers().get(&p.class_name)?;
+                p.get_u64(ps.resolve_field_key("CBodyComponent.m_skeletonInstance.m_modelState.m_hModel"))
+            }),
         }));
     }
     Ok(out)
@@ -281,14 +288,44 @@ impl PoseKeys {
 // i32 recipe version, f32 x y z (game units), pitch yaw roll, scale, u64 model, graph, mesh group mask,
 // u32 graph iteration, context iteration, u16 recipe length, recipe bytes. A recipe's first 4 bytes are the server
 // tick it was made on: server tick = demo tick + server_start_tick, so older ones are held poses.
-fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
+/// Which entities a poses file holds: heroes by pawn index (None: all), NPC classes (None: all), and NPCs only
+/// if they come within `radius` game units of a picked hero at some tick of the range (0: anywhere).
+struct Pick {
+    heroes: Option<HashSet<i32>>,
+    npcs: Option<HashSet<String>>,
+    radius: f32,
+}
+
+impl Pick {
+    fn parse(heroes: &str, npcs: &str, radius: &str) -> Res<Self> {
+        let heroes = match heroes {
+            "all" => None,
+            "" | "none" => Some(HashSet::new()),
+            list => Some(list.split(',').map(str::parse).collect::<Result<_, _>>()
+                .map_err(|_| "heroes must be pawn indices, all or none")?),
+        };
+        let npcs = match npcs {
+            "all" => None,
+            "" | "none" => Some(HashSet::new()),
+            list => Some(list.split(',').map(String::from).collect()),
+        };
+        let radius: f32 = radius.parse().map_err(|_| "radius must be a number (game units)")?;
+        Ok(Pick { heroes, npcs, radius })
+    }
+
+    fn all() -> Self {
+        Pick { heroes: None, npcs: None, radius: 0.0 }
+    }
+}
+
+fn poses(path: &str, from: i32, to: i32, out: &str, pick: &Pick) -> Res<()> {
     let parser = boon::Parser::from_file(Path::new(path))?;
     let mut head = header(&parser)?;
     head["from"] = from.into();
     head["to"] = to.into();
     let classes: Vec<String> = parser.parse_class_info()?.classes().iter()
         .map(|c| c.network_name.to_string())
-        .filter(|n| n == PAWN || n.starts_with("CNPC_"))
+        .filter(|n| n == PAWN || (n.starts_with("CNPC_") && pick.npcs.as_ref().is_none_or(|l| l.contains(n))))
         .collect();
     let filter: HashSet<&str> = classes.iter().map(String::as_str).collect();
     let class_index: BTreeMap<&str, u16> = classes.iter().enumerate().map(|(i, n)| (n.as_str(), i as u16)).collect();
@@ -301,7 +338,24 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
     let mut last: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
     let mut present: HashSet<i32> = HashSet::new();
     let mut body: Vec<u8> = Vec::new();
+    // NPC records wait here until the range ends: whether one came near a picked hero is known only then
+    let mut held: BTreeMap<(i32, u32), (Vec<u8>, bool)> = BTreeMap::new();
+    let radius_sq = pick.radius * pick.radius;
     let mut error: Option<String> = None;
+    let emit = |held: &mut BTreeMap<(i32, u32), (Vec<u8>, bool)>, body: &mut Vec<u8>, tick: i32, index: i32,
+                    hero: bool, row: &[u8], near: bool| {
+        let serial = u32::from_le_bytes(row[..4].try_into().unwrap());
+        let out = if hero || radius_sq == 0.0 {
+            body
+        } else {
+            let entry = held.entry((index, serial)).or_default();
+            entry.1 |= near;
+            &mut entry.0
+        };
+        out.extend_from_slice(&tick.to_le_bytes());
+        out.extend_from_slice(&index.to_le_bytes());
+        out.extend_from_slice(row);
+    };
     // From signon: a full packet's string table snapshot leaves out the names of entries added after the
     // match started (141782555 tick 34561: AnimAssetData 46..80 unnamed), and graphs are found by name.
     parser.decode_segment(None, to, &filter, |ctx| {
@@ -325,9 +379,22 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
         if tick < from {
             return;
         }
+        let picked = |index: i32| pick.heroes.as_ref().is_none_or(|h| h.contains(&index));
+        let mut heroes_at: Vec<[f32; 3]> = Vec::new();
+        for (index, e) in ctx.entities().iter() {
+            if e.active && e.class_name.as_ref() == PAWN && picked(index) {
+                let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
+                let k = keys.entry(e.class_name.to_string()).or_insert_with(|| PoseKeys::new(s));
+                heroes_at.push(boon::world_position(e, k.cell, k.offset));
+            }
+        }
         let mut seen: HashSet<i32> = HashSet::new();
         for (index, e) in ctx.entities().iter() {
             let Some(&class) = class_index.get(e.class_name.as_ref()) else { continue };
+            let hero = e.class_name.as_ref() == PAWN;
+            if hero && !picked(index) {
+                continue;
+            }
             let Some(s) = ctx.serializers().get(&e.class_name) else { continue };
             let k = keys.entry(e.class_name.to_string()).or_insert_with(|| PoseKeys::new(s));
             if !e.active || e.get_i64(k.graph) == 0 {
@@ -348,6 +415,8 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
                 .unwrap_or(NO_TOPOLOGY);
             let recipe = k.recipe(s, e);
             let [x, y, z] = boon::world_position(e, k.cell, k.offset);
+            let near = heroes_at.iter()
+                .any(|p| (p[0] - x).powi(2) + (p[1] - y).powi(2) + (p[2] - z).powi(2) <= radius_sq);
             let [pitch, yaw, roll] = e.get_qangle(k.rotation);
             let scale = if k.scale.is_some() { e.get_f32(k.scale) } else { 1.0 };
             let mut row = Vec::with_capacity(96 + recipe.len());
@@ -374,26 +443,34 @@ fn poses(path: &str, from: i32, to: i32, out: &str) -> Res<()> {
             row.extend_from_slice(&(recipe.len() as u16).to_le_bytes());
             row.extend_from_slice(&recipe);
             if last.get(&index) == Some(&row) {
+                if near && !hero && radius_sq > 0.0 {
+                    if let Some(entry) = held.get_mut(&(index, e.serial)) {
+                        entry.1 = true;
+                    }
+                }
                 continue;
             }
-            body.extend_from_slice(&tick.to_le_bytes());
-            body.extend_from_slice(&index.to_le_bytes());
-            body.extend_from_slice(&row);
+            emit(&mut held, &mut body, tick, index, hero, &row, near);
             last.insert(index, row);
         }
         for index in present.difference(&seen) {
             if let Some(row) = last.remove(index) {
-                body.extend_from_slice(&tick.to_le_bytes());
-                body.extend_from_slice(&index.to_le_bytes());
-                body.extend_from_slice(&row[..6]);
-                body.extend_from_slice(&GONE.to_le_bytes());
-                body.extend_from_slice(&row[8..]);
+                let hero = classes[u16::from_le_bytes([row[4], row[5]]) as usize] == PAWN;
+                let mut gone = row[..6].to_vec();
+                gone.extend_from_slice(&GONE.to_le_bytes());
+                gone.extend_from_slice(&row[8..]);
+                emit(&mut held, &mut body, tick, *index, hero, &gone, false);
             }
         }
         present = seen;
     })?;
     if let Some(e) = error {
         return Err(e.into());
+    }
+    for (rows, near) in held.values() {
+        if *near {
+            body.extend_from_slice(rows);
+        }
     }
     head["classes"] = classes.into();
     head["topologies"] = topologies.iter()
@@ -450,8 +527,11 @@ fn main() -> ExitCode {
         Some("info") if args.len() == 3 => info(&args[2]),
         Some("events") if args.len() == 3 => events(&args[2]),
         Some("unpack") if args.len() == 3 => unpack(&args[2]),
-        Some("poses") if args.len() == 6 => match (args[3].parse(), args[4].parse()) {
-            (Ok(from), Ok(to)) if from <= to => poses(&args[2], from, to, &args[5]),
+        Some("poses") if args.len() == 6 || args.len() == 9 => match (args[3].parse(), args[4].parse()) {
+            (Ok(from), Ok(to)) if from <= to => {
+                let pick = if args.len() == 9 { Pick::parse(&args[6], &args[7], &args[8]) } else { Ok(Pick::all()) };
+                pick.and_then(|p| poses(&args[2], from, to, &args[5], &p))
+            }
             _ => Err("from/to must be tick numbers, from <= to".into()),
         },
         Some("dump") if args.len() == 6 => match args[3].parse() {
@@ -465,7 +545,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> | events <demo> | unpack <out> | dump <demo> <tick> <class> <field>".into()),
+        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> [heroes npcs radius] | events <demo> | unpack <out> | dump <demo> <tick> <class> <field>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
