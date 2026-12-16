@@ -291,6 +291,7 @@ def _playback_stopped(scene, _depsgraph=None):
 
 def _attach(lk, path, info, game_time=None):
     """The game plays the demo: the timeline drives it from now on, from game_time if given."""
+    from . import rig_path
     replay = Replay(path, info)
     _hold(lk, replay)
     scene = bpy.context.scene
@@ -311,11 +312,32 @@ def _attach(lk, path, info, game_time=None):
         hero = hero_for_model(models.get(p['pawn'], ''))
         item.slug = hero['slug'] if hero else ''
         item.hero = hero['name'] if hero else f'hero {p["hero_id"]}'
+        item.bake = bool(item.slug) and os.path.exists(rig_path(item.slug))
     if game_time is not None:
         scene.frame_current = round(replay.frame(replay.clamp(game_time), rate))
     if not scene.frame_start <= scene.frame_current <= scene.frame_end:
         scene.frame_current = scene.frame_start
     request_seek(scene.frame_current, rate)
+
+
+def list_players(scene, info):
+    """The replay's heroes from the file alone (dlr_demo info), for baking without the game."""
+    from . import heroes, rig_path
+    from .replaybake import model_slugs
+    slugs = model_slugs(heroes())
+    names = {h['slug']: h['name'] for h in heroes()}
+    players = scene.dlr_replay_players
+    players.clear()
+    for p in sorted(info['players'], key=lambda p: (p['team'], p['name'] or '')):
+        if not p.get('pawn') or not p.get('hero_id'):
+            continue
+        item = players.add()
+        item.entity = p['pawn']
+        item.player = p['name'] or ''
+        item.team = p['team']
+        item.slug = slugs.get(p.get('model'), '')
+        item.hero = names.get(item.slug, f'hero {p["hero_id"]}')
+        item.bake = bool(item.slug) and os.path.exists(rig_path(item.slug))
 
 
 def _hold(lk, replay):
@@ -909,6 +931,15 @@ def demo_events(path):
     return json.loads(_run('events', path))
 
 
+def _events_path(context):
+    """The replay playing in the game, else the chosen file once its heroes are listed."""
+    lk = gamerender._link
+    if lk is not None and lk.replay is not None:
+        return lk.replay.path
+    path = bpy.path.abspath(context.scene.dlr_replay_path)
+    return path if context.scene.dlr_replay_players and os.path.isfile(path) else None
+
+
 class DLR_OT_replay_markers(bpy.types.Operator):
     bl_idname = 'dlr.replay_markers'
     bl_label = 'Mark Events'
@@ -916,14 +947,12 @@ class DLR_OT_replay_markers(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        lk = gamerender._link
-        return lk is not None and lk.replay is not None and lk.replay.path is not None
+        return _events_path(context) is not None
 
     def execute(self, context):
         scene = context.scene
-        replay = gamerender._link.replay
         try:
-            events = demo_events(replay.path)
+            events = demo_events(_events_path(context))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             self.report({'ERROR'}, f'Could not read the replay: {error}')
             return {'CANCELLED'}
@@ -953,6 +982,7 @@ class DLR_PG_replay_player(bpy.types.PropertyGroup):
     team: bpy.props.IntProperty()
     hide: bpy.props.BoolProperty(name='Hide', update=lambda self, context: _redraw_game(),
                                  description='Hide this hero in the game (shots and renders)')
+    bake: bpy.props.BoolProperty(name='Bake', default=True, description='Bake this hero')
 
 
 class DLR_PT_game_replay(bpy.types.Panel):

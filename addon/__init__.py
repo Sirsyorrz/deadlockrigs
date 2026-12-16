@@ -13,7 +13,7 @@ import bpy
 from bpy.app.handlers import persistent
 
 from . import (animexport, collision, crop, effects, gameeffects, gamerender, lipsync, logexport, look, modelbrowser,
-               npcs, particles, replay, retarget, riglight, textures, uitext, ziplines)
+               npcs, particles, replay, replaybake, retarget, riglight, textures, uitext, ziplines)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -930,7 +930,7 @@ CLASSES = (DLR_Preferences, DLR_OT_build, DLR_OT_cancel, DLR_OT_open, DLR_OT_app
 
 
 SUBMODULES = (crop, textures, riglight, particles, effects, npcs, ziplines, gamerender, gameeffects, collision, replay,
-              modelbrowser, retarget, lipsync, animexport)
+              replaybake, modelbrowser, retarget, lipsync, animexport)
 
 
 def register():

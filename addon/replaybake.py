@@ -11,12 +11,14 @@ Pose, with Bind from the model's skeleton (the rig's rest is built from it)."""
 import math
 import os
 import tempfile
+import threading
+import time
 
 import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion
 
-from . import gamerender, poserecipe, s2res
+from . import gamerender, poserecipe, s2res, uitext
 
 TICK_RATE = 64
 # gaps in an entity's poses up to this many frames are blended over; longer ones (dead, gone) fold the rig away
@@ -29,15 +31,31 @@ LOC_TOLERANCE = 0.0005
 SCALE_TOLERANCE = 0.001
 HERO_CLASS = 'CCitadelPlayerPawn'
 ALIVE = 0
+# recipes from this long before In are read too: a recipe can read a pose cached by an earlier one, and a held recipe
+# needs the last fresh one
+WARM_TICKS = 192
+NPC_GROUPS = {
+    'troopers': ('CNPC_Trooper',),
+    'bosses': ('CNPC_TrooperBoss', 'CNPC_Boss_Tier2', 'CNPC_Boss_Tier3', 'CNPC_BarrackBoss', 'CNPC_MidBoss'),
+    'neutrals': ('CNPC_TrooperNeutral',),
+}
+UNIT = 0.0254
+LONG_RANGE = 180  # seconds over which the panel warns the bake gets slow
 
 
-def extract(demo, first, last):
-    """(header, records) of the demo's animated entities from tick first to last."""
+def extract(demo, first, last, heroes=None, npcs=None, radius=0.0):
+    """(header, records) of the demo's animated entities from tick first to last. heroes: pawn indices (None: all),
+    npcs: NPC classes (None: all), radius: game units an NPC must come within of a picked hero (0: anywhere)."""
     from .replay import _run
     fd, out = tempfile.mkstemp(suffix='.dlra')
     os.close(fd)
+    pick = []
+    if heroes is not None or npcs is not None or radius:
+        pick = [','.join(str(h) for h in heroes) if heroes is not None else 'all',
+                ','.join(npcs) if npcs is not None else 'all', f'{radius:g}']
+        pick = [p or 'none' for p in pick]
     try:
-        _run('poses', demo, str(int(first)), str(int(last)), out, timeout=900)
+        _run('poses', demo, str(int(first)), str(int(last)), out, *pick, timeout=900)
         return poserecipe.read_poses(out)
     finally:
         os.remove(out)
@@ -119,7 +137,8 @@ def evaluate(track, library, tables, head, frames, wanted):
     last_recipe, pose = None, None
     prev = None  # (tick, q, t, s, origin, rotation, scale, alive)
     f_at = 0
-    tick = int(math.floor(frames[0])) if len(frames) else 0
+    # from the first record on, so cached poses and held recipes before In are there
+    tick = min(int(math.floor(frames[0])), records[0].tick) if len(frames) else 0
     end = int(math.ceil(frames[-1])) if len(frames) else -1
     while tick <= end and f_at < len(frames):
         while r_at + 1 < len(records) and records[r_at + 1].tick <= tick:
@@ -451,3 +470,366 @@ def model_bind(read, model):
 def model_slugs(entries):
     """{model id: slug} for heroes.json entries (the demo names models by MurmurHash64B of their path)."""
     return {s2res.murmur64(h['model'].encode()): h['slug'] for h in entries if h.get('model')}
+
+
+# the job
+
+def _label(track, players):
+    from . import hero_name
+    name = hero_name(track.slug)
+    if track.hero:
+        player = players.get(track.entity)
+        return f'{name} ({player})' if player else name
+    return f'{name} {track.entity}'
+
+
+class BakeJob:
+    """Reads and evaluates the replay on a thread; the main thread puts each finished entity on its rig (step)."""
+
+    def __init__(self, context, demo, first_frame, last_frame, heroes, npcs, radius):
+        from . import game_pak, heroes as hero_list, rig_path, tools_module
+        scene = context.scene
+        self.scene = scene
+        self.fps = scene.render.fps / scene.render.fps_base
+        self.first_frame, self.last_frame = first_frame, last_frame
+        self.frames = [f * TICK_RATE / self.fps for f in range(first_frame, last_frame + 1)]
+        self.demo = demo
+        self.pick = (heroes, npcs, radius / UNIT if radius else 0.0)
+        entries = hero_list()
+        self.models = {h['slug']: h['model'] for h in entries if h.get('model')}
+        self.slugs = model_slugs(entries)
+        self.rigged = {slug for slug in self.models if os.path.exists(rig_path(slug, context))}
+        pak = game_pak(context)
+        mods = tools_module('mods')
+        self.read = lambda path: mods.read(pak, path)
+        self.players = {p.entity: p.player for p in scene.dlr_replay_players}
+        self.ready = []
+        self.lock = threading.Lock()
+        self.status = 'Reading the replay'
+        self.total = 0
+        self.evaluated = 0
+        self.baked = 0
+        self.skipped = []
+        self.error = ''
+        self.cancel = False
+        self.done_reading = False
+        self.root = None
+        self.firsts = {}
+        self.groups = {}
+        self.started = time.time()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            first = max(0, int(math.floor(self.frames[0])) - WARM_TICKS)
+            last = int(math.ceil(self.frames[-1])) + 1
+            head, records = extract(self.demo, first, last, *self.pick)
+            tables = poserecipe.Tables(head['tables'])
+            library = poserecipe.Library(self.read)
+            todo = []
+            for track in tracks(records, self.slugs):
+                if not any(r.topology != poserecipe.GONE and r.tick >= self.frames[0] - 1 for r in track.records):
+                    continue  # left before In
+                if track.slug is None:
+                    continue  # no rig for this model (lane zipline cars, the Sinner's Sacrifice vault)
+                if track.slug not in self.rigged:
+                    self.skipped.append(track.slug)
+                    continue
+                todo.append(track)
+            self.total = len(todo)
+            binds = {}
+            for track in todo:
+                if self.cancel:
+                    return
+                self.status = f'Working out poses ({self.evaluated + 1} of {self.total})'
+                if track.slug not in binds:
+                    binds[track.slug] = model_bind(self.read, self.models[track.slug])
+                bind = binds[track.slug]
+                try:
+                    ev = evaluate(track, library, tables, head, self.frames, list(bind))
+                except poserecipe.RecipeError as error:
+                    self.skipped.append(f'{track.slug} ({error})')
+                    continue
+                finally:
+                    self.evaluated += 1
+                with self.lock:
+                    self.ready.append((ev, bind))
+        except Exception as error:  # the thread's error is shown in the panel, not lost
+            self.error = str(error) or type(error).__name__
+        finally:
+            self.done_reading = True
+
+    @property
+    def busy(self):
+        return not self.done_reading or bool(self.ready)
+
+    def step(self):
+        """Puts the entities read so far on rigs. False when the job is over."""
+        with self.lock:
+            batch, self.ready = self.ready, []
+        for ev, bind in batch:
+            if self.cancel:
+                break
+            self._bake(ev, bind)
+        if self.done_reading and not self.ready:
+            self._finish()
+            return False
+        return True
+
+    def _collection(self):
+        if self.root is None:
+            seconds = (self.first_frame / self.fps, self.last_frame / self.fps)
+            span = '-'.join(f'{int(t // 60)}:{int(t % 60):02d}' for t in seconds)
+            name = os.path.splitext(os.path.basename(self.demo))[0]
+            self.root = bpy.data.collections.new(f'Replay {name} {span}')
+            self.root['dlr_replay_bake'] = self.demo
+            self.scene.collection.children.link(self.root)
+        return self.root
+
+    def _bake(self, ev, bind):
+        from . import hero_name, load_rig, npcs, rig_path
+        track = ev.track
+        root = self._collection()
+        if track.hero or track.slug not in self.firsts:
+            colls = load_rig(rig_path(track.slug), track.slug)
+            if not colls:
+                self.skipped.append(track.slug)
+                return
+            coll = colls[0]
+            if not track.hero:
+                self.firsts[track.slug] = coll
+        else:
+            coll = npcs.copy_rig(self.firsts[track.slug])
+        coll.name = _label(track, self.players)
+        if track.hero:
+            root.children.link(coll)
+        else:
+            group = self.groups.get(track.slug)
+            if group is None:
+                group = self.groups[track.slug] = bpy.data.collections.new(f'{hero_name(track.slug)}s')
+                root.children.link(group)
+            group.children.link(coll)
+        arm = npcs.rig_of(coll)
+        arm.matrix_world = Matrix.Identity(4)
+        arm['dlr_replay_entity'] = track.entity
+        clip_mode(arm)
+        solved = solver_bones(arm, ev.bones)
+        order = [ev.bones.index(n) for n in solved]
+        plan = BakePlan(arm, solved, bind)
+        groups = plan.solve(ev.data[:, order], ev.have)
+        write_action(arm, groups, self.first_frame, f'{coll.name} replay')
+        self.baked += 1
+
+    def _finish(self):
+        from . import register_rig_ui, riglight
+        if self.root is not None:
+            register_rig_ui()
+            riglight.light_rigs(self.scene)
+        self.status = 'Cancelled' if self.cancel else 'Done'
+
+
+_job = [None]
+
+
+def _job_poll():
+    job = _job[0]
+    if job is None:
+        return None
+    try:
+        going = job.step()
+    except Exception as error:
+        job.error = str(error) or type(error).__name__
+        job.done_reading = True
+        going = False
+    for area in bpy.context.screen.areas if bpy.context.screen else ():
+        if area.type == 'VIEW_3D':
+            area.tag_redraw()
+    return 0.2 if going else None
+
+
+def bake_range(scene):
+    """(first, last) frames: the timeline's preview range (In / Out), or None when it is off."""
+    if not scene.use_preview_range:
+        return None
+    return scene.frame_preview_start, scene.frame_preview_end
+
+
+class DLR_OT_replay_read(bpy.types.Operator):
+    bl_idname = 'dlr.replay_read'
+    bl_label = 'Read Replay'
+    bl_description = ('List the replay\'s heroes and make the timeline the match (frame f is f / fps seconds in), '
+                      'without the game')
+
+    def execute(self, context):
+        from . import replay
+        scene = context.scene
+        path = bpy.path.abspath(scene.dlr_replay_path)
+        if not os.path.isfile(path):
+            self.report({'ERROR'}, 'Pick a replay file (.dem) first')
+            return {'CANCELLED'}
+        try:
+            info = replay.demo_info(path)
+        except Exception as error:
+            self.report({'ERROR'}, f'Could not read the replay: {error}')
+            return {'CANCELLED'}
+        replay.list_players(scene, info)
+        rate = scene.render.fps / scene.render.fps_base
+        scene.frame_start = 0
+        scene.frame_end = max(1, int((info['ticks'] - TICK_RATE) * rate / TICK_RATE))
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_bake(bpy.types.Operator):
+    bl_idname = 'dlr.replay_bake'
+    bl_label = 'Bake'
+    bl_description = ('Put the ticked heroes, and the NPCs picked below, on their rigs with what they did between '
+                      'the timeline\'s In and Out (preview range). Reads the replay file: no game needed')
+
+    @classmethod
+    def poll(cls, context):
+        return (_job[0] is None or not _job[0].busy) and bake_range(context.scene) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        path = bpy.path.abspath(scene.dlr_replay_path)
+        if not os.path.isfile(path):
+            self.report({'ERROR'}, 'Pick a replay file (.dem) first')
+            return {'CANCELLED'}
+        if not scene.dlr_replay_players:
+            bpy.ops.dlr.replay_read()
+        first, last = bake_range(scene)
+        heroes = [p.entity for p in scene.dlr_replay_players if p.bake]
+        mode = scene.dlr_bake_npcs
+        classes = []
+        if mode != 'NONE':
+            for group in NPC_GROUPS:
+                if getattr(scene, f'dlr_bake_{group}'):
+                    classes += NPC_GROUPS[group]
+        if not heroes and not classes:
+            self.report({'ERROR'}, 'Tick a hero or pick NPCs')
+            return {'CANCELLED'}
+        radius = scene.dlr_bake_radius if mode == 'NEAR' else 0.0
+        _job[0] = BakeJob(context, path, first, last, heroes, classes, radius)
+        if not bpy.app.timers.is_registered(_job_poll):
+            bpy.app.timers.register(_job_poll, first_interval=0.5)
+        return {'FINISHED'}
+
+
+class DLR_OT_replay_bake_cancel(bpy.types.Operator):
+    bl_idname = 'dlr.replay_bake_cancel'
+    bl_label = 'Cancel'
+    bl_description = 'Stop the bake: what is on rigs already stays'
+
+    def execute(self, context):
+        if _job[0] is not None:
+            _job[0].cancel = True
+        return {'FINISHED'}
+
+
+class DLR_PT_replay_bake(bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Deadlock Rigs'
+    bl_label = 'Bake'
+    bl_parent_id = 'DLR_PT_game_replay'
+
+    def draw(self, context):
+        from . import hero_name
+        col = self.layout.column()
+        scene = context.scene
+        job = _job[0]
+        if job is not None and job.busy:
+            uitext.label(context, col, job.status, icon='TIME')
+            if job.baked:
+                uitext.label(context, col, f'{job.baked} of {job.total} on rigs')
+            col.operator(DLR_OT_replay_bake_cancel.bl_idname, icon='CANCEL')
+            return
+        if not scene.dlr_replay_path:
+            uitext.label(context, col, 'Choose a replay above', icon='INFO')
+            return
+        span = bake_range(scene)
+        if span is None:
+            uitext.label(context, col, 'Set In and Out on the timeline (preview range, Ctrl P) around what to bake',
+                         icon='INFO')
+        else:
+            rate = scene.render.fps / scene.render.fps_base
+            a, b = (f / rate for f in span)
+            text = f'{int(a // 60)}:{a % 60:04.1f} to {int(b // 60)}:{b % 60:04.1f} ({b - a:.1f} s)'
+            uitext.label(context, col, text, icon='PREVIEW_RANGE')
+            if b - a > LONG_RANGE:
+                uitext.label(context, col, 'Long range: about a minute of baking per 30 s', icon='INFO')
+        if not scene.dlr_replay_players:
+            col.operator(DLR_OT_replay_read.bl_idname, icon='FILE_REFRESH')
+        else:
+            box = col.box()
+            for p in scene.dlr_replay_players:
+                row = box.row()
+                name = f'{p.hero} ({p.player})' if p.player else p.hero
+                row.prop(p, 'bake', text='')
+                uitext.label(context, row, name, boxed=1, buttons=1)
+                if p.slug and not os.path.exists(_rig(p.slug, context)):
+                    row.label(text='', icon='ERROR')
+            missing = [p.hero for p in scene.dlr_replay_players
+                       if p.bake and (not p.slug or not os.path.exists(_rig(p.slug, context)))]
+            if missing:
+                uitext.label(context, col, 'No rig yet (build it under Rigs): ' + ', '.join(missing), icon='ERROR')
+            lk = gamerender._link
+            if lk is None or lk.replay is None:
+                col.operator('dlr.replay_markers', icon='MARKER_HLT')
+        col.prop(scene, 'dlr_bake_npcs')
+        if scene.dlr_bake_npcs != 'NONE':
+            sub = col.column(align=True)
+            if scene.dlr_bake_npcs == 'NEAR':
+                sub.prop(scene, 'dlr_bake_radius')
+            for group in NPC_GROUPS:
+                sub.prop(scene, f'dlr_bake_{group}')
+        col.operator(DLR_OT_replay_bake.bl_idname, icon='REC')
+        if job is not None:
+            if job.error:
+                uitext.label(context, col, f'Bake failed: {job.error}', icon='ERROR')
+            elif job.status == 'Done':
+                uitext.label(context, col, f'Baked {job.baked} in {time.time() - job.started:.0f} s',
+                             icon='CHECKMARK')
+            if job.skipped:
+                names = sorted(set(hero_name(s) if ' ' not in s else s for s in job.skipped))
+                uitext.label(context, col, 'Left out (no rig): ' + ', '.join(names), icon='INFO')
+
+
+def _rig(slug, context):
+    from . import rig_path
+    return rig_path(slug, context)
+
+
+CLASSES = (DLR_OT_replay_read, DLR_OT_replay_bake, DLR_OT_replay_bake_cancel, DLR_PT_replay_bake)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    S = bpy.types.Scene
+    S.dlr_bake_npcs = bpy.props.EnumProperty(
+        name='NPCs', default='NEAR',
+        items=[('NONE', 'None', 'Only the ticked heroes'),
+               ('NEAR', 'Near Heroes', 'NPCs that come within the distance below of a ticked hero'),
+               ('ALL', 'All', 'Every NPC of the picked kinds in the match at the time')])
+    S.dlr_bake_radius = bpy.props.FloatProperty(
+        name='Distance', default=30.0, min=1.0, soft_max=200.0, subtype='DISTANCE', unit='LENGTH',
+        description='An NPC is baked when it comes this close to a ticked hero between In and Out')
+    S.dlr_bake_troopers = bpy.props.BoolProperty(name='Troopers', default=True,
+                                                 description='Lane troopers, melee troopers and medics')
+    S.dlr_bake_bosses = bpy.props.BoolProperty(name='Bosses', default=True,
+                                               description='Guardians, Walkers, Patrons, Base Guardians, Mid-boss')
+    S.dlr_bake_neutrals = bpy.props.BoolProperty(name='Neutral Camps', default=False,
+                                                 description='Jungle camp creatures (some only hold their pose)')
+
+
+def unregister():
+    if bpy.app.timers.is_registered(_job_poll):
+        bpy.app.timers.unregister(_job_poll)
+    if _job[0] is not None:
+        _job[0].cancel = True
+    for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_troopers', 'dlr_bake_bosses', 'dlr_bake_neutrals'):
+        delattr(bpy.types.Scene, name)
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)
