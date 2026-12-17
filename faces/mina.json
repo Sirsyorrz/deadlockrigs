@@ -64,7 +64,7 @@
  },
  "hold": "seam",
  "ride": [{"region": "lashes", "on": "lid_margins", "near": 8, "smooth": 8}],
- "tongue": {"tip": -75, "root": -25, "top": -48, "width": 34, "height": 12, "gap": 2, "lift": -27, "reach": 58, "droop": 9, "hold": 0.5,
+ "tongue": {"tip": -79, "root": -25, "top": -48, "width": 34, "height": 12, "gap": 2, "lift": -27, "reach": 54, "droop": 9, "hold": 0.5,
             "follow": ["jawOpen", "mouthClose", "jawForward", "jawLeft", "jawRight", "tongueOut", "tongueOut_jawOpen"]},
  "keys": {
   "jawOpen": [{"turn": "jaw", "about": [0, -12, 9], "axis": [1, 0, 0], "deg": 13}],
