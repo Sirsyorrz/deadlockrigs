@@ -25,7 +25,6 @@ SETTLED_FRAMES = 15
 SETTLED_STEP = 0.5  # seconds between steps once it lies still, to find when the game removes it
 CAMERA_BACK = 260.0  # game units from the body, horizontally
 CAMERA_UP = 160.0
-CAMERA_PITCH = 30.0
 CAMERA_VFOV = 60.0
 FORMAT = 2
 
@@ -103,19 +102,65 @@ def _centre(bones, names=None):
     return bones[built, :3].mean(0) if built.any() else None
 
 
-def _view(target, yaw):
-    """A camera CAMERA_BACK behind and above target (game units) looking along yaw, down on it."""
-    x, y, z = target
-    pos = (x - CAMERA_BACK * math.cos(math.radians(yaw)), y - CAMERA_BACK * math.sin(math.radians(yaw)),
-           z + CAMERA_UP)
-    return gamerender.View(pos, CAMERA_PITCH, yaw, CAMERA_VFOV)
+_SIGHT = {}
+
+
+def sight(scene):
+    """A BVH tree (game units) of the scene's map collision, to keep the capture camera out of walls; None without
+    one. Main thread: reads the mesh."""
+    from mathutils.bvhtree import BVHTree
+    from . import collision
+    obj = collision.collision_object(scene)
+    if obj is None:
+        return None
+    mesh = obj.data
+    key = (mesh.name, len(mesh.vertices), len(mesh.polygons))
+    if key not in _SIGHT:
+        co = np.empty(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get('co', co)
+        to_game = np.array(gamerender.GAME_FROM_BLENDER @ obj.matrix_world)
+        co = co.reshape(-1, 3) @ to_game[:3, :3].T + to_game[:3, 3]
+        loops = np.empty(len(mesh.loops), np.int32)
+        mesh.loops.foreach_get('vertex_index', loops)
+        _SIGHT.clear()
+        _SIGHT[key] = BVHTree.FromPolygons(co.tolist(), loops.reshape(-1, 3).tolist())
+    return _SIGHT[key]
+
+
+# camera spots tried around the body, in turn: (degrees off the hero's facing, share of CAMERA_BACK / CAMERA_UP)
+_SPOTS = [(turn, share) for share in (1.0, 0.6, 0.35) for turn in (0, 180, 90, -90, 45, -45, 135, -135)]
+
+
+def _view(target, yaw, tree=None):
+    """A camera behind and above target (game units) looking down on it, moved around the body until nothing of the
+    map is in between (tree: sight())."""
+    from mathutils import Vector
+    target = Vector(target)
+    best = None
+    for turn, share in _SPOTS:
+        a = math.radians(yaw + turn)
+        pos = target + Vector((-CAMERA_BACK * share * math.cos(a), -CAMERA_BACK * share * math.sin(a),
+                               CAMERA_UP * share))
+        if tree is None:
+            best = pos
+            break
+        ray = pos - target
+        hit = tree.ray_cast(target + ray.normalized() * 8.0, ray.normalized(), ray.length)[0]
+        if hit is None:
+            best = pos
+            break
+        if best is None:
+            best = target + (hit - target) * 0.8  # in front of the wall, if every spot is blocked
+    d = target - best
+    return gamerender.View(tuple(best), math.degrees(math.atan2(-d.z, d.xy.length)),
+                           math.degrees(math.atan2(d.y, d.x)), CAMERA_VFOV)
 
 
 class CaptureJob:
     """Steps the game through each death on a thread. The timeline doesn't drive the replay meanwhile."""
 
-    def __init__(self, lk, demo, todo):
-        self.lk, self.demo, self.todo = lk, demo, list(todo)
+    def __init__(self, lk, demo, todo, tree=None):
+        self.lk, self.demo, self.todo, self.tree = lk, demo, list(todo), tree
         self.done = 0
         self.found = 0
         self.error = ''
@@ -165,7 +210,7 @@ class CaptureJob:
         target = where + (0.0, 0.0, 40.0)
         while t <= start + BEFORE + LONGEST and not self.cancel:
             lk.replay_seek(t)
-            lk.capture_stream(_view(target, yaw))  # a frame drawn with the body on screen after the step
+            lk.capture_stream(_view(target, yaw, self.tree))  # a frame drawn with the body on screen after the step
             if ragdoll is None:
                 got = [(e, poses.entity_bones(e)) for e in sorted(poses.entities(model) - before)]
                 got = [(e, g) for e, g in got if g is not None and _centre(g['bones']) is not None]
