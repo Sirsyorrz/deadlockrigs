@@ -83,8 +83,13 @@ def split_meshes(hero):
     (Infernus'): the faces whose every vertex is mostly weighted to those bones or below them; "mesh" picks the
     mesh by name (as imported or after heroes.json "rename") when several share the material; "near" + "r" keeps only the faces around a point; "cards":
     {"mats": [...], "box": [min, max]} (world m) also takes the whole loose pieces of those materials lying inside the
-    box (Silver's brow and lash cards, which share the hair's material)."""
+    box (Silver's brow and lash cards, which share the hair's material).
+    "copy": true leaves the faces in the source too; "fit": [{"about", "scale", "move", "below"}] (world m) scales
+    the piece about a point and moves it, in order; with "below" only the loose pieces reaching under that z (the
+    lower teeth); "into": mesh joins it onto the end of that mesh (Mina's teeth exist only in her hidden portrait
+    head, head_ui, and are fitted into the game head's smaller mouth)."""
     import bpy
+    from mathutils import Matrix, Vector
     for name, spec in hero.cfg.get('split', {}).items():
         mats = spec if isinstance(spec, list) else spec['mats']
         cands = [o for o in bpy.data.objects if o.type == 'MESH' and any(m and m.name in mats for m in o.data.materials)
@@ -122,5 +127,54 @@ def split_meshes(hero):
         # the piece shows with its mesh's bodygroup choices (rig.py)
         part['split_from'] = src.name
         keep_faces(part, mine)
-        keep_faces(src, lambda f: not mine(f))
+        if not spec_get(spec, 'copy'):
+            keep_faces(src, lambda f: not mine(f))
         print('split', name, 'from', src.name, len(part.data.vertices), 'vertices')
+        for fit in spec_get(spec, 'fit') or []:
+            about = Vector(fit.get('about', (0, 0, 0)))
+            world = (Matrix.Translation(about + Vector(fit.get('move', (0, 0, 0))))
+                     @ Matrix.Diagonal(Vector(fit.get('scale', (1, 1, 1)))).to_4x4() @ Matrix.Translation(-about))
+            m = part.matrix_world.inverted() @ world @ part.matrix_world
+            verts = part.data.vertices
+            if 'below' in fit:
+                z = [(part.matrix_world @ v.co).z for v in verts]
+                pieces = loose_pieces(part.data)
+                move = [i for piece in pieces if min(z[i] for i in piece) < fit['below'] for i in piece]
+            else:
+                move = range(len(verts))
+            for i in move:
+                verts[i].co = m @ verts[i].co
+            part.data.update()
+        if spec_get(spec, 'into'):
+            # dump.py keeps the imported names ("<vmdl>.head"), build.py renames to the part
+            dst = next(o for o in bpy.data.objects if o.type == 'MESH' and o != part and spec['into'] in (
+                o.name, o.name.split('.')[-1], hero.rename.get(o.name.split('.')[-1])))
+            part.hide_set(False)
+            part.hide_viewport = False
+            with bpy.context.temp_override(object=dst, active_object=dst, selected_objects=[dst, part],
+                                           selected_editable_objects=[dst, part]):
+                bpy.ops.object.join()
+            # the slot cleanup on the hidden copy can miss (build.py's alternate parts collection)
+            keep_faces(dst, lambda f: True)
+            print('joined', name, 'into', dst.name, len(dst.data.vertices), 'vertices')
+
+
+def loose_pieces(me):
+    parent = list(range(len(me.vertices)))
+
+    def find(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for e in me.edges:
+        a, b = find(e.vertices[0]), find(e.vertices[1])
+        parent[a] = b
+    pieces = {}
+    for v in range(len(me.vertices)):
+        pieces.setdefault(find(v), []).append(v)
+    return list(pieces.values())
+
+
+def spec_get(spec, key):
+    return spec.get(key) if isinstance(spec, dict) else None

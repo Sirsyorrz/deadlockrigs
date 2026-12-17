@@ -1051,6 +1051,20 @@
   "name": "Mina",
   "codename": "vampirebat",
   "model": "models/heroes_wip/vampirebat/vampirebat.vmdl",
+  "split": {
+   "Teeth": {
+    "mats": [
+     "mina_teeth"
+    ],
+    "mesh": "head_ui",
+    "copy": true,
+    "fit": [
+     {"about": [0, 0.0148, 2.1511], "scale": [0.85, 0.9, 1], "move": [0, 0.01, 0]},
+     {"below": 2.1391, "move": [0, -0.004, 0]}
+    ],
+    "into": "head"
+   }
+  },
   "face": {
    "part": "head",
    "mesh": "head",
