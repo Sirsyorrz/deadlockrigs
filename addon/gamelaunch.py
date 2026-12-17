@@ -20,7 +20,7 @@ import zlib
 # A map other than the Hideout, loaded by command line or console, is a normal match: cheats off (ent_create, so
 # every rig, model and light, is ignored) and no hero (the camera bridge needs the player in the game; the hero is
 # folded away in shots).
-CONSOLE_MAP_SETUP = ('sv_cheats 1', 'jointeam 2', 'selecthero hero_atlas')
+CONSOLE_MAP_SETUP = ('sv_cheats 1', 'changeteam 2', 'selecthero hero_atlas')
 
 APPID = '1422450'
 OVERLAY = 'citadel/dlrigs_bridge'

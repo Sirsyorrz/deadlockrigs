@@ -598,12 +598,13 @@ class BakeJob:
                 bind = binds[track.slug]
                 try:
                     ev = evaluate(track, library, tables, head, self.frames, list(bind))
+                    alive = ev.have.copy()
                     if track.hero and caught:
                         ragdolls.splice(ev, caught, self.frames)
                     if fx is not None and track.entity in fx.wanted:
                         if track.slug not in attachments:
                             attachments[track.slug] = replayfx.model_attachments(self.read, self.models[track.slug])
-                        fx.add(track.entity, ev, attachments[track.slug])
+                        fx.add(track.entity, ev, attachments[track.slug], alive)
                 except poserecipe.RecipeError as error:
                     self.skipped.append(f'{track.slug} ({error})')
                     continue

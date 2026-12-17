@@ -2814,6 +2814,10 @@ class Link:
                 keys['origin'] = '{:.2f} {:.2f} {:.2f}'.format(*origin)
             # a client prop_dynamic of a physics-only model (barrel_03, every Mesh in Game model) never draws
             return self.poses.client_spawn('prop_dynamic_override', keys)
+        if origin is not None:
+            # the game only sends the client entities near the hero: one made far from it (connecting to a bake
+            # away from the base) would wait out the whole spawn wait below and then some
+            time.sleep(self.follow(tuple(origin)))
         before = self.poses.entities(model)
         name = None
         if override:

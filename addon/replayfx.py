@@ -15,7 +15,9 @@ from . import gamelaunch, poserecipe, s2res
 TICK_RATE = 64
 NO_ENTITY = 16383
 LONGEST = 8.0  # seconds a released effect that never ends by itself is kept
-END_CAP = 1.0  # seconds a destroyed effect plays its end cap
+# seconds a destroyed effect is kept after: the game stops its emitters and plays its end cap, which the render engine
+# can't ask for (a client particle takes no inputs), so it ends a little after
+DESTROY_TAIL = 0.25
 SKIP = ('particles/ui/',)
 LENGTHS_VERSION = 1
 # ParticleAttachment_t
@@ -155,6 +157,7 @@ class System:
         self.immediate = raw.get('immediate', False)
         self.released = raw.get('released', False)
         self.modifiers = raw.get('modifiers')
+        self.entity = raw.get('entity') if raw.get('entity') != NO_ENTITY else None
         self.cps = {}  # cp -> [(tick, spec)]
         entity = raw.get('entity')
         for row in raw['cps']:
@@ -198,10 +201,11 @@ class Baked:
     """What effects need of one baked entity: its transform and the bones its effects' attachments sit on, per bake
     frame."""
 
-    def __init__(self, ev, model, wanted):
+    def __init__(self, ev, model, wanted, alive):
         attachments, skeleton = model
         self.entity = ev.entity.copy()
-        self.have = ev.have.copy()
+        self.have = ev.have.copy()  # its ragdoll's frames too
+        self.alive = alive
         lower = {b.lower(): i for i, b in enumerate(ev.bones)}
         self.attach = {}
         for index in wanted:
@@ -246,9 +250,9 @@ class Effects:
                         self.wanted.setdefault(spec[1], set()).add(spec[3])
         self.baked = {}
 
-    def add(self, entity, ev, attachments):
+    def add(self, entity, ev, attachments, alive):
         if entity in self.wanted:
-            self.baked[entity] = Baked(ev, attachments, self.wanted[entity])
+            self.baked[entity] = Baked(ev, attachments, self.wanted[entity], alive)
 
     def _at(self, tick):
         return int(np.clip(np.searchsorted(self.frames, tick), 0, len(self.frames) - 1))
@@ -292,18 +296,32 @@ class Effects:
             owner = s.owner()
             if owner is not None and owner not in self.baked:
                 continue  # an entity that wasn't baked (a hero left unticked, an NPC out of range)
-            if s.end is not None:
-                stop = s.end + (0 if s.immediate else END_CAP * TICK_RATE)
-                if s.released:
-                    length = lengths.get(s.path)
-                    stop = s.tick + (length if length is not None else LONGEST) * TICK_RATE
+            length = lengths.get(s.path)
+            ends = s.tick + length * TICK_RATE if length is not None else math.inf
+            if s.end is None:
+                if (length is None and s.tick < self.frames[0] - LONGEST * TICK_RATE and s.entity is not None
+                        and s.entity not in self.baked):
+                    continue  # endless, on something long gone whose removal the demo doesn't say
+                stop = min(self.frames[-1] + 1, ends)
+            elif s.released:
+                stop = min(ends, s.tick + LONGEST * TICK_RATE)
+            elif s.immediate:
+                stop = s.end
             else:
-                stop = self.frames[-1] + 1  # still going at Out
+                stop = min(ends, s.end + DESTROY_TAIL * TICK_RATE)
             if stop < self.frames[0] or s.tick > self.frames[-1] or 0 not in s.cps:
                 continue
             k0, k1 = self._at(max(s.tick, self.frames[0])), min(self._at(stop), last_k)
             if self.frames[k1] > stop and k1 > k0:
                 k1 -= 1
+            first = s.cps[0][0][1]
+            if first[0] == 'ent' and first[2] in FOLLOWS and first[1] in self.baked:
+                # what follows a hero or NPC goes with it when it dies (a regen glow, a debuff)
+                alive = self.baked[first[1]].alive
+                if alive[k0]:
+                    dead = np.nonzero(~alive[k0:k1 + 1])[0]
+                    if len(dead):
+                        k1 = k0 + int(dead[0]) - 1
             points = {}
             for cp, rows in s.cps.items():
                 samples = []

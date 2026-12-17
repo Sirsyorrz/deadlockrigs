@@ -236,6 +236,31 @@ fn effects(path: &str, from: i32, to: i32) -> Res<()> {
                     "modifiers": entity(c.entity_handle_for_modifiers), "endcap": c.endcap_time, "cps": [],
                 }));
             }
+            Some(P::GameParticleManagerEventDestroyInvolving) | Some(P::GameParticleManagerEventDestroyNamed) => {
+                // every system on an entity (of one effect, for Named): ones a buff or a death takes away
+                let (target, hash, immediate) = if let Some(d) = m.destroy_particle_involving {
+                    (entity(d.entity_handle), None, d.destroy_immediately.unwrap_or(false))
+                } else if let Some(d) = m.destroy_particle_named {
+                    (entity(d.entity_handle), d.particle_name_index.map(|h| h.to_string()),
+                     d.destroy_immediately.unwrap_or(false))
+                } else {
+                    continue;
+                };
+                let Some(target) = target else { continue };
+                let gone: Vec<u32> = live.iter().filter(|(_, sys)| {
+                    hash.as_ref().is_none_or(|h| sys["hash"].as_str() == Some(h.as_str()))
+                        && (sys["entity"].as_u64() == Some(target as u64)
+                            || sys["cps"].as_array().unwrap().iter()
+                                .any(|r| r[1] == "ent" && r[3].as_u64() == Some(target as u64)))
+                }).map(|(&i, _)| i).collect();
+                for i in gone {
+                    let mut sys = live.remove(&i).unwrap();
+                    sys["end"] = json!(tick);
+                    sys["immediate"] = json!(immediate);
+                    sys["released"] = json!(false);
+                    finish(sys, &mut out);
+                }
+            }
             Some(P::GameParticleManagerEventDestroy) | Some(P::GameParticleManagerEventRelease) => {
                 let immediate = m.destroy_particle.and_then(|d| d.destroy_immediately).unwrap_or(false);
                 if let Some(mut sys) = live.remove(&index) {
