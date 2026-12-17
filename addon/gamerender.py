@@ -180,6 +180,7 @@ SETPOS_NUDGE = 2.0  # a paused game ticks for a puppet's ent_setpos for this lon
 PROP_SETTLE = 0.15
 # A freshly spawned model (a re-exported Mesh in Game) is drawn ~1 s after its entity exists (model load).
 PROP_DRAW_IN = 1.0
+ORPHAN_WAIT = 120.0  # seconds a timed-out client create is watched for, to remove it once the game makes it
 TOGGLE_SETTLE = 0.25  # an ent_fire TurnOff/TurnOn before a capture: seconds the running game gets to apply it
 # A render-hidden entity also goes this far down (game units) for the capture: TurnOff stops its particles emitting,
 # but live ones fade over their lifetime, and those riding its attachments go with it.
@@ -621,6 +622,9 @@ class PoseChannel:
         self.lock = threading.Lock()
         # the bridge runs each request number once, and remembers the last few from earlier Blenders too
         self.client_request = random.getrandbits(32)
+        # creates that timed out: the bridge still makes them, and nobody knows the index to remove them by
+        self.orphans = []  # [(packet, give up at)]
+        self.reaping = False
 
     def _exchange(self, packet):
         with self.lock:
@@ -677,6 +681,8 @@ class PoseChannel:
         return {'tickcount': tickcount, 'curtime': curtime, 'pawns': pawns}
 
     def _client(self, op, entity=0, classname='', body=b'', wait=True, timeout=15.0, message=False):
+        if self.orphans and not self.reaping:
+            self._reap_orphans()
         self.client_request = (self.client_request + 1) & 0xffffffff
         request = self.client_request
         packet = _CLIENT_HEAD.pack(b'DLRK', request, op, entity, classname.encode()[:63]) + body[:2048]
@@ -695,8 +701,30 @@ class PoseChannel:
             if f is not None and not f[3] and f[2] != 1:
                 raise ConnectionError('this bridge cannot make client entities (game update?)')
             if time.time() > end:
+                if op == 1:
+                    self.orphans.append((packet, time.time() + ORPHAN_WAIT))
                 raise TimeoutError(f'the game did not make the {classname or "change"}')
             time.sleep(0.01)
+
+    def _reap_orphans(self):
+        """Remove the entities of timed-out creates once the game has made them (an effect left in the game
+        draws until the map reloads). The same request number asks the bridge for that job's state."""
+        self.reaping = True
+        try:
+            for orphan in list(self.orphans):
+                packet, until = orphan
+                try:
+                    f = _CLIENT_REPLY.unpack_from(self._exchange(packet))
+                except (OSError, struct.error):
+                    f = None
+                if f is not None and f[2] == 2:
+                    self.orphans.remove(orphan)
+                    if f[4] >= 0:
+                        self.client_remove(f[4])
+                elif time.time() > until:
+                    self.orphans.remove(orphan)
+        finally:
+            self.reaping = False
 
     def client_spawn(self, classname, keys):
         """Create a client-only entity (a demo has no server for ent_create) from string keyvalues, loading what it
@@ -6196,7 +6224,9 @@ def _poll_frames_once():
     baked = matbake.pump()
     if lk and baked:
         lk.mesh_changed(materials=baked)
-    if lk:
+    # an F12 syncs from its own thread: a viewport sync meanwhile fired the same effect twice, one never removed
+    rendering = lk is not None and (lk.render_shown is not None or bpy.app.is_job_running('RENDER'))
+    if lk and not rendering:
         lk.tick_settle()
         if lk.meshes_settled():
             # Nothing else may update the view once the edit stops.
