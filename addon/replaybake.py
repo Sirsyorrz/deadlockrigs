@@ -37,11 +37,19 @@ ALIVE = 0
 # recipes from this long before In are read too: a recipe can read a pose cached by an earlier one, and a held recipe
 # needs the last fresh one
 WARM_TICKS = 192
+# the panel's NPC kinds: scene property dlr_bake_<key> -> (label, description, default, classes)
 NPC_GROUPS = {
-    'troopers': ('CNPC_Trooper',),
-    'bosses': ('CNPC_TrooperBoss', 'CNPC_Boss_Tier2', 'CNPC_Boss_Tier3', 'CNPC_BarrackBoss', 'CNPC_MidBoss'),
-    'neutrals': ('CNPC_TrooperNeutral',),
+    'troopers': ('Troopers', 'Lane troopers, melee troopers and medics', True, ('CNPC_Trooper',)),
+    'guardians': ('Guardians', 'The first objective in each lane', True, ('CNPC_TrooperBoss',)),
+    'walkers': ('Walkers', 'The second objective in each lane', True, ('CNPC_Boss_Tier2',)),
+    'base_guardians': ('Base Guardians', 'The pairs at each base entrance', True, ('CNPC_BarrackBoss',)),
+    'patrons': ('Patrons', 'The Archmother and the Hidden King', True, ('CNPC_Boss_Tier3',)),
+    'midboss': ('Mid-boss', 'In its pit under the middle of the map', True, ('CNPC_MidBoss',)),
+    'neutrals': ('Neutral Camps', 'Jungle camp creatures (some only hold their pose)', False,
+                 ('CNPC_TrooperNeutral',)),
 }
+# one of each in a match (per team): baked without the kind's collection and the entity number
+SINGLE = {'CNPC_Boss_Tier3', 'CNPC_MidBoss'}
 UNIT = 0.0254
 LONG_RANGE = 180  # seconds over which the panel warns the bake gets slow
 
@@ -540,7 +548,7 @@ def _label(track, players):
     if track.hero:
         player = players.get(track.entity)
         return f'{name} ({player})' if player else name
-    return f'{name} {track.entity}'
+    return name if track.cls in SINGLE else f'{name} {track.entity}'
 
 
 class BakeJob:
@@ -698,7 +706,7 @@ class BakeJob:
         else:
             coll = npcs.copy_rig(self.firsts[track.slug])
         coll.name = _label(track, self.players)
-        if track.hero:
+        if track.hero or track.cls in SINGLE:
             root.children.link(coll)
         else:
             group = self.groups.get(track.slug)
@@ -858,7 +866,7 @@ class DLR_OT_replay_bake(bpy.types.Operator):
         if mode != 'NONE':
             for group in NPC_GROUPS:
                 if getattr(scene, f'dlr_bake_{group}'):
-                    classes += NPC_GROUPS[group]
+                    classes += NPC_GROUPS[group][3]
         if not heroes and not classes:
             self.report({'ERROR'}, 'Tick a hero or pick NPCs')
             return {'CANCELLED'}
@@ -1063,12 +1071,8 @@ def register():
     S.dlr_bake_radius = bpy.props.FloatProperty(
         name='Distance', default=30.0, min=1.0, soft_max=200.0, subtype='DISTANCE', unit='LENGTH',
         description='An NPC is baked when it comes this close to a ticked hero between In and Out')
-    S.dlr_bake_troopers = bpy.props.BoolProperty(name='Troopers', default=True,
-                                                 description='Lane troopers, melee troopers and medics')
-    S.dlr_bake_bosses = bpy.props.BoolProperty(name='Bosses', default=True,
-                                               description='Guardians, Walkers, Patrons, Base Guardians, Mid-boss')
-    S.dlr_bake_neutrals = bpy.props.BoolProperty(name='Neutral Camps', default=False,
-                                                 description='Jungle camp creatures (some only hold their pose)')
+    for key, (label, description, default, _classes) in NPC_GROUPS.items():
+        setattr(S, f'dlr_bake_{key}', bpy.props.BoolProperty(name=label, default=default, description=description))
     S.dlr_bake_effects = bpy.props.BoolProperty(
         name='Effects', default=True,
         description='The particle effects the replay records (gunfire, abilities, deaths) on the baked heroes and '
@@ -1084,8 +1088,7 @@ def unregister():
         bpy.app.timers.unregister(_capture_poll)
     if _capture[0] is not None:
         _capture[0].cancel = True
-    for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_troopers', 'dlr_bake_bosses', 'dlr_bake_neutrals',
-                 'dlr_bake_effects'):
+    for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_effects', *(f'dlr_bake_{k}' for k in NPC_GROUPS)):
         delattr(bpy.types.Scene, name)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
