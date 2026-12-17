@@ -105,12 +105,19 @@ def tracks(records, slugs):
     return list(out.values())
 
 
-def _entity_quaternion(angles):
+# Drawn at their networked yaw, not half a circle off: the Mid-boss (networked 0 like its camp's spawn angle, the
+# others are their spawn angle + 180; 155078479 against game frames, game 6913).
+DRAWN_AT_NETWORKED_YAW = {'CNPC_MidBoss'}
+
+
+def _entity_quaternion(angles, turned=True):
     """The drawn rotation of an entity's model from its networked QAngle (pitch, yaw, roll, degrees): Rz(yaw)
     Ry(pitch) Rx(roll) turned half a circle. The networked yaw is 180 deg off what the game draws (heroes: eye yaw
-    + 180 on every tick, troopers walk toward yaw + 180; 155078479, game 6913), checked against game frames."""
+    + 180 on every tick, troopers walk toward yaw + 180, Patrons, Walkers, Base Guardians; 155078479, game 6913),
+    checked against game frames. turned False: as networked (DRAWN_AT_NETWORKED_YAW)."""
     p, y, r = (math.radians(a) for a in angles)
-    y += math.pi
+    if turned:
+        y += math.pi
     qz = np.array([0, 0, math.sin(y / 2), math.cos(y / 2)])
     qy = np.array([0, math.sin(p / 2), 0, math.cos(p / 2)])
     qx = np.array([math.sin(r / 2), 0, 0, math.cos(r / 2)])
@@ -142,6 +149,7 @@ def evaluate(track, library, tables, head, frames, wanted):
     records = track.records
     r_at = 0
     last_recipe, pose = None, None
+    turned = track.cls not in DRAWN_AT_NETWORKED_YAW
     prev = None  # (tick, q, t, s, origin, rotation, scale, alive)
     f_at = 0
     # from the first record on, so cached poses and held recipes before In are there
@@ -168,7 +176,7 @@ def evaluate(track, library, tables, head, frames, wanted):
                 # a recipe sampling no clip is the graph at rest: the game hides the hero then (Mo & Krill
                 # burrowed: reference pose, 3 m under the street)
                 shown = any(n == 'CNmSampleTask' for n, _ in topologies[r.topology])
-                state = (tick, q[idx], t[idx], s[idx], np.array(r.origin, float), _entity_quaternion(r.angles),
+                state = (tick, q[idx], t[idx], s[idx], np.array(r.origin, float), _entity_quaternion(r.angles, turned),
                          r.scale, (r.life == ALIVE or not track.hero) and shown)
         while f_at < len(frames) and frames[f_at] <= tick:
             f = frames[f_at]
@@ -184,6 +192,15 @@ def evaluate(track, library, tables, head, frames, wanted):
         prev = state
         tick += 1
     return Evaluated(track, names, data, entity, have)
+
+
+def _there_from(track, tick):
+    """The track's entity is there at or after the tick. dlr_demo only writes a record when the entity changed, so
+    one standing still (a barrack guardian, an idle Walker) has its last record before In."""
+    before = [r for r in track.records if r.tick <= tick]
+    if before and before[-1].topology != poserecipe.GONE:
+        return True
+    return any(r.topology != poserecipe.GONE and r.tick > tick for r in track.records)
 
 
 def _lerp_state(a, b, w):
@@ -513,6 +530,10 @@ def model_slugs(entries):
 
 # the job
 
+def _plural(name):
+    return name + ('es' if name.endswith(('s', 'x', 'sh', 'ch')) else 's')
+
+
 def _label(track, players):
     from . import hero_name
     name = hero_name(track.slug)
@@ -574,7 +595,7 @@ class BakeJob:
             library = poserecipe.Library(self.read)
             todo = []
             for track in tracks(records, self.slugs):
-                if not any(r.topology != poserecipe.GONE and r.tick >= self.frames[0] - 1 for r in track.records):
+                if not _there_from(track, self.frames[0]):
                     continue  # left before In
                 if track.slug is None:
                     continue  # no rig for this model (lane zipline cars, the Sinner's Sacrifice vault)
@@ -682,7 +703,7 @@ class BakeJob:
         else:
             group = self.groups.get(track.slug)
             if group is None:
-                group = self.groups[track.slug] = bpy.data.collections.new(f'{hero_name(track.slug)}s')
+                group = self.groups[track.slug] = bpy.data.collections.new(_plural(hero_name(track.slug)))
                 root.children.link(group)
             group.children.link(coll)
         arm = npcs.rig_of(coll)
