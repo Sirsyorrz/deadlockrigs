@@ -306,6 +306,50 @@ fn effects(path: &str, from: i32, to: i32) -> Res<()> {
     Ok(())
 }
 
+const FIRE_BULLETS: u32 = 450;
+const BULLET_IMPACT: u32 = 461;
+const BULLET_HIT: u32 = 323;
+
+// Shots fired in [from, to] (GE_FireBullets: eye origin, angles, shooter, shot id, range/speed overrides, tracer
+// override hashes) and what they hit (BulletHit: shot id, entity; GE_BulletImpact: where).
+fn bullets(path: &str, from: i32, to: i32) -> Res<()> {
+    use boon_proto::proto::{CCitadelUserMessageBulletHit, CMsgBulletImpact, CMsgFireBullets};
+    let parser = boon::Parser::from_file(Path::new(path))?;
+    let wanted: HashSet<u32> = [FIRE_BULLETS, BULLET_IMPACT, BULLET_HIT].into_iter().collect();
+    let (mut shots, mut hits, mut impacts) = (Vec::new(), Vec::new(), Vec::new());
+    for e in parser.events_filtered(Some(to), &wanted)? {
+        if e.tick < from {
+            continue;
+        }
+        match e.msg_type {
+            FIRE_BULLETS => {
+                let m = CMsgFireBullets::decode(&e.payload[..])?;
+                let angles = m.angles.as_ref().map(|a| [a.x.unwrap_or(0.0), a.y.unwrap_or(0.0), a.z.unwrap_or(0.0)]);
+                let tracers: Vec<String> = m.tracer_replacement.iter().chain(m.tracer_additional.iter())
+                    .filter_map(|t| t.tracer_resource_id.map(|h| h.to_string())).collect();
+                shots.push(json!({
+                    "tick": e.tick, "origin": vector(&m.origin), "angles": angles,
+                    "shooter": m.shooter_entity.map(|h| h & 0x3fff), "ability": m.ability.map(|h| h & 0x3fff),
+                    "shot": m.shot_id, "speed": m.bullet_speed_override, "range": m.max_range,
+                    "target": vector(&m.target_pos), "tracers": tracers, "count": m.bullets_override,
+                    "gun": m.fired_from_gun, "muzzle": m.muzzle_number, "weapon": m.weapon_info_id,
+                }));
+            }
+            BULLET_HIT => {
+                let m = CCitadelUserMessageBulletHit::decode(&e.payload[..])?;
+                hits.push(json!({"tick": e.tick, "shot": m.shotid, "pellet": m.pellet,
+                                 "entity": m.hit_entindex.map(|h| h & 0x3fff)}));
+            }
+            _ => {
+                let m = CMsgBulletImpact::decode(&e.payload[..])?;
+                impacts.push(json!({"tick": e.tick, "start": vector(&m.trace_start), "at": vector(&m.impact_origin)}));
+            }
+        }
+    }
+    println!("{}", json!({"shots": shots, "hits": hits, "impacts": impacts}));
+    Ok(())
+}
+
 fn unpack(out: &str) -> Res<()> {
     let mut file = BufWriter::new(File::create(out)?);
     zstd::stream::copy_decode(std::io::stdin().lock(), &mut file)?;
@@ -641,6 +685,10 @@ fn main() -> ExitCode {
         Some("info") if args.len() == 3 => info(&args[2]),
         Some("events") if args.len() == 3 => events(&args[2]),
         Some("unpack") if args.len() == 3 => unpack(&args[2]),
+        Some("bullets") if args.len() == 5 => match (args[3].parse(), args[4].parse()) {
+            (Ok(from), Ok(to)) => bullets(&args[2], from, to),
+            _ => Err("from/to must be tick numbers".into()),
+        },
         Some("effects") if args.len() == 5 => match (args[3].parse(), args[4].parse()) {
             (Ok(from), Ok(to)) => effects(&args[2], from, to),
             _ => Err("from/to must be tick numbers".into()),
@@ -663,7 +711,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> [heroes npcs radius] | events <demo> | unpack <out> | effects <demo> <from> <to> | dump <demo> <tick> <class> <field>".into()),
+        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> [heroes npcs radius] | events <demo> | unpack <out> | effects <demo> <from> <to> | bullets <demo> <from> <to> | dump <demo> <tick> <class> <field>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

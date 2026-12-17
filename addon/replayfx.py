@@ -47,6 +47,54 @@ def read(demo, first_tick, last_tick):
     return json.loads(_run('effects', demo, str(int(first_tick)), str(int(last_tick))))
 
 
+def read_bullets(demo, first_tick, last_tick):
+    from .replay import _run
+    return json.loads(_run('bullets', demo, str(int(first_tick)), str(int(last_tick))))
+
+
+NO_TRACER = 'particles/weapon_fx/empty_tracer.vpcf'
+TROOPER_WEAPON = 'trooper_normal'
+HIT_RADIUS = 20.0  # game units around a body's middle a shot stops at
+BODY_MIDDLE = 40.0
+
+
+def weapon_tracers(read_file, codenames):
+    """{slug or 'trooper': (bullet travel tracer vpcf, bullet speed)} from the game's vdata: a hero's primary
+    weapon, the lane troopers' gun."""
+    def data(path):
+        raw = read_file(path)
+        return s2res.read_resource(raw).kv3('DATA').root.py() if raw else {}
+    heroes, abilities, npcs = (data(f'scripts/{n}.vdata_c') for n in ('heroes', 'abilities', 'npc_units'))
+
+    def tracer(entry):
+        info = ((entry or {}).get('m_mapWeaponInfos') or {}).get('primary') or {}
+        path = info.get('m_szBulletTravelTracerParticle')
+        return (path, float(info.get('m_flBulletSpeed') or 25000.0)) if path and path != NO_TRACER else None
+    out = {}
+    for slug, codename in codenames.items():
+        weapon = ((heroes.get(f'hero_{codename}') or {}).get('m_mapBoundAbilities') or {}).get('ESlot_Weapon_Primary')
+        found = tracer(abilities.get(weapon)) if weapon else None
+        if found:
+            out[slug] = found
+    found = tracer(npcs.get(TROOPER_WEAPON))
+    if found:
+        out['trooper'] = found
+    return out
+
+
+def _direction(pitch, yaw):
+    p, y = math.radians(pitch), math.radians(yaw)
+    return np.array([math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)])
+
+
+def _facing(forward):
+    """A rotation matrix whose x axis is forward (z kept up as far as it goes)."""
+    up = np.array([0.0, 0.0, 1.0]) if abs(forward[2]) < 0.99 else np.array([1.0, 0.0, 0.0])
+    left = np.cross(up, forward)
+    left /= np.linalg.norm(left)
+    return np.column_stack([forward, left, np.cross(forward, left)])
+
+
 def model_attachments(read_file, model):
     """({network attachment index (1-based, the vmdl's m_attachments order): (bone, offset, rotation xyzw)},
     {bone: (parent bone or None, bind row in model space)})."""
@@ -201,8 +249,9 @@ class Baked:
     """What effects need of one baked entity: its transform and the bones its effects' attachments sit on, per bake
     frame."""
 
-    def __init__(self, ev, model, wanted, alive):
+    def __init__(self, ev, model, wanted, alive, weapon=None):
         attachments, skeleton = model
+        self.weapon = weapon  # the tracers' key (weapon_tracers): its slug, 'trooper', or None
         self.entity = ev.entity.copy()
         self.have = ev.have.copy()  # its ragdoll's frames too
         self.alive = alive
@@ -227,10 +276,12 @@ class Baked:
 class Effects:
     """Reads the demo's effects for a bake (on its thread) and places them as entities are evaluated."""
 
-    def __init__(self, demo, pak, frames, near):
+    def __init__(self, demo, pak, frames, near, tracers=None, tree=None):
         self.frames = np.asarray(frames, float)  # demo ticks of the bake's frames
+        self.tracers = tracers or {}
+        self.tree = tree  # map collision (ragdolls.sight), shots stop at its walls
         self.near = near  # game units from a baked entity a placed effect may be, 0: anywhere
-        names = effect_names(pak)
+        names = self._names = effect_names(pak)
         first, last = int(math.floor(self.frames[0])), int(math.ceil(self.frames[-1]))
         self.systems = []
         self.unknown = 0
@@ -242,7 +293,10 @@ class Effects:
             if path.startswith(SKIP):
                 continue
             self.systems.append(System(raw, path))
+        self.shots = read_bullets(demo, first, last)['shots'] if self.tracers else []
         self.wanted = {}  # entity -> attachment indices
+        for shot in self.shots:
+            self.wanted.setdefault(shot['shooter'], set())
         for s in self.systems:
             for rows in s.cps.values():
                 for _t, spec in rows:
@@ -250,9 +304,9 @@ class Effects:
                         self.wanted.setdefault(spec[1], set()).add(spec[3])
         self.baked = {}
 
-    def add(self, entity, ev, attachments, alive):
+    def add(self, entity, ev, attachments, alive, weapon=None):
         if entity in self.wanted:
-            self.baked[entity] = Baked(ev, attachments, self.wanted[entity], alive)
+            self.baked[entity] = Baked(ev, attachments, self.wanted[entity], alive, weapon)
 
     def _at(self, tick):
         return int(np.clip(np.searchsorted(self.frames, tick), 0, len(self.frames) - 1))
@@ -283,6 +337,9 @@ class Effects:
         if offset is not None:
             position = position + poserecipe.qrot(row[4:], np.array(offset, float))
         return position, row[4:].copy()
+
+    def name_of(self, effect_hash):
+        return self._names.get(effect_hash)
 
     def _origin(self, k):
         """Origins of the baked entities alive at bake frame k."""
@@ -352,4 +409,76 @@ class Effects:
                         'lead': lead, 'fps': float(fps),
                         'frames': [float(first_frame + k) for k in range(k0, k1 + 1)],
                         'points': rows_out, 'values': {}, 'tick': s.tick})
+        out += self._tracers(first_frame, fps)
+        return out
+
+    def _muzzles(self):
+        """{(shooter, tick): game world position} of the muzzle flashes, where tracers leave the gun."""
+        out = {}
+        for s in self.systems:
+            if 'muzzle' not in s.path or s.owner() not in self.baked:
+                continue
+            rows = s.cps.get(0) or []
+            got = self._point(rows[0][1], rows[0][0], self._at(s.tick)) if rows else None
+            if got is not None:
+                out[(s.owner(), s.tick)] = got[0]
+        return out
+
+    def _stop(self, eye, forward, length, k, shooter):
+        """How far along the shot it hits a baked body or the map, else length."""
+        for entity, b in self.baked.items():
+            if entity == shooter or not b.alive[k]:
+                continue
+            middle = b.entity[k, :3] + (0.0, 0.0, BODY_MIDDLE)
+            along = float(np.dot(middle - eye, forward))
+            if 0.0 < along < length and np.linalg.norm(eye + forward * along - middle) < HIT_RADIUS * 2:
+                length = along
+        if self.tree is not None:
+            from mathutils import Vector
+            hit = self.tree.ray_cast(Vector(eye), Vector(forward), length)
+            if hit[0] is not None:
+                length = hit[3]
+        return length
+
+    def _tracers(self, first_frame, fps):
+        """Each shot's bullet travel tracer: control point 0 flies from the muzzle to where the shot stops at the
+        weapon's bullet speed (the game moves it so; the trail is the effect's own)."""
+        out = []
+        muzzles = self._muzzles() if self.shots else {}
+        for shot in self.shots:
+            b = self.baked.get(shot['shooter'])
+            known = self.tracers.get(b.weapon) if b is not None and b.weapon else None
+            if known is None or shot['origin'] is None or shot['angles'] is None:
+                continue
+            path, speed = known
+            if shot['tracers']:
+                path = self.name_of(int(shot['tracers'][0])) or path
+            tick = shot['tick']
+            if tick < self.frames[0] or tick > self.frames[-1]:
+                continue
+            k0 = self._at(tick)
+            eye = np.array(shot['origin'], float)
+            forward = _direction(*shot['angles'][:2])
+            end = eye + forward * self._stop(eye, forward, float(shot['range'] or 7000.0), k0, shot['shooter'])
+            start = next((muzzles[(shot['shooter'], t)] for t in range(tick - 2, tick + 3)
+                          if (shot['shooter'], t) in muzzles), eye)
+            way = end - start
+            distance = float(np.linalg.norm(way))
+            if distance < 1.0:
+                continue
+            heading = way / distance
+            turn = _facing(heading).ravel()
+            flight = distance / speed * TICK_RATE  # ticks
+            stop = tick + flight + DESTROY_TAIL * TICK_RATE
+            rows, ks = [], []
+            for k in range(k0, len(self.frames)):
+                if self.frames[k] > stop and ks:
+                    break
+                gone = min(distance, max(0.0, self.frames[k] - tick) / TICK_RATE * speed)
+                rows += [*(start + heading * gone), *turn]
+                ks.append(k)
+            out.append({'path': path, 'first': float(first_frame + ks[0]), 'last': float(first_frame + ks[-1]),
+                        'lead': max(0.0, (self.frames[ks[0]] - tick) / TICK_RATE), 'fps': float(fps),
+                        'frames': [float(first_frame + k) for k in ks], 'points': {'0': rows}, 'values': {},
+                        'tick': tick})
         return out

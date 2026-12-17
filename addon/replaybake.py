@@ -391,7 +391,8 @@ class BakePlan:
                 self.source[j] = at[parent]
             else:
                 self.rest_inv[j] = np.linalg.inv(np.array(b.parent.matrix_local))
-        self.root = next((j for j, n in enumerate(solved) if bones[n].parent is None), None)
+        # every top bone: some rigs have the pelvis beside root_motion, not under it (Haze)
+        self.tops = [j for j, n in enumerate(solved) if bones[n].parent is None]
         self.modes = [arm.pose.bones[n].rotation_mode for n in solved]
 
     def solve(self, data, have):
@@ -419,10 +420,10 @@ class BakePlan:
         flips = np.sum(rot[1:] * rot[:-1], -1) < 0
         sign = np.concatenate([np.ones((1, rot.shape[1])), np.where(np.cumsum(flips, 0) % 2, -1.0, 1.0)])
         rot *= sign[..., None]
-        if self.root is not None and hidden.any():
+        if self.tops and hidden.any():
             # dead or gone: the whole rig folds away (a puppet of it is a speck in the game too). Not 0: Preserve
             # Volume skinning turns a zero-scale bone into a blob (Victor's head)
-            scale[hidden, self.root] = FOLD_SCALE
+            scale[np.ix_(hidden, self.tops)] = FOLD_SCALE
         groups = []
         for j, (n, mode) in enumerate(zip(solved, self.modes)):
             if mode == 'QUATERNION':
@@ -535,6 +536,8 @@ class BakeJob:
         self.pick = (heroes, npcs, radius / UNIT if radius else 0.0)
         entries = hero_list()
         self.models = {h['slug']: h['model'] for h in entries if h.get('model')}
+        self.codenames = {h['slug']: h['codename'] for h in entries if h.get('codename')}
+        self.tree = ragdolls.sight(scene) if scene.dlr_bake_effects else None
         self.slugs = model_slugs(entries)
         self.rigged = {slug for slug in self.models if os.path.exists(rig_path(slug, context))}
         pak = game_pak(context)
@@ -584,7 +587,8 @@ class BakeJob:
             fx = None
             if self.lengths is not None:
                 try:
-                    fx = replayfx.Effects(self.demo, self.pak, self.frames, self.pick[2] or DEFAULT_NEAR / UNIT)
+                    fx = replayfx.Effects(self.demo, self.pak, self.frames, self.pick[2] or DEFAULT_NEAR / UNIT,
+                                          replayfx.weapon_tracers(self.read, self.codenames), self.tree)
                 except Exception as error:  # the bake goes on without effects; the panel says why
                     self.effects_error = str(error) or type(error).__name__
             attachments = {}
@@ -604,7 +608,7 @@ class BakeJob:
                     if fx is not None and track.entity in fx.wanted:
                         if track.slug not in attachments:
                             attachments[track.slug] = replayfx.model_attachments(self.read, self.models[track.slug])
-                        fx.add(track.entity, ev, attachments[track.slug], alive)
+                        fx.add(track.entity, ev, attachments[track.slug], alive, _weapon(track))
                 except poserecipe.RecipeError as error:
                     self.skipped.append(f'{track.slug} ({error})')
                     continue
@@ -702,6 +706,13 @@ class BakeJob:
             riglight.light_rigs(self.scene)
         self.status = 'Cancelled' if self.cancel else 'Done'
         self.ended = time.time()
+
+
+def _weapon(track):
+    """Whose gun the track's shots come from (replayfx.weapon_tracers keys)."""
+    if track.hero:
+        return track.slug
+    return 'trooper' if track.slug and track.slug.endswith(('_trooper', '_medic')) else None
 
 
 def _effect_lengths():

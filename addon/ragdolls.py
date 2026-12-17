@@ -22,7 +22,8 @@ LONGEST = 10.0  # seconds a ragdoll is followed at most (the game fades them aft
 NO_RAGDOLL = 1.0  # seconds after the death with no ragdoll: give up (fell off the map, the death made none)
 SETTLED = 1.0  # game units nine in ten bones stay within over SETTLED_FRAMES: lying still
 SETTLED_FRAMES = 15
-SETTLED_STEP = 0.5  # seconds between steps once it lies still, to find when the game removes it
+AFTER_SETTLED = 1.0  # seconds followed once it lies still: what comes after is the body lying there until removed
+BODY_SHOWN = 6.6  # seconds after the death the game removes the body (the last pose is held until then)
 CAMERA_BACK = 260.0  # game units from the body, horizontally
 CAMERA_UP = 160.0
 CAMERA_VFOV = 60.0
@@ -205,6 +206,7 @@ class CaptureJob:
         # the ragdoll is a new entity with the hero's model; ones there already are older ragdolls
         before = poses.entities(model) | set(lk.replay_stale)
         ragdoll, names, parents, samples, ticks, gone = None, None, None, [], [], False
+        still_from = None
         step = 1.0 / CAPTURE_FPS
         t = start
         target = where + (0.0, 0.0, 40.0)
@@ -231,7 +233,10 @@ class CaptureJob:
                 # cloth chains (hoses, straps) keep twitching on a body that lies still: most bones decide
                 settled = len(samples) > SETTLED_FRAMES and np.percentile(
                     np.abs(np.array(samples[-SETTLED_FRAMES:])[..., :3] - bones[:, :3]).max((0, 2)), 90) < SETTLED
-                step = SETTLED_STEP if settled else 1.0 / CAPTURE_FPS
+                if settled and still_from is None:
+                    still_from = t
+                if still_from is not None and t - still_from >= AFTER_SETTLED:
+                    break
             t += step
         if not samples or self.cancel:
             return None  # a cut-off capture would count as done
@@ -274,7 +279,10 @@ def splice(ev, deaths_found, frames):
         if not len(src):
             continue
         dst = np.array([lower[cap['names'][i].lower()] for i in src])
-        at = np.nonzero((frames >= ticks[0]) & (frames <= ticks[-1]))[0]
+        # a capture that stopped once the body lay still: it lies there until the game removes it
+        until = ticks[-1] if cap['gone'] else max(ticks[-1], tick + BODY_SHOWN * TICK_RATE)
+        at = np.nonzero((frames >= ticks[0]) & (frames <= until))[0]
+        at = at[(frames[at] <= ticks[-1]) | ~ev.have[at]]  # back alive (respawned) ends the hold
         if not len(at):
             continue
         alive = np.nonzero(ev.have[:at[0]])[0]
