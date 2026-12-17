@@ -6625,8 +6625,7 @@ class DLR_OT_game_reload_map(bpy.types.Operator):
             return {'CANCELLED'}
         setup = lk.launch_setup
         if not setup and name != 'dl_hideout':
-            # a map loaded by console starts without a hero; the camera bridge needs one in the game
-            setup = ('jointeam 2', 'selecthero hero_atlas')
+            setup = gamelaunch.CONSOLE_MAP_SETUP
         lk.remove_spawned()
         lk.con.send(f'map {name}')
         time.sleep(0.5)
@@ -6653,14 +6652,16 @@ class DLR_OT_game_change_map(bpy.types.Operator):
 
     @classmethod
     def description(cls, context, properties):
+        if _link is not None and _link.replay is not None and properties.map == _link.loaded_map:
+            return (f'Load the {dict(MAPS)[properties.map]} as a normal match, with the baked rigs as puppets. '
+                    f'Rigs, models and lights are spawned again. Takes 20-60 s')
         return f'Load the {dict(MAPS)[properties.map]} in the connected game. {cls.DETAIL}'
 
     def execute(self, context):
         from . import replay
         lk = _link
         replay.stop_watching()
-        # a map loaded by console starts without a hero; the camera bridge needs one in the game
-        setup = () if self.map == 'dl_hideout' else ('jointeam 2', 'selecthero hero_atlas')
+        setup = () if self.map == 'dl_hideout' else gamelaunch.CONSOLE_MAP_SETUP
         lk.replay = None
         lk.remove_spawned()
         lk.con.send(f'map {self.map}')

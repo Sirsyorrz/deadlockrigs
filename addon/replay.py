@@ -1091,6 +1091,10 @@ class DLR_PT_game_replay_watch(bpy.types.Panel):
             right.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
         if replay.path is not None:
             col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
+        maps = dict(gamerender.MAPS)
+        same = lk.loaded_map if lk.loaded_map in maps else 'dl_midtown'
+        col.operator(gamerender.DLR_OT_game_change_map.bl_idname, text='Leave Replay',
+                     icon='LOOP_BACK').map = same
 
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,
