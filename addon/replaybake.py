@@ -19,10 +19,11 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion
 
-from . import gamerender, poserecipe, ragdolls, s2res, uitext
+from . import gamerender, poserecipe, ragdolls, replayfx, s2res, uitext
 
 TICK_RATE = 64
 FOLD_SCALE = 1e-4
+DEFAULT_NEAR = 30.0  # meters from a baked entity an effect on no entity is kept at, when NPCs aren't picked by distance
 # gaps in an entity's poses up to this many frames are blended over; longer ones (dead, gone) fold the rig away
 FILL_GAP = 4
 BAKE_CHUNK = 256  # frames of matrices at a time
@@ -539,6 +540,10 @@ class BakeJob:
         pak = game_pak(context)
         mods = tools_module('mods')
         self.read = lambda path: mods.read(pak, path)
+        self.pak = pak
+        self.lengths = _effect_lengths() if scene.dlr_bake_effects else None
+        self.effects = []
+        self.effects_error = ''
         self.players = {p.entity: p.player for p in scene.dlr_replay_players}
         self.ready = []
         self.lock = threading.Lock()
@@ -576,6 +581,13 @@ class BakeJob:
                 todo.append(track)
             self.total = len(todo)
             caught = ragdolls.captured(self.demo)
+            fx = None
+            if self.lengths is not None:
+                try:
+                    fx = replayfx.Effects(self.demo, self.pak, self.frames, self.pick[2] or DEFAULT_NEAR / UNIT)
+                except Exception as error:  # the bake goes on without effects; the panel says why
+                    self.effects_error = str(error) or type(error).__name__
+            attachments = {}
             binds = {}
             for track in todo:
                 if self.cancel:
@@ -588,6 +600,10 @@ class BakeJob:
                     ev = evaluate(track, library, tables, head, self.frames, list(bind))
                     if track.hero and caught:
                         ragdolls.splice(ev, caught, self.frames)
+                    if fx is not None and track.entity in fx.wanted:
+                        if track.slug not in attachments:
+                            attachments[track.slug] = replayfx.model_attachments(self.read, self.models[track.slug])
+                        fx.add(track.entity, ev, attachments[track.slug])
                 except poserecipe.RecipeError as error:
                     self.skipped.append(f'{track.slug} ({error})')
                     continue
@@ -595,6 +611,13 @@ class BakeJob:
                     self.evaluated += 1
                 with self.lock:
                     self.ready.append((ev, bind))
+            if fx is not None and not self.cancel:
+                self.status = 'Placing effects'
+                try:
+                    self.effects = fx.place(self.first_frame, self.fps, self.lengths)
+                    self.lengths.save()
+                except Exception as error:
+                    self.effects_error = str(error) or type(error).__name__
         except Exception as error:  # the thread's error is shown in the panel, not lost
             self.error = str(error) or type(error).__name__
         finally:
@@ -671,11 +694,45 @@ class BakeJob:
 
     def _finish(self):
         from . import register_rig_ui, riglight
+        if self.effects and not self.cancel:
+            _effect_holders(self._collection(), self.effects)
         if self.root is not None:
             register_rig_ui()
             riglight.light_rigs(self.scene)
         self.status = 'Cancelled' if self.cancel else 'Done'
         self.ended = time.time()
+
+
+def _effect_lengths():
+    """replayfx.Lengths with the add-on's particle library; one that guesses when the game files can't be read."""
+    from . import particles, tools_module, user_dir
+    path = os.path.join(user_dir('replay_effects'), 'lengths.json')
+    try:
+        particles.bridge_particles()
+        session = tools_module('deadlock_bridge.session')
+        plib = tools_module('deadlock_bridge.core.particles')
+        system = tools_module('deadlock_bridge.core.particles.system')
+        return replayfx.Lengths(system, plib.library(session.content()), path)
+    except Exception as error:  # noqa: BLE001
+        print(f'Replay effects: no particle library ({error})')
+        return replayfx.Lengths(None, None, path)
+
+
+def _effect_holders(root, effects):
+    """An empty per baked effect, in the game world's frame, that the Deadlock render engine fires."""
+    coll = bpy.data.collections.new('Effects')
+    root.children.link(coll)
+    for data in effects:
+        stem = os.path.splitext(os.path.basename(data['path']))[0]
+        ob = bpy.data.objects.new(f'{stem} {data["tick"]}', None)
+        ob.empty_display_type = 'SPHERE'
+        ob.empty_display_size = 0.05
+        # its control points are in game world units and axes (gamerender.GameEffect.placements)
+        ob.matrix_world = Matrix.Rotation(-math.pi / 2, 4, 'Z')
+        data = {k: v for k, v in data.items() if k != 'tick'}
+        ob[gamerender.EFFECT_KEY] = data
+        ob[gamerender.EFFECT_REPLAY_KEY] = True
+        coll.objects.link(ob)
 
 
 _job = [None]
@@ -938,8 +995,11 @@ class DLR_PT_replay_bake(bpy.types.Panel):
                 sub.prop(scene, 'dlr_bake_radius')
             for group in NPC_GROUPS:
                 sub.prop(scene, f'dlr_bake_{group}')
+        col.prop(scene, 'dlr_bake_effects')
         col.operator(DLR_OT_replay_bake.bl_idname, icon='REC')
         if job is not None:
+            if job.effects_error:
+                uitext.label(context, col, f'No effects: {job.effects_error}', icon='ERROR')
             if job.error:
                 uitext.label(context, col, f'Bake failed: {job.error}', icon='ERROR')
             elif job.status == 'Done':
@@ -976,6 +1036,10 @@ def register():
                                                description='Guardians, Walkers, Patrons, Base Guardians, Mid-boss')
     S.dlr_bake_neutrals = bpy.props.BoolProperty(name='Neutral Camps', default=False,
                                                  description='Jungle camp creatures (some only hold their pose)')
+    S.dlr_bake_effects = bpy.props.BoolProperty(
+        name='Effects', default=True,
+        description='The particle effects the replay records (gunfire, abilities, deaths) on the baked heroes and '
+                    'NPCs and near them, played by the Deadlock render engine')
 
 
 def unregister():
@@ -987,7 +1051,8 @@ def unregister():
         bpy.app.timers.unregister(_capture_poll)
     if _capture[0] is not None:
         _capture[0].cancel = True
-    for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_troopers', 'dlr_bake_bosses', 'dlr_bake_neutrals'):
+    for name in ('dlr_bake_npcs', 'dlr_bake_radius', 'dlr_bake_troopers', 'dlr_bake_bosses', 'dlr_bake_neutrals',
+                 'dlr_bake_effects'):
         delattr(bpy.types.Scene, name)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

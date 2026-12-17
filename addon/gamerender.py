@@ -1521,6 +1521,7 @@ class VolumeChannel:
 EFFECT_KEY = 'dlr_game_effect'  # on a Clip/Ability Effect's holder (tools/rig_effects.game_effect)
 EFFECT_NAME = 'dlrfx'  # targetname prefix of an effect's control point targets
 EFFECT_ADDED_KEY = 'dlr_game_effect_added'  # an effect added on its own (gameeffects.py), not a rig's
+EFFECT_REPLAY_KEY = 'dlr_replay_effect'  # an effect a replay bake recorded (replayfx.py), placed in the world
 # Seconds a game effect's age may differ from the clip's when the timeline moves before it is fired again at the
 # clip's age (pre_sim_time): playback at speed stays well inside, a scrub or a jump doesn't.
 EFFECT_SLACK = 0.15
@@ -3203,7 +3204,7 @@ class Link:
             return None
 
     def _effect_shown(self, holder):
-        if holder.get(EFFECT_ADDED_KEY):
+        if holder.get(EFFECT_ADDED_KEY) or holder.get(EFFECT_REPLAY_KEY):
             return kept(holder) and not self.render_hides(holder.name)
         arm = holder.parent
         return (arm is not None and kept(arm) and not self.render_hides(arm.name)

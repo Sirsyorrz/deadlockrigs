@@ -197,6 +197,90 @@ fn events(path: &str) -> Res<()> {
     Ok(())
 }
 
+const PARTICLE_MANAGER: u32 = 145;
+
+fn vector(v: &Option<boon_proto::proto::CMsgVector>) -> Option<[f32; 3]> {
+    v.as_ref().map(|v| [v.x.unwrap_or(0.0), v.y.unwrap_or(0.0), v.z.unwrap_or(0.0)])
+}
+
+// The particle systems the server made in [from, to] (and ones made before `from` still alive then): per system its
+// effect hash (MurmurHash64B of the vpcf path, seed 0xEDABCDEF), create/end ticks, what control point 0 is attached
+// to, and every later control point change as [tick, kind, ...] (ent: entity, attach type, attachment, fallback
+// position, offset; transform: position, quaternion xyzw; fallback / offset: position).
+fn effects(path: &str, from: i32, to: i32) -> Res<()> {
+    use boon_proto::proto::CUserMsgParticleManager;
+    use boon_proto::proto::ParticleMessage as P;
+    let parser = boon::Parser::from_file(Path::new(path))?;
+    let wanted: HashSet<u32> = [PARTICLE_MANAGER].into_iter().collect();
+    let mut live: BTreeMap<u32, serde_json::Value> = BTreeMap::new();
+    let mut out = Vec::new();
+    let finish = |sys: serde_json::Value, out: &mut Vec<serde_json::Value>| {
+        if sys["end"].as_i64().is_none_or(|end| end >= from as i64) {
+            out.push(sys);
+        }
+    };
+    for e in parser.events_filtered(Some(to), &wanted)? {
+        let m = CUserMsgParticleManager::decode(&e.payload[..])?;
+        let Some(index) = m.index else { continue };
+        let kind = m.r#type.and_then(|t| P::try_from(t).ok());
+        let tick = e.tick;
+        match kind {
+            Some(P::GameParticleManagerEventCreate) => {
+                let Some(c) = m.create_particle else { continue };
+                if let Some(old) = live.remove(&index) {
+                    finish(old, &mut out);
+                }
+                live.insert(index, json!({
+                    "index": index, "hash": c.particle_name_index.unwrap_or(0).to_string(), "tick": tick,
+                    "end": null, "attach": c.attach_type, "entity": entity(c.entity_handle),
+                    "modifiers": entity(c.entity_handle_for_modifiers), "endcap": c.endcap_time, "cps": [],
+                }));
+            }
+            Some(P::GameParticleManagerEventDestroy) | Some(P::GameParticleManagerEventRelease) => {
+                let immediate = m.destroy_particle.and_then(|d| d.destroy_immediately).unwrap_or(false);
+                if let Some(mut sys) = live.remove(&index) {
+                    sys["end"] = json!(tick);
+                    sys["immediate"] = json!(immediate);
+                    sys["released"] = json!(kind == Some(P::GameParticleManagerEventRelease));
+                    finish(sys, &mut out);
+                }
+            }
+            _ => {
+                let Some(sys) = live.get_mut(&index) else { continue };
+                let row = if let Some(u) = m.update_particle_ent {
+                    json!([tick, "ent", u.control_point, entity(u.entity_handle), u.attach_type, u.attachment,
+                           vector(&u.fallback_position), vector(&u.offset_position)])
+                } else if let Some(u) = m.update_particle_transform {
+                    let q = u.orientation.map(|q| [q.x.unwrap_or(0.0), q.y.unwrap_or(0.0), q.z.unwrap_or(0.0),
+                                                   q.w.unwrap_or(1.0)]);
+                    json!([tick, "transform", u.control_point, vector(&u.position), q])
+                } else if let Some(u) = m.update_particle {
+                    json!([tick, "position", u.control_point, vector(&u.position)])
+                } else if let Some(u) = m.update_particle_fallback {
+                    json!([tick, "fallback", u.control_point, vector(&u.position)])
+                } else if let Some(u) = m.update_particle_offset {
+                    json!([tick, "offset", u.control_point, vector(&u.origin_offset)])
+                } else if let Some(u) = m.update_particle_fwd {
+                    json!([tick, "forward", u.control_point, vector(&u.forward)])
+                } else if let Some(u) = m.update_particle_should_draw {
+                    json!([tick, "draw", u.should_draw])
+                } else if let Some(u) = m.particle_skip_to_time {
+                    json!([tick, "skip", u.skip_to_time])
+                } else {
+                    json!([tick, format!("{kind:?}")])
+                };
+                sys["cps"].as_array_mut().unwrap().push(row);
+            }
+        }
+    }
+    for sys in live.into_values() {
+        finish(sys, &mut out);
+    }
+    out.retain(|s| s["tick"].as_i64().unwrap_or(0) <= to as i64);
+    println!("{}", serde_json::Value::from(out));
+    Ok(())
+}
+
 fn unpack(out: &str) -> Res<()> {
     let mut file = BufWriter::new(File::create(out)?);
     zstd::stream::copy_decode(std::io::stdin().lock(), &mut file)?;
@@ -532,6 +616,10 @@ fn main() -> ExitCode {
         Some("info") if args.len() == 3 => info(&args[2]),
         Some("events") if args.len() == 3 => events(&args[2]),
         Some("unpack") if args.len() == 3 => unpack(&args[2]),
+        Some("effects") if args.len() == 5 => match (args[3].parse(), args[4].parse()) {
+            (Ok(from), Ok(to)) => effects(&args[2], from, to),
+            _ => Err("from/to must be tick numbers".into()),
+        },
         Some("poses") if args.len() == 6 || args.len() == 9 => match (args[3].parse(), args[4].parse()) {
             (Ok(from), Ok(to)) if from <= to => {
                 let pick = if args.len() == 9 { Pick::parse(&args[6], &args[7], &args[8]) } else { Ok(Pick::all()) };
@@ -550,7 +638,7 @@ fn main() -> ExitCode {
                 _ => Err("from/to/step must be tick numbers (step above 0)".into()),
             }
         }
-        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> [heroes npcs radius] | events <demo> | unpack <out> | dump <demo> <tick> <class> <field>".into()),
+        _ => Err("usage: dlr_demo info <demo> | heroes <demo> <from> <to> <out> [step] | poses <demo> <from> <to> <out> [heroes npcs radius] | events <demo> | unpack <out> | effects <demo> <from> <to> | dump <demo> <tick> <class> <field>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
