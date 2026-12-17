@@ -1093,8 +1093,10 @@ class DLR_PT_game_replay_watch(bpy.types.Panel):
             col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
         maps = dict(gamerender.MAPS)
         same = lk.loaded_map if lk.loaded_map in maps else 'dl_midtown'
-        col.operator(gamerender.DLR_OT_game_change_map.bl_idname, text='Leave Replay',
-                     icon='LOOP_BACK').map = same
+        op = col.operator(gamerender.DLR_OT_game_change_map.bl_idname, text='Leave Replay', icon='LOOP_BACK')
+        op.map = same
+        # with a bake the replay's NPCs are rigs: the map's own would stand in among them
+        op.empty = any(c.get('dlr_replay_bake') for c in scene.collection.children_recursive)
 
 
 CLASSES = (DLR_PG_replay_player, DLR_OT_replay_play, DLR_OT_replay_browse, DLR_OT_replay_download,

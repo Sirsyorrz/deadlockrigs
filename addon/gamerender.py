@@ -6680,6 +6680,9 @@ class DLR_OT_game_change_map(bpy.types.Operator):
               'follows. Takes 20-60 s')
 
     map: bpy.props.EnumProperty(name='Map', items=[(m, title, '') for m, title in MAPS])
+    empty: bpy.props.BoolProperty(
+        name='Empty Map', default=False, options={'SKIP_SAVE'},
+        description='Keep the map\'s own NPCs, bosses and pickups out (the Map menu), for a replay bake')
 
     @classmethod
     def poll(cls, context):
@@ -6688,6 +6691,10 @@ class DLR_OT_game_change_map(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         if _link is not None and _link.replay is not None and properties.map == _link.loaded_map:
+            if properties.empty:
+                return (f'Load the {dict(MAPS)[properties.map]} as a normal match without its troopers, bosses, '
+                        f'camps or pickups (the Map menu brings them back), with the baked rigs as puppets. '
+                        f'Takes 20-60 s')
             return (f'Load the {dict(MAPS)[properties.map]} as a normal match, with the baked rigs as puppets. '
                     f'Rigs, models and lights are spawned again. Takes 20-60 s')
         return f'Load the {dict(MAPS)[properties.map]} in the connected game. {cls.DETAIL}'
@@ -6695,6 +6702,9 @@ class DLR_OT_game_change_map(bpy.types.Operator):
     def execute(self, context):
         from . import replay
         lk = _link
+        if self.empty:
+            # applied by the connect after the load (world_off); the replay's own NPCs are about to go anyway
+            context.scene.dlr_game_world = set()
         replay.stop_watching()
         setup = () if self.map == 'dl_hideout' else gamelaunch.CONSOLE_MAP_SETUP
         lk.replay = None
