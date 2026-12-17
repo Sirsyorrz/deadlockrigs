@@ -72,6 +72,18 @@ each).
 | [![Chinatown](docs/img/render_chinatown.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/chinatown_12k.png) | [![Blue lane](docs/img/render_bluelane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/bluelane_12k.png) |
 | [![Yellow lane](docs/img/render_yellowlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/yellowlane_12k.png) | [![Green lane](docs/img/render_greenlane.jpg)](https://github.com/Sirsyorrz/deadlockrigs/raw/master/docs/screenshots/greenlane_12k.png) |
 
+## Replay Bake
+
+Turns a stretch of a Deadlock replay (`.dem`) into animation: the heroes and NPCs go onto their rigs with what they
+did in the match, keyed on the timeline. It reads the replay file itself, so the game isn't needed. Use the result
+on an imported map or as puppets in the Deadlock Render Engine.
+
+- Pick the heroes, and the troopers, bosses and neutral camps near them (or all of them)
+- The match's particle effects (gunfire, abilities, deaths) and bullet tracers, played by the render engine
+- With the game playing the same replay, deaths are recorded from the game as ragdolls
+
+**[Replay bake guide](docs/render-engine.md#replay-bake)**
+
 ## Help
 
 Questions and bug reports: the [DeadlockForge Discord](https://discord.gg/DkwQ2baWfb). For build problems, turn on

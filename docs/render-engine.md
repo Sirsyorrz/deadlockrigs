@@ -63,14 +63,6 @@ to a normal game launch.
   renders. The first one of a map takes a few seconds (Midtown about 10). Delete it in the Outliner if you don't
   want it: it stays gone until the game loads another map. Prop collision is a few cm off the prop, and some small
   props have none.
-- **Fluids**: to make a rig push a fluid, give its meshes a Fluid modifier of type Effector before baking.
-- **Volume in Game** (smoke domains and OpenVDB volumes): the game draws the volume itself, in front of and behind
-  its own scene, under its bloom and colour. Bake the smoke first (cache type All, or play the timeline through a
-  Replay cache). The volume is lit by the scene's lights (including a built map's) with its own shadows, plus
-  **Ambient**; walls and props don't shadow it. **Density** scales the material's Principled Volume density and
-  **Resolution** is the voxel count along the longest side the game gets (higher is sharper and slower to update,
-  about a second per frame at 128). Adaptive domains aren't supported. Fire is a rough glow, not Blender's
-  blackbody. D3D11 sessions only.
 
 ## Rendering
 
@@ -118,6 +110,26 @@ they can be rendered like anything else.
 - **Watch Live** follows a live match through a local relay, with a timeline that seeks within what has been cached
   so far. When the match ends you're offered the full replay, or **Play Recorded Match** plays the cached part
   right away.
+
+## Replay bake
+
+**Game > Replay > Bake** puts the heroes and NPCs of a replay onto rigs, with what they did keyed on the timeline.
+It reads the `.dem` itself: the game isn't needed, except for ragdolls.
+
+1. Pick a replay and press **Read Replay**. The timeline becomes the match (frame 0 is its start).
+2. Set the timeline's preview range around the part you want. Baking takes about a minute per 30 s of replay.
+3. Tick the heroes. Their rigs need to be built first (under Rigs); heroes without one are left out.
+4. **NPCs**: None, Near Heroes (within the Distance) or All, for the ticked kinds: Troopers, Guardians, Walkers,
+   Base Guardians, Patrons, Mid-boss and Neutral Camps.
+5. Press **Bake**.
+
+- **Effects** bakes the particle effects the replay records (gunfire, abilities, deaths) and bullet tracers. The
+  render engine plays them.
+- Deaths: with the game playing the same replay, Bake first plays each death there (about 15 s each) to record the
+  ragdoll. Without it, heroes vanish when they die.
+- In the render engine, **Leave Replay** switches the game to the map without its own NPCs, bosses and pickups, so
+  only the baked ones show.
+- Some neutral camp creatures only hold their pose.
 
 ## Memory
 
