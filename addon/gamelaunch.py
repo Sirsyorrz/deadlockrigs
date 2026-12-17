@@ -49,6 +49,7 @@ SCREEN_EFFECTS = tuple(f'particles/generic/player_{name}.vpcf_c' for name in (
 EMPTY_PARTICLE = 'particles/empty.vpcf_c'
 # Launch to console: ~60 s, plus a stall of ~95 s that some launches sit through after "Game started".
 READY_DRAWING = 8.0  # seconds of steady drawing before the first console client
+OVERLAY_STALL = 15.0  # seconds the game's first frame may hang on the Steam overlay before it is relaunched
 CONSOLE_TIMEOUT = 300
 # The watcher restores once the game has been gone this long (Proton can drop the process briefly while starting).
 WATCH_GONE = 10.0
@@ -149,6 +150,45 @@ def _game_commandlines():
         if args[0].replace(b'\\', b'/').lower().endswith(b'win64/deadlock.exe'):
             found.append([a.decode('utf-8', 'replace') for a in args if a])
     return found
+
+
+def _game_pids():
+    """Linux pids of running deadlock.exe processes (Wine shows the Windows path as argv[0])."""
+    found = []
+    if not os.path.isdir('/proc'):
+        return found
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                first = f.read().split(b'\0')[0]
+        except OSError:
+            continue
+        if first.replace(b'\\', b'/').lower().endswith(b'win64/deadlock.exe'):
+            found.append(int(pid))
+    return found
+
+
+def _submit_waits_on_socket(game_pid):
+    """The game's DXVK submit thread is blocked reading a unix socket: inside vkQueuePresentKHR, the Steam overlay
+    layer waits there for a hung gameoverlayui (see Session._relaunch). Killing only that overlay UI doesn't help:
+    the layer then spins on the dead socket."""
+    try:
+        tasks = os.listdir(f'/proc/{game_pid}/task')
+    except OSError:
+        return False
+    for tid in tasks:
+        base = f'/proc/{game_pid}/task/{tid}'
+        try:
+            with open(base + '/comm') as f:
+                if f.read().strip() != 'dxvk-submit':
+                    continue
+            with open(base + '/wchan') as f:
+                return f.read().strip() == 'unix_stream_read_generic'
+        except OSError:
+            continue
+    return False
 
 
 def game_running(game):
@@ -465,6 +505,7 @@ class Session:
             raise RuntimeError('the camera bridge (dlr_bridge.dll) is missing from the add-on')
         self.recover()
         os.makedirs(self.state, exist_ok=True)
+        self.claim()
         target = self.bridge_path()
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(dll, target)
@@ -482,15 +523,45 @@ class Session:
         try:
             with open(self.gameinfo, 'wb') as f:
                 f.write(self._patched(original.decode('utf-8')).encode('utf-8'))
-            launch_steam(['-applaunch', APPID, *self.args()])
         except Exception:
-            self.restore_gameinfo()
-            self.restore_cfgs()
-            self.remove_bridge()
+            self._undo()
             raise
-        self.start_watcher()
         self.status = 'Starting Deadlock'
-        threading.Thread(target=self._wait, daemon=True).start()
+        threading.Thread(target=self._launch, daemon=True).start()
+
+    def _undo(self):
+        self.restore_gameinfo()
+        self.restore_cfgs()
+        self.remove_bridge()
+
+    def _launch(self):
+        try:
+            self._start_game()
+        except Exception as error:
+            self._undo()
+            self.error = str(error) or type(error).__name__
+            self.done.set()
+            return
+        self._wait()
+
+    def _start_game(self):
+        launch_steam(['-applaunch', APPID, *self.args()])
+        self.start_watcher()
+
+    def _relaunch(self):
+        """Kills the game and starts it again. For the Steam overlay hang (steam-for-linux #13766, Steam client
+        2026-12): a launch after the game last quit normally can hang its first frame on gameoverlayui for good;
+        one after a killed run comes up."""
+        self.claim()  # the running watcher must not undo the session when the killed game goes
+        for pid in _game_pids():
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        end = time.time() + 30
+        while game_running(self.game) and time.time() < end:
+            time.sleep(0.5)
+        self._start_game()
 
     def _wait(self):
         try:
@@ -500,6 +571,7 @@ class Session:
             # that connects while the map is still loading can hang the game for good (twice, at 2 s into the
             # map): wait until it has drawn steadily for a while.
             steady_since, last_views, seen, gone_since = None, -1, False, None
+            stalled_since, relaunched = None, False
             while True:
                 views = _bridge_views()
                 if views is not None and views > last_views >= 0:
@@ -509,6 +581,22 @@ class Session:
                 else:
                     steady_since = None
                 last_views = -1 if views is None else views
+                if not views and any(_submit_waits_on_socket(pid) for pid in _game_pids()):
+                    stalled_since = stalled_since or time.time()
+                    if time.time() - stalled_since > OVERLAY_STALL:
+                        if relaunched:
+                            self.error = ('the Steam overlay hung the game\'s first frame twice: turn off the '
+                                          'Steam overlay for Deadlock, then Start again')
+                            return
+                        log('the Steam overlay hung the game\'s first frame: killing and starting it again')
+                        relaunched = True
+                        self.status = 'Starting Deadlock again (the Steam overlay hung it)'
+                        self._relaunch()
+                        end = time.time() + CONSOLE_TIMEOUT
+                        stalled_since, steady_since, last_views, seen, gone_since = None, None, -1, False, None
+                        continue
+                else:
+                    stalled_since = None
                 if time.time() > end:
                     self.error = ('the game did not come up with the camera bridge' if game_running(self.game)
                                   else 'the game did not start (is Steam running?)')
@@ -520,9 +608,7 @@ class Session:
                 elif seen:
                     # Put everything back now: the user's next launch (from Steam) must not see the session's edits.
                     self.error = f'the game quit while starting (its log: {self.console_log()})'
-                    self.restore_gameinfo()
-                    self.restore_cfgs()
-                    self.remove_bridge()
+                    self._undo()
                     return
                 if game_insecure() is False:
                     self.error = ('Deadlock started without -insecure (was it already open, or launched by '
@@ -539,12 +625,17 @@ class Session:
     def token_path(self):
         return os.path.join(self.state, 'session_id')
 
+    def claim(self):
+        """A new token: an older session's watcher gives up instead of undoing this session's files (it would
+        once its own game has quit, while this one waits to launch)."""
+        self.token = f'{os.getpid()}-{time.time():.3f}'
+        with open(self.token_path(), 'w') as f:
+            f.write(self.token)
+
     def start_watcher(self):
         """A process outside Blender that restores everything when the game quits, so closing Blender first (or
         Blender crashing) doesn't leave the session's window mode and cvars in the user's next normal launch."""
-        token = f'{os.getpid()}-{time.time():.0f}'
-        with open(self.token_path(), 'w') as f:
-            f.write(token)
+        token = self.token
         python = sys.executable
         if not python or 'python' not in os.path.basename(python).lower():
             log('restore watcher not started: no Python executable')
@@ -651,9 +742,10 @@ def watch(game, token):
         log('watcher: the game quit without Blender, settings restored')
     # The bridge dll can't be deleted on Windows while the exiting process still has it loaded.
     end = time.time() + 120
-    while session_running() and time.time() < end:
+    while session_running() and time.time() < end and current():
         time.sleep(WATCH_POLL)
-    session.remove_bridge()
+    if current():
+        session.remove_bridge()
 
 
 def _mod_mount(key, parts):
