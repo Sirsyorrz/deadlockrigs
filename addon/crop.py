@@ -162,7 +162,7 @@ def camera_views(scene, step):
             dg = bpy.context.evaluated_depsgraph_get()
             ev = cam.evaluated_get(dg)
             proj = np.array(ev.calc_matrix_camera(dg, x=int(x), y=int(y)), np.float32)
-            view = np.array(ev.matrix_world.inverted(), np.float32)
+            view = np.array(ev.matrix_world.normalized().inverted(), np.float32)  # cameras render unscaled
             views.append(proj @ view)
     finally:
         scene.frame_set(frame)

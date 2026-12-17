@@ -5137,7 +5137,9 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         game = game_dir()
         stats = {}
         try:
-            out = crypto.passes(depsgraph, camera.matrix_world.inverted(), proj, depth, kinds,
+            # Blender's renderers and game_view ignore camera scale (a camera under a scaled rig); with it the IDs'
+            # depth is off by the scale and no sample meets the game depth
+            out = crypto.passes(depsgraph, camera.matrix_world.normalized().inverted(), proj, depth, kinds,
                                 depsgraph.view_layer.pass_cryptomatte_depth, self.characters, props,
                                 lambda model: modelgeo.triangles(model, game), stats)
         except Exception as error:
