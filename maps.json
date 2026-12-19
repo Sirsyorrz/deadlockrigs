@@ -8,7 +8,19 @@
    "size": 321098877,
    "sha256": "154ac57009b36eb4e1aba7e1dea97e8b60cfc28dcf8981db4a63e500a59394ee",
    "build": 6899,
-   "description": "Before the winter event (game 6899, Dec 7 2026)"
+   "description": "Before the winter event (game 6899, Dec 7 2026)",
+   "snow": false
+  },
+  {
+   "id": "dl_midtown-6899",
+   "map": "dl_midtown",
+   "label": "Pre-winter",
+   "file": "dl_midtown-6899.vpk",
+   "size": 1167004515,
+   "sha256": "d9acd9a1ec94904bf62503a2f87e78d24f4002e376069bcf2026387817498073",
+   "build": 6899,
+   "description": "Before the winter event (game 6899, Dec 7 2026)",
+   "snow": false
   }
  ]
 }

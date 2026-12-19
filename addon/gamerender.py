@@ -262,6 +262,9 @@ WORLD_PURGE_EVERY = 3.0
 # sc_setclassflags like the render layers do. Their own setting, not a WORLD_GROUPS entry: a new dlr_game_world
 # flag would read as off in every saved file.
 ZIPLINE_CLASSES = frozenset({'ZipLineRopeSegment'})
+# The winter snow on every map (a render pass of its own, not in the map files; game 6913). Read on every connect:
+# the game's own value is the season's, so Seasonal Snow on means as the game has it.
+SNOW_CVAR = 'citadel_seasonal_snow'
 PIECES_EVERY = 0.5
 NPC_NUDGES = 8
 # Console camera (no bridge): the camera is the hero's own eye.
@@ -2437,6 +2440,8 @@ class Link:
         self.pawn_at = None
         self.pawn_moved = 0.0
         self.world_off = set(WORLD_DEFAULT_OFF)  # WORLD_GROUPS kept out of the game
+        self.snow = True  # Seasonal Snow: False forces SNOW_CVAR off
+        self.snow_default = None  # the game's SNOW_CVAR before the link changed it
         self.saved_cvars = {}  # RESTORED_CVARS as they were before the link changed them
         self.world_removed = set()  # static groups removed since the map loaded
         self.purged_at = 0.0
@@ -2592,6 +2597,8 @@ class Link:
         self.start_camera = self.game_camera()
         self.con.send(*SETUP_COMMON)
         self.set_world(self.world_off, initial=True)
+        self.snow_default = self.con.read_cvars([SNOW_CVAR]).get(SNOW_CVAR)
+        self.set_snow(self.snow)
         self.show_classes(None)
         if self.poses:
             self.remove_leftovers()
@@ -2684,6 +2691,11 @@ class Link:
             gamelaunch.log(f'cvars not saved: {error}')
 
     def restore_cvars(self):
+        if not self.snow and self.con and self.con.alive:
+            try:
+                self.set_snow(True)
+            except OSError:
+                pass
         if not (self.saved_cvars and self.con and self.con.alive):
             return
         saved = self.saved_cvars
@@ -4474,6 +4486,11 @@ class Link:
         for _ in range(NPC_NUDGES):
             self.nudge()
             time.sleep(0.05)
+
+    def set_snow(self, on):
+        self.snow = on
+        if self.snow_default is not None:
+            self.con.send(f'{SNOW_CVAR} {self.snow_default if on else "false"}')
 
     def set_classes_off(self, off):
         """Keep these scene classes hidden in every layer from now on and show the ones no longer in off."""
@@ -6361,6 +6378,7 @@ def connect(context, port=PORT, setup=(), launched=False):
     _link = Link(port, setup, launched)
     _link.world_off = world_off(context.scene)
     _link.classes_off = classes_off(context.scene)
+    _link.snow = context.scene.dlr_game_snow
     try:
         _link.start()
     except OSError:
@@ -6560,6 +6578,8 @@ class DLR_OT_game_start(bpy.types.Operator):
         entry = mapversions.find(self.version)
         if entry is None:
             return start_session(self, game, self.map, self.resolution, self.mods)
+        if entry.get('snow') is False:
+            context.scene.dlr_game_snow = False  # the season's snow is drawn over any map build
         root = _maps_root()
         if not mapversions.downloaded(root, entry) and not bpy.app.online_access:
             self.report({'ERROR'}, 'Downloading a map version needs Allow Online Access (Preferences > System)')
@@ -6839,6 +6859,7 @@ class DLR_PT_game_world(bpy.types.Panel):
         for gid, label, _desc, *_ in WORLD_GROUPS:
             col.prop_enum(context.scene, 'dlr_game_world', gid, text=label)
         col.prop(context.scene, 'dlr_game_ziplines', toggle=True)
+        col.prop(context.scene, 'dlr_game_snow', toggle=True)
         lk = _link
         if lk and lk.needs_reload:
             self.layout.operator(DLR_OT_game_reload_map.bl_idname, icon='FILE_REFRESH')
@@ -7222,8 +7243,8 @@ class DLR_PT_game(bpy.types.Panel):
             if lk.outside:
                 uitext.label(context, col, 'View is outside the play area', icon='ERROR')
             row = col.row(align=True)
-            shown = len(context.scene.dlr_game_world) + context.scene.dlr_game_ziplines
-            row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS) + 1} in the game', icon='WORLD')
+            shown = len(context.scene.dlr_game_world) + context.scene.dlr_game_ziplines + context.scene.dlr_game_snow
+            row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS) + 2} in the game', icon='WORLD')
             row.operator(DLR_OT_game_reload_map.bl_idname, text='', icon='FILE_REFRESH')
             others = [(m, title) for m, title in MAPS if m != lk.loaded_map]
             row = uitext.buttons(context, col, *(f'Load {title}' for _m, title in others))
@@ -7468,6 +7489,11 @@ def _world_changed(scene, _context):
             _link.set_classes_off(classes_off(scene))
         except (OSError, TimeoutError) as error:
             _link.error = f'ziplines: {error}'
+    if _link and _link.running and _link.snow != scene.dlr_game_snow:
+        try:
+            _link.set_snow(scene.dlr_game_snow)
+        except OSError as error:
+            _link.error = f'snow: {error}'
 
 
 LAYER_DESCRIPTIONS = {
@@ -7525,6 +7551,11 @@ def register():
         name='Ziplines', default=True, update=_world_changed,
         description='The zipline cables in the game. Off hides them from the game\'s picture only: troopers and '
                     'heroes still ride them')
+    bpy.types.Scene.dlr_game_snow = bpy.props.BoolProperty(
+        name='Seasonal Snow', default=True, update=_world_changed,
+        description='The winter snow on the map\'s ground and roofs and the falling snow, while the game has it '
+                    '(citadel_seasonal_snow). Off shows the map without it. The Hideout\'s winter props are part '
+                    'of its map: Start Deadlock > Version > Pre-winter')
     for name, description in LAYER_DESCRIPTIONS.items():
         setattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}', bpy.props.BoolProperty(
             name=name, description=description, update=_layers_changed))
@@ -7730,6 +7761,7 @@ def unregister():
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
     del bpy.types.Scene.dlr_game_ziplines
+    del bpy.types.Scene.dlr_game_snow
     del bpy.types.Scene.dlr_game_render_size
     del bpy.types.Scene.dlr_game_colour
     for name in LAYER_DESCRIPTIONS:
