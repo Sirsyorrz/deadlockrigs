@@ -17,8 +17,10 @@ from mathutils import Matrix, Quaternion, Vector
 from . import s2res, uitext, vnmclip
 from .effects import rig_of
 
-# the game's IK goal bones: the game's IK puts the hand or foot on them, so they move with the limb they goal
-TARGET = re.compile(r'IKTARGET|^weaponHand_')
+# the game's IK goal bones: the game's IK puts the hand or foot on them, so they move with the limb they goal.
+# weapon_target_hand_* hang under the hands but sit on the weapon in every stock clip, and the game's graph puts
+# the weapon on them (FollowBone): written from the rig they rode the hand and pulled the gun off it
+TARGET = re.compile(r'IKTARGET|^weaponHand_|^weapon_target_')
 # a goal counts as on its limb end within this (game units, inches) in the stock clip
 ON_END = 1.0
 
@@ -285,10 +287,14 @@ def build_clip(context, arm, pak, path, first, last):
     # a goal bone sits on the limb end it most often matches in the stock clip and keeps its stock offset to it
     heads = np.array([[list(m.translation) for m in fm] for fm in stock_model])
     goals = {}
+    weapon = have.index(names.index('weapon')) if 'weapon' in names and names.index('weapon') in have else None
     for t, n in enumerate(names):
         if TARGET.search(n):
             dist = np.median(np.linalg.norm(heads[:, have] - heads[:, t:t + 1], axis=2), axis=0)
-            if dist.min() < ON_END:
+            # a gun in the hand ties the weapon with the hand's attachments: the weapon targets follow the weapon
+            if n.startswith('weapon_target_') and weapon is not None and dist[weapon] < ON_END:
+                goals[t] = have[weapon]
+            elif dist.min() < ON_END:
                 goals[t] = have[int(np.argmin(dist))]
 
     # Source2Viewer bakes the root motion (the travel) into the import's root bones: root_motion and pelvis, which
