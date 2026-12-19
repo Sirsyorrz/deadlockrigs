@@ -6487,6 +6487,9 @@ def start_session(op, game, map_name, resolution, mods, map_file=None, map_fetch
     return {'FINISHED'}
 
 
+START_DIALOG_WIDTH = 340
+
+
 class DLR_OT_game_start(bpy.types.Operator):
     bl_idname = 'dlr.game_start'
     bl_label = 'Start Deadlock'
@@ -6517,8 +6520,12 @@ class DLR_OT_game_start(bpy.types.Operator):
     ))
 
     def invoke(self, context, event):
-        mapversions.refresh(_maps_root())
-        return context.window_manager.invoke_props_dialog(self, confirm_text='Start')
+        if bpy.app.online_access:
+            mapversions.refresh(_maps_root())
+        return context.window_manager.invoke_props_dialog(self, width=START_DIALOG_WIDTH, confirm_text='Start')
+
+    def _note(self, context, layout, text):
+        uitext.label(context, layout, text, icon='INFO', width=START_DIALOG_WIDTH)
 
     def draw(self, context):
         layout = self.layout
@@ -6527,13 +6534,16 @@ class DLR_OT_game_start(bpy.types.Operator):
         col = layout.column()
         col.prop(self, 'map')
         col.prop(self, 'version')
+        notes = col.column(align=True)
         entry = mapversions.find(self.version)
         if self.version == 'CUSTOM':
-            uitext.label(context, col, 'Start opens a file browser for the .vpk', icon='INFO')
+            self._note(context, notes, 'Start opens a file browser for the .vpk')
         elif entry and not mapversions.downloaded(_maps_root(), entry):
-            uitext.label(context, col, f'Downloads {entry["size"] / 1e6:.0f} MB first', icon='INFO')
-        if mapversions.manifest_state():
-            uitext.label(context, col, f'Other versions: {mapversions.manifest_state()}', icon='INFO')
+            self._note(context, notes, f'Downloads {entry["size"] / 1e6:.0f} MB first')
+        if not bpy.app.online_access:
+            self._note(context, notes, 'Other versions need Allow Online Access (Preferences > System)')
+        elif mapversions.manifest_state():
+            self._note(context, notes, f'Other versions: {mapversions.manifest_state()}')
         col.prop(self, 'resolution')
         col.prop(self, 'mods')
 
@@ -6551,6 +6561,9 @@ class DLR_OT_game_start(bpy.types.Operator):
         if entry is None:
             return start_session(self, game, self.map, self.resolution, self.mods)
         root = _maps_root()
+        if not mapversions.downloaded(root, entry) and not bpy.app.online_access:
+            self.report({'ERROR'}, 'Downloading a map version needs Allow Online Access (Preferences > System)')
+            return {'CANCELLED'}
         return start_session(self, game, entry['map'], self.resolution, self.mods,
                              map_fetch=lambda progress: mapversions.download(root, entry, progress))
 
@@ -6569,6 +6582,9 @@ class DLR_OT_game_start_custom(bpy.types.Operator):
     mods: bpy.props.StringProperty(options={'HIDDEN'})
 
     def invoke(self, context, event):
+        if not self.filepath:
+            # else Blender fills the name field with the open .blend's name
+            self.filepath = os.path.join(game_dir() or '', 'citadel', 'maps', '')
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 

@@ -84,11 +84,14 @@ def single_line(context, layout, text, room, icon='NONE'):
     layout.label(text=clipped(context, text, room), icon=icon)
 
 
-def label(context, layout, text, icon='NONE', boxed=0, buttons=0):
+def label(context, layout, text, icon='NONE', boxed=0, buttons=0, width=None):
     """A label wrapped onto as many lines as it needs. Returns the first line's row, so a caller can put `buttons`
-    icon-only buttons after it."""
+    icon-only buttons after it. width: a popup's own width (unscaled) instead of the region's."""
     has_icon = icon != 'NONE'
-    lines = wrap(context, text, room(context, has_icon, boxed, buttons))
+    space = room(context, has_icon, boxed, buttons)
+    if width is not None:
+        space = (width - MARGIN - (ICON if has_icon else 0)) * _scale(context)
+    lines = wrap(context, text, space)
     col = layout.column(align=True)
     first = None
     for i, line in enumerate(lines):
