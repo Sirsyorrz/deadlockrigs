@@ -39,7 +39,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import collision, crypto, dof, gamelaunch, gamemodel, gamevolume, matbake, modelgeo, uitext
+from . import collision, crypto, dof, gamelaunch, gamemodel, gamevolume, mapversions, matbake, modelgeo, uitext
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
 UNIT = 0.0254
@@ -6445,6 +6445,48 @@ def _session_poll():
     return None
 
 
+def _maps_root():
+    from . import output_dir
+    return output_dir()
+
+
+_version_items_kept = []  # Blender reads dynamic enum strings after the callback returns: keep them alive
+
+
+def _map_version_items(self, context):
+    items = [('CURRENT', 'Current', 'The map as the game has it now', 0)]
+    for i, entry in enumerate(mapversions.versions(self.map)):
+        build = f' ({entry["build"]})' if entry.get('build') else ''
+        where = ('downloaded' if mapversions.downloaded(_maps_root(), entry)
+                 else f'downloaded when started, {entry["size"] / 1e6:.0f} MB')
+        items.append((entry['id'], entry['label'] + build, f'{entry.get("description") or "An older build"} ({where})',
+                      i + 2))
+    items.append(('CUSTOM', 'Custom .vpk', 'A map .vpk of your own, picked after Start: another build of this map, '
+                                           'or a different map', 1))
+    _version_items_kept[:] = items
+    return items
+
+
+def start_session(op, game, map_name, resolution, mods, map_file=None, map_fetch=None):
+    global _session
+    height = int(resolution)
+    screen = screen_size()
+    if screen and height > screen[1]:
+        height = screen[1]
+    session = gamelaunch.Session(game, PORT, map_name=map_name, size=(height * 16 // 9, height),
+                                 mods=mods == 'MODS', borderless=bool(screen) and height >= screen[1],
+                                 precache=sorted(set(rig_models()) | set(scene_prop_models())),
+                                 map_file=map_file, map_fetch=map_fetch)
+    try:
+        session.start()
+    except (OSError, RuntimeError) as error:
+        op.report({'ERROR'}, str(error))
+        return {'CANCELLED'}
+    _session = session
+    bpy.app.timers.register(_session_poll, first_interval=1.0)
+    return {'FINISHED'}
+
+
 class DLR_OT_game_start(bpy.types.Operator):
     bl_idname = 'dlr.game_start'
     bl_label = 'Start Deadlock'
@@ -6455,7 +6497,11 @@ class DLR_OT_game_start(bpy.types.Operator):
     map: bpy.props.EnumProperty(name='Map', items=(
         ('dl_hideout', 'Hideout', 'The hideout the game starts in (loads fastest)'),
         ('dl_midtown', 'Midtown', 'The match map (needs more memory)'),
-    ))
+    ), update=lambda self, context: setattr(self, 'version', 'CURRENT'))
+    version: bpy.props.EnumProperty(
+        name='Version', items=_map_version_items,
+        description='Which build of the map the session loads. Your game files stay as they are: another build is '
+                    'mounted for this session only')
     resolution: bpy.props.EnumProperty(name='Game Resolution', default='2160', items=(
         ('2160', '3840 x 2160', 'Sharpest viewport; renders up to 4K come from 4K frames (averaged down). Capped at '
                                 'the screen size: bigger renders are drawn at their own size (Render Properties > '
@@ -6471,29 +6517,78 @@ class DLR_OT_game_start(bpy.types.Operator):
     ))
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
+        mapversions.refresh(_maps_root())
+        return context.window_manager.invoke_props_dialog(self, confirm_text='Start')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column()
+        col.prop(self, 'map')
+        col.prop(self, 'version')
+        entry = mapversions.find(self.version)
+        if self.version == 'CUSTOM':
+            uitext.label(context, col, 'Start opens a file browser for the .vpk', icon='INFO')
+        elif entry and not mapversions.downloaded(_maps_root(), entry):
+            uitext.label(context, col, f'Downloads {entry["size"] / 1e6:.0f} MB first', icon='INFO')
+        if mapversions.manifest_state():
+            uitext.label(context, col, f'Other versions: {mapversions.manifest_state()}', icon='INFO')
+        col.prop(self, 'resolution')
+        col.prop(self, 'mods')
 
     def execute(self, context):
-        global _session
         game = game_dir()
         if not game or not os.path.isdir(game):
             self.report({'ERROR'}, 'Deadlock not found (set its folder in the add-on preferences)')
             return {'CANCELLED'}
-        height = int(self.resolution)
-        screen = screen_size()
-        if screen and height > screen[1]:
-            height = screen[1]
-        session = gamelaunch.Session(game, PORT, map_name=self.map, size=(height * 16 // 9, height),
-                                     mods=self.mods == 'MODS',
-                                     borderless=bool(screen) and height >= screen[1], precache=sorted(set(rig_models()) | set(scene_prop_models())))
-        try:
-            session.start()
-        except (OSError, RuntimeError) as error:
-            self.report({'ERROR'}, str(error))
+        if self.version == 'CUSTOM':
+            # a file path in a props dialog can't open the file browser (Blender T91656): a second operator does
+            bpy.ops.dlr.game_start_custom('INVOKE_DEFAULT', map=self.map, resolution=self.resolution,
+                                          mods=self.mods)
+            return {'FINISHED'}
+        entry = mapversions.find(self.version)
+        if entry is None:
+            return start_session(self, game, self.map, self.resolution, self.mods)
+        root = _maps_root()
+        return start_session(self, game, entry['map'], self.resolution, self.mods,
+                             map_fetch=lambda progress: mapversions.download(root, entry, progress))
+
+
+class DLR_OT_game_start_custom(bpy.types.Operator):
+    bl_idname = 'dlr.game_start_custom'
+    bl_label = 'Start with Map'
+    bl_description = ('Start Deadlock with a map .vpk of your own: another build of the Hideout or Midtown, or a '
+                      'different map, mounted for this session only')
+    bl_options = {'INTERNAL'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default='*.vpk', options={'HIDDEN'})
+    map: bpy.props.StringProperty(options={'HIDDEN'})
+    resolution: bpy.props.StringProperty(options={'HIDDEN'})
+    mods: bpy.props.StringProperty(options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        game = game_dir()
+        if not game or not os.path.isdir(game):
+            self.report({'ERROR'}, 'Deadlock not found (set its folder in the add-on preferences)')
             return {'CANCELLED'}
-        _session = session
-        bpy.app.timers.register(_session_poll, first_interval=1.0)
-        return {'FINISHED'}
+        path = bpy.path.abspath(self.filepath)
+        slug = mapversions.map_slug(path)
+        if slug is None:
+            self.report({'ERROR'}, f'{os.path.basename(path)} is not a map .vpk (no maps/<name>/world.vwrld_c '
+                                   'in it)')
+            return {'CANCELLED'}
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+                os.path.abspath(os.path.join(game, 'citadel', 'maps', f'{slug}.vpk'))):
+            path = None  # the game's own file: nothing to mount
+        if slug != self.map:
+            self.report({'INFO'}, f'{os.path.basename(self.filepath)} holds {slug}: starting on that map')
+        return start_session(self, game, slug, self.resolution or '1080', self.mods or 'DEFAULT', map_file=path)
 
 
 class DLR_OT_game_quit(bpy.types.Operator):
@@ -7282,7 +7377,8 @@ def _view_menu(self, context):
         self.layout.operator(DLR_OT_game_plate.bl_idname, icon='IMAGE_BACKGROUND')
 
 
-CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start, DLR_OT_game_quit,
+CLASSES = (DeadlockGameEngine, DLR_OT_game_connect, DLR_OT_game_disconnect, DLR_OT_game_start,
+           DLR_OT_game_start_custom, DLR_OT_game_quit,
            DLR_OT_game_pause, DLR_OT_game_add_model, DLR_OT_game_add_light,
            DLR_OT_game_pose_rig, DLR_OT_game_unpose_rig, DLR_PT_game_render, DLR_PT_game_motion_blur,
            DLR_PT_game_motion_blur_curve, DLR_PT_game_passes, DLR_PT_game,

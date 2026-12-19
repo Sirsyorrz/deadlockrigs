@@ -254,11 +254,15 @@ class Session:
     error = LoggedText()
 
     def __init__(self, game, port, size=(1920, 1080), mods=False, extra=(), map_name='dl_hideout', borderless=False,
-                 precache=()):
+                 precache=(), map_file=None, map_fetch=None):
         self.game = game
         self.port = port
         self.size = size
         self.map_name = map_name
+        # Another build of map_name (an older version, a user's .vpk, or a map the game doesn't have), mounted as
+        # the overlay's maps/<map_name>.vpk. map_fetch(progress) returns its path from the launch thread (download).
+        self.map_file = map_file
+        self.map_fetch = map_fetch
         self.borderless = borderless
         self.mods = mods
         self.extra = list(extra)
@@ -438,6 +442,34 @@ class Session:
                 pass
         # Meshes sent from Blender (gamemodel): a new file per edit, only of use to the session that made them.
         shutil.rmtree(os.path.join(self.game, *OVERLAY.split('/'), 'models', 'dlrigs'), ignore_errors=True)
+        shutil.rmtree(os.path.dirname(self.map_path()), ignore_errors=True)
+
+    def map_path(self):
+        return session_map_path(self.game, self.map_name)
+
+    def place_map(self):
+        """The session's map file where the game finds it first. A link where the file system allows one (no copy
+        of a ~1 GB map), else a copy."""
+        if self.map_fetch:
+            self.map_file = self.map_fetch(lambda text: setattr(self, 'status', text))
+        if not self.map_file:
+            return
+        target = self.map_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        log(f'map {self.map_name}: {self.map_file}')
+        try:
+            os.link(self.map_file, target)
+            return
+        except OSError:
+            pass
+        if os.name != 'nt':
+            try:
+                os.symlink(os.path.abspath(self.map_file), target)
+                return
+            except OSError:
+                pass
+        self.status = 'Copying the map'
+        shutil.copyfile(self.map_file, target)
 
     def client_status_path(self):
         return os.path.join(self.game, *OVERLAY.split('/'), 'pak01_dir.vpk')
@@ -536,6 +568,8 @@ class Session:
 
     def _launch(self):
         try:
+            self.place_map()
+            self.status = 'Starting Deadlock'
             self._start_game()
         except Exception as error:
             self._undo()
@@ -774,6 +808,10 @@ def _search_paths_block(lines):
         if depth <= 0 and '}' in code:
             return range(start + 1, i)
     return range(start + 1, len(lines))
+
+
+def session_map_path(game, map_name):
+    return os.path.join(game, *OVERLAY.split('/'), 'maps', f'{map_name}.vpk')
 
 
 def bridge_path(game):

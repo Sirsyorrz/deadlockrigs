@@ -75,6 +75,10 @@ def read_glb(path):
 
 
 def _map_vpk(game, map_name):
+    # a session's other build of the map (gamelaunch.Session.map_file) is what the game loads
+    session = gamelaunch.session_map_path(game or '', map_name)
+    if os.path.isfile(session):
+        return session
     return os.path.join(game or '', 'citadel', 'maps', f'{map_name}.vpk')
 
 
