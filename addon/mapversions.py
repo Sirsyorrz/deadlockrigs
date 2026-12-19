@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Other builds of the maps for game sessions: older versions hosted on the deadlockrigs `maps` release (listed in its
-maps.json, written by tools/mapversions.py) and map .vpk files the user picks. The session mounts the chosen file in
+maps.json) and map .vpk files the user picks. The session mounts the chosen file in
 its overlay folder, ahead of the game's own maps/<map>.vpk (gamelaunch.Session.map_file)."""
 import hashlib
 import json
