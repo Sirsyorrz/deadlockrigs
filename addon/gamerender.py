@@ -173,6 +173,9 @@ ARRIVED = 48.0
 # after a move waits PAWN_STREAM_IN seconds for the entities to arrive.
 PAWN_FOLLOW = 512.0
 PAWN_STREAM_IN = 0.5
+# Between render frames the clock is frozen: this many server ticks stream the entities in instead (Midtown, hero
+# moved 16000 units: puppet in at 3 ticks, patron crystal and beam by 8; worklog/scripts/game/tickstream.py)
+PAWN_STREAM_TICKS = 8
 SERVER_TICK = 1 / 64
 SETPOS_NUDGE = 2.0  # a paused game ticks for a puppet's ent_setpos for this long at most
 # A model without bones and no free pose slot moves by console only (ent_setpos/ent_setang, one server tick) and
@@ -2485,9 +2488,15 @@ class Link:
             self.con.send(*commands)
             self.pawn_at = target
             self.pawn_moved = time.time()
-            if self.paused or self.render_frame is not None:
+            if self.render_frame is not None and self.poses:
+                # Between render frames: a thaw here ran the clock ~0.5 s of real time, so world and effects
+                # jumped ahead at every far cut and every PAWN_FOLLOW a moving camera went (Discord 2026-12-19).
+                # Server ticks stream entities in too; advance() takes them back off the next steps.
+                self._step_ticks(PAWN_STREAM_TICKS)
+                self.render_nudged += PAWN_STREAM_TICKS * SERVER_TICK
+                self.pawn_moved -= PAWN_STREAM_IN
+            elif self.paused:
                 # Nothing streams in while the clock is frozen.
-                self.render_frame = None
                 self.thawed_until = self.pawn_moved + PAWN_STREAM_IN
                 self._hold_clock()
         return self.streaming()
@@ -2497,12 +2506,10 @@ class Link:
         return max(0.0, self.pawn_moved + PAWN_STREAM_IN - time.time())
 
     def follow_render(self, pos):
-        """follow() for a render frame. True when the hero moved: a cut far away mid-animation thaws the game clock
-        (entities only stream in while it runs, so effects jump ahead by about PAWN_STREAM_IN there)."""
-        if self.follow(pos) <= 0:
-            return False
-        self.render_frame = None
-        return True
+        """follow() for a render frame. True when the hero moved."""
+        before = self.pawn_at
+        self.follow(pos)
+        return self.pawn_at != before
 
     def _place(self, view):
         if self.bridge:
@@ -3869,13 +3876,17 @@ class Link:
         self._remove_entity(puppet.entity)
         self._save_spawned()
 
-    def send_poses(self, depsgraph, settle=0.0):
+    def send_poses(self, depsgraph, settle=0.0, ticks=0):
         """Send every puppet's current pose (evaluated armatures of this depsgraph). With settle, wait up to that long
-        until every moved entity has arrived (ent_setpos goes through the server; until then the pose may be culled)."""
+        until every moved entity has arrived (ent_setpos goes through the server; until then the pose may be culled).
+        ticks: between render frames (frozen clock), step up to that many server ticks while waiting."""
         end = time.time() + settle
         while True:
             if self._send_poses(depsgraph) or time.time() > end:
                 return
+            if ticks > 0:
+                ticks -= 1
+                self.nudge(spawning=True)
             time.sleep(0.05)
 
     def _send_poses(self, depsgraph):
@@ -4343,8 +4354,16 @@ class Link:
             self.render_frame = frame
             self.replay_seek(self.replay.game_time(frame, fps))
             return
-        step = None if self.render_frame is None else (frame - self.render_frame) / fps - self.render_nudged
-        self.render_nudged = 0.0
+        if self.render_frame is None:
+            step = None
+            self.render_nudged = 0.0
+        else:
+            span = (frame - self.render_frame) / fps
+            # Ticks run since the last frame (spawns, a far camera's stream-in) come off the steps, at most half of
+            # each: effects slow down a little over the next frames instead of stopping
+            paid = min(self.render_nudged, span * 0.5) if span > 0 else 0.0
+            self.render_nudged -= paid
+            step = span - paid
         if step is None or frame <= self.render_frame or step <= 0:
             state = self.poses.time(True, self.time_step)
         else:
@@ -5303,7 +5322,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             lk.sync_puppets(depsgraph, mesh_settle=0.0)
         if lk.puppets or lk.props:
             # Entities move through server ticks: wait before the clock stops; later frames move during the step.
-            lk.send_poses(depsgraph, settle=2.0 if first or moved else 0.0)
+            lk.send_poses(depsgraph, settle=2.0 if first or moved else 0.0, ticks=PAWN_STREAM_TICKS if moved else 0)
         lk.settle_toggles()
         time.sleep(max(lk.streaming(), lk.spawned_at + PROP_DRAW_IN - time.time()))
         lk.advance(frame_number, render.fps / render.fps_base)
