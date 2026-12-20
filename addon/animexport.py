@@ -332,6 +332,14 @@ def build_clip(context, arm, pak, path, first, last):
             bind_offset[b] = np.array(sk['m_bonePosParent'][i])
     rebuilt = {b for b in have if {'Twist', 'Cloth Follow'} & set(pbs[names[b]].constraints.keys())}
 
+    # weaponPivot binds far from the gun (Silver: 77.6 in over root_motion, weapon -77.6 back down) but in stock clips
+    # sits within inches of it, and the game turns it (aim layers, FollowBone to spine_3). A rig action that never
+    # keys the pivot leaves it at the bind, so the game swung the gun round on that lever (Ultik 2026-12-19): the
+    # pivot is written where the weapon keeps its stock offset, the gun itself where the rig has it
+    pivot = names.index('weaponPivot') if 'weaponPivot' in names else -1
+    gun = names.index('weapon') if 'weapon' in names else -1
+    repivot = pivot in have and gun in have and parents[gun] == pivot
+
     rot = np.zeros((count, len(names), 4))
     pos = np.zeros((count, len(names), 3))
     scale = np.ones((count, len(names)))
@@ -345,6 +353,8 @@ def build_clip(context, arm, pak, path, first, last):
         pose = [None] * len(names)
         for i in have:
             pose[i] = (root_travel if i in under_root else body) @ A @ frames[names[i]][f] @ offset[names[i]]
+        if repivot:
+            pose[pivot] = pose[gun] @ _matrix(stock.rot[sf, gun], stock.pos[sf, gun], stock.scale[sf, gun]).inverted()
         for b in roots:
             pose[b] = stock_model[sf][b]
         for b, p in enumerate(parents):
