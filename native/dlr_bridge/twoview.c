@@ -70,7 +70,9 @@ static struct {
     AddViewsFn add_views;
     int found, failed;
     uptr fog_vtable, scene_utils, device;
-    u64 session_fog;  // offset of the session's per-player CVolumetricFog array
+    u64 session_fog;  // offset of the session's per-player CVolumetricFog array, 0 until found
+    i64 fog_searched;  // when it was last looked for
+    int fog_logged;
     uptr fog_a, fog_b;  // A's (the session's player 0) and B's
     FogParamsFn fog_params;
     FogVolumeFn fog_volume[2];  // set, remove
@@ -141,7 +143,7 @@ static int swap_vtable_slot(uptr *slot, void *hook, void **original) {
 }
 
 // The objects pass B needs, found by class (main thread, first frame with view B on).
-static int second_find(uptr session) {
+static int second_find(void) {
     if (gTwo.found || gTwo.failed)
         return gTwo.found && !gTwo.failed;
     uptr scene = (uptr)GetModuleHandleW(L"scenesystem.dll"), rs = (uptr)GetModuleHandleW(L"rendersystemdx11.dll");
@@ -153,14 +155,6 @@ static int second_find(uptr session) {
     if (!gTwo.scene_utils || vtable_of(gTwo.scene_utils) != rtti_vtable(scene, ".?AVCSceneUtils@@") ||
         !gTwo.fog_vtable)
         return second_fail("view B: scenesystem classes not found (game update?)"), 0;
-    for (u64 at = 0; at < 0x8000 && !gTwo.session_fog; at += 8) {
-        uptr array = 0, fog = 0;
-        if (safe_read(session + at, &array, 8) && array && safe_read(array, &fog, 8) &&
-            vtable_of(fog) == gTwo.fog_vtable)
-            gTwo.session_fog = at;
-    }
-    if (!gTwo.session_fog)
-        return second_fail("view B: the session's fog not found (game update?)"), 0;
     uptr device_vtable = rtti_vtable(rs, ".?AVCRenderDeviceDx11@@"), data;
     u64 size;
     if (device_vtable && section_range(rs, ".data", &data, &size))
@@ -179,9 +173,36 @@ static int second_find(uptr session) {
     return 1;
 }
 
+// The session's fog array, looked for again every second until found. A Windows user (2026-12-17, game revision
+// 11337474) had none when B first turned on, which used to turn B off for good; B draws with A's fog meanwhile.
+static int second_fog_find(uptr session) {
+    if (gTwo.session_fog)
+        return 1;
+    i64 now;
+    QueryPerformanceCounter(&now);
+    if (gTwo.fog_searched && now - gTwo.fog_searched < gFrequency)
+        return 0;
+    gTwo.fog_searched = now;
+    for (u64 at = 8; at < 0x8000 && !gTwo.session_fog; at += 8) {
+        uptr array = 0, fog = 0;
+        if (safe_read(session + at, &array, 8) && array && safe_read(array, &fog, 8) &&
+            vtable_of(fog) == gTwo.fog_vtable)
+            gTwo.session_fog = at;
+    }
+    if (!gTwo.session_fog && !gTwo.fog_logged) {
+        gTwo.fog_logged = 1;
+        log_line("view B: the session's fog not found yet: B draws with the main view's fog until it is");
+    } else if (gTwo.session_fog && gTwo.fog_logged) {
+        log_line("view B: the session's fog found");
+    }
+    return gTwo.session_fog != 0;
+}
+
 // B's fog follows the session's: made again (with A's fog volumes) when the session's changes, as on a map load.
 // Also while B is off: the mirrored volumes point at their map's objects.
 static void second_fog(uptr session) {
+    if (!second_fog_find(session))
+        return;
     uptr *array = *(uptr **)(session + gTwo.session_fog);
     uptr fog_a = array ? array[0] : 0;
     if (fog_a == gTwo.fog_a)
@@ -280,7 +301,7 @@ static void *__fastcall add_views_hook(void *self, void *out, void *state, doubl
             gSecondStatus.state = 0;
         return gTwo.add_views(self, out, state, render_time, real_time, viewport, back);
     }
-    if (!second_find(session))
+    if (!second_find())
         return gTwo.add_views(self, out, state, render_time, real_time, viewport, back);
     second_fog(session);
     // The engine reads the loop state through the pointer; its size isn't known, the copy only has to cover it.
@@ -293,7 +314,7 @@ static void *__fastcall add_views_hook(void *self, void *out, void *state, doubl
     *(u64 *)(gTwo.state + LOOP_STATE_SWAPCHAIN) = gTwo.handle;
     typedef void(__fastcall * RenderStartFn)(void *);
     RenderStartFn render_start = (RenderStartFn)(*(uptr **)gTwo.view_render)[VIEW_RENDER_START_SLOT];
-    uptr *fogs = *(uptr **)(session + gTwo.session_fog);
+    uptr *fogs = gTwo.session_fog ? *(uptr **)(session + gTwo.session_fog) : 0;
     int swap_fog = gTwo.fog_b && fogs && fogs[0] == gTwo.fog_a;
     if (swap_fog)
         fogs[0] = gTwo.fog_b;
