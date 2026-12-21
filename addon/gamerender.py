@@ -115,6 +115,9 @@ LIGHTING_CLASSES = {'BarnLight', 'OmniLight', 'DirectionalLight', 'LightProbeVol
 # world with them over the world without. World x Shadows is the world as the Combined shows it. F12 only.
 SHADOW_LAYER = 'Shadows'
 RENDER_LAYERS = (*LAYER_CLASSES, SHADOW_LAYER)
+# Each Character: one more Characters layer per rig, named this + the armature's name, drawn with only its entities.
+CHARACTER_LAYER = 'Character '
+SOLO_MAX = 64  # entities one bridge solo can keep
 SHADOW_DARK = 1e-3  # world darker than this reads no shadow (the ratio is noise there)
 # The map's sky is skinned too (Hideout: objects 40000+ units out): characters stop here.
 CHARACTER_DEPTH_MAX = 32768.0
@@ -769,6 +772,13 @@ class PoseChannel:
         list shows them again. Bridges without it don't answer (TimeoutError)."""
         packet = b'DLRN' + struct.pack('<I', len(prefixes)) + b''.join(p.encode()[:63].ljust(64, b'\0')
                                                                     for p in prefixes)
+        return struct.unpack_from('<I', self._exchange(packet), 4)[0]
+
+    def solo(self, entities):
+        """Have the game draw only these entities' models (the rest folded to a point, put back after); an empty
+        list shows them all again. Bridges without it don't answer (TimeoutError)."""
+        entities = sorted(entities)[:SOLO_MAX]
+        packet = b'DLRO' + struct.pack(f'<I{len(entities)}I', len(entities), *entities)
         return struct.unpack_from('<I', self._exchange(packet), 4)[0]
 
     def client_move(self, entity, origin, angles):
@@ -2965,6 +2975,20 @@ class Link:
         self._remove_entity(prop.entity)
         self._save_spawned()
 
+    def rig_entities(self, scene, arm_name):
+        """The game entities that draw a rig: its puppet and the props of objects on it (its meshes drawn as our
+        models, things parented to it)."""
+        entities = set()
+        puppet = self.puppets.get(arm_name)
+        if puppet is not None and puppet.entity:
+            entities.add(puppet.entity)
+        for obj_name, prop in self.props.items():
+            obj = scene.objects.get(obj_name)
+            arm = puppet_armature(obj)
+            if prop.entity and arm is not None and arm.name == arm_name:
+                entities.add(prop.entity)
+        return entities
+
     def remove_spawned(self):
         if self.late and self.poses and self.con and self.con.alive:
             for late in self.late.values():
@@ -5132,7 +5156,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             if extra_pass is not None:
                 rgb = self.extra_passes.get(name, np.zeros((width * height, 3), np.float32))
                 extra_pass.rect.foreach_set(np.ascontiguousarray(rgb, np.float32).ravel())
-        for name in wanted_layers(depsgraph.view_layer):
+        for name in all_layers(scene, depsgraph.view_layer):
             layer_pass = passes.get(name)
             if layer_pass is not None:
                 rgba = layers[name][0] if name in layers else np.zeros((width * height, 4), np.float32)
@@ -5163,7 +5187,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
             self.register_pass(scene, renderlayer, 'Normal', 3, 'XYZ', 'VECTOR')
         if renderlayer.use_pass_emit:
             self.register_pass(scene, renderlayer, 'Emit', 3, 'RGB', 'COLOR')
-        for name in wanted_layers(renderlayer):
+        for name in all_layers(scene, renderlayer):
             self.register_pass(scene, renderlayer, name, 4, 'RGBA', 'COLOR')
         for kind in crypto.wanted_kinds(renderlayer):
             for i in range(crypto.pass_count(renderlayer)):
@@ -5335,6 +5359,8 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         use_dof = camera.data.dof.use_dof and camera.data.type == 'PERSP'
         layer = depsgraph.view_layer
         layer_names = wanted_layers(layer)
+        solos = {name: lk.rig_entities(scene, arm_name) for name, arm_name in character_layers(scene, layer).items()}
+        layer_names += list(solos)
         linear = scene.dlr_game_colour == 'LINEAR'
         views = {name: mode for name, mode, on in (('Normal', NORMAL_VIEW, layer.use_pass_normal),
                                                    ('Emit', EMISSION_VIEW, layer.use_pass_emit)) if on and characters}
@@ -5365,9 +5391,13 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                         self._warn_once(name, f'Deadlock (game): no {label} pass: {error}')
                 if layer_names:
                     try:
-                        game_layers = capture_layers(lk, view, layer_names, z, masks, linear)
+                        game_layers = capture_layers(lk, view, layer_names, z, masks, linear, solos)
                     except (OSError, TimeoutError) as error:
                         self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
+                    missing = [name for name in solos if name not in game_layers]
+                    if missing and game_layers:
+                        self._warn_once('solo', 'Deadlock (game): no layer of each character: this game\'s bridge '
+                                                'is older than the add-on (start Deadlock again from Blender)')
                 if characters and crypto.wanted_kinds(layer) and 'Characters' not in masks:
                     try:
                         masks['Characters'] = capture_character_mask(lk, view, z)
@@ -5615,6 +5645,22 @@ def wanted_layers(view_layer):
     return [name for name in RENDER_LAYERS if getattr(view_layer, f'dlr_game_layer_{name.lower()}', False)]
 
 
+def character_layers(scene, view_layer):
+    """{pass name: armature name} of the layer of each character (Each Character ticked): every Deadlock rig the
+    render shows."""
+    if not getattr(view_layer, 'dlr_game_layer_each_character', False):
+        return {}
+    shown = view_layer.objects
+    rigs = sorted(obj.name for obj in scene.objects if obj.type == 'ARMATURE' and not obj.hide_render
+                  and obj.name in shown and _arm_model(obj))
+    # a dot splits an EXR channel name into layer.pass.channel
+    return {CHARACTER_LAYER + name.replace('.', '_'): name for name in rigs}
+
+
+def all_layers(scene, view_layer):
+    return wanted_layers(view_layer) + (list(character_layers(scene, view_layer)) if scene is not None else [])
+
+
 def _load_linear(path):
     """A screenshot as linear float RGBA, rows bottom-up (Blender's order)."""
     img = bpy.data.images.load(path, check_existing=False)
@@ -5822,35 +5868,58 @@ def capture_frame(lk, view, linear=False):
     return capture_with_depth(lk, view)
 
 
-def capture_layers(lk, view, names, full_z, masks=None, linear=False):
+def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
     and nothing in the full frame (depth full_z) stands in front of them (character_alpha);
     Effects take their alpha from a black/white pair (effects_alpha), or 0 (Alpha Over adds them) on bridges
     without the forced clear, and are cut where the world hides them (effects_visibility). masks, if given, gets
-    the Characters layer's character_kept mask. linear: from the HDR scene colour (Scene Linear)."""
+    the Characters layer's character_kept mask. linear: from the HDR scene colour (Scene Linear). solos: {layer:
+    entities} of the character layers (CHARACTER_LAYER): the Characters layer with only those entities drawn; left
+    out if the bridge can't solo."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
+    solos = dict(solos or {})
+    if solos:
+        try:
+            lk.poses.solo(())
+        except (OSError, AttributeError):
+            solos = {}
+    names = [name for name in names if name in RENDER_LAYERS or name in solos]
     layers = {}
     world_z = None
+    boxes = None
+    soloing = False
     try:
         for name in names:
-            if name == 'Characters' and world_z is None:
+            character = name == 'Characters' or name in solos
+            if character and world_z is None:
                 lk.show_classes(LAYER_CLASSES['World'] | LIGHTING_CLASSES, classes)
                 time.sleep(LAYER_SETTLE)
                 _rgba, world_z = capture_with_depth(lk, view)
             if name == SHADOW_LAYER:
                 layers[name] = capture_shadows(lk, view, classes, linear)
                 continue
-            lk.show_classes(LAYER_CLASSES[name] | LIGHTING_CLASSES, classes)
+            if name in solos and not solos[name]:
+                layers[name] = (np.zeros(full_z.shape + (4,), np.float32), np.full(full_z.shape, np.inf, np.float32))
+                continue
+            if name in solos:
+                lk.poses.solo(solos[name])
+                soloing = True
+            elif soloing:
+                lk.poses.solo(())
+                soloing = False
+            lk.show_classes(LAYER_CLASSES['Characters' if character else name] | LIGHTING_CLASSES, classes)
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_frame(lk, view, linear)
             if name == 'World':
                 world_z = z
-            elif name == 'Characters':
-                kept = character_kept(lk, view, z, full_z, world_z)
-                if masks is not None:
+            elif character:
+                if boxes is None:
+                    boxes = character_boxes(lk)
+                kept = character_kept(lk, view, z, full_z, world_z, boxes)
+                if masks is not None and name == 'Characters':
                     masks[name] = kept
                 alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes, linear)
                 rgba[..., :3] *= inside[..., None]
@@ -5869,6 +5938,11 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False):
                 rgba *= effects_visibility(rgba, full, without)[..., None]
             layers[name] = (rgba, z)
     finally:
+        if soloing:
+            try:
+                lk.poses.solo(())
+            except OSError:
+                pass
         lk.show_classes(None)
         time.sleep(LAYER_SETTLE)
     return layers
@@ -5981,21 +6055,29 @@ def in_boxes(points, boxes, margin):
     return inside
 
 
-def character_kept(lk, view, z, full_z, world_z=None):
+def character_boxes(lk):
+    """skinned_boxes no bigger than CHARACTER_BOX_MAX, or None if the console can't list them."""
+    try:
+        boxes = skinned_boxes(lk)
+    except (OSError, TimeoutError):
+        return None
+    return boxes[(boxes[:, 1] - boxes[:, 0]).max(axis=1) <= CHARACTER_BOX_MAX]
+
+
+def character_kept(lk, view, z, full_z, world_z=None, boxes=None):
     """Pixels of a characters-only frame (depth z) that show in the full frame (depth full_z): short of the sky
     (CHARACTER_DEPTH_MAX) with nothing in front in the full frame (HOLDOUT_SLACK) or in a world-only frame (depth
     world_z, WORLD_DEPTH_EPS), and inside the bounds of a skinned object no bigger than CHARACTER_BOX_MAX (the
     Hideout's sky domes come as near as ~20000 units through its windows). Hard 0/1: the game draws no AA on their
-    edges."""
+    edges. boxes: character_boxes, when known."""
     in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
     kept = (z < CHARACTER_DEPTH_MAX) & (z <= in_front)
     if world_z is not None:
         kept &= z <= world_z * np.float32(1.0 + WORLD_DEPTH_EPS)
-    try:
-        boxes = skinned_boxes(lk)
-    except (OSError, TimeoutError):
+    if boxes is None:
+        boxes = character_boxes(lk)
+    if boxes is None:
         return kept
-    boxes = boxes[(boxes[:, 1] - boxes[:, 0]).max(axis=1) <= CHARACTER_BOX_MAX]
     rows, cols = np.nonzero(kept)
     if rows.size:
         points = view_points(z, view)[rows, cols]
@@ -7230,6 +7312,8 @@ class DLR_PT_game_passes(bpy.types.Panel):
         col = layout.column(heading='Layers')
         for name in RENDER_LAYERS:
             col.prop(context.view_layer, f'dlr_game_layer_{name.lower()}')
+            if name == 'Characters':
+                col.prop(context.view_layer, 'dlr_game_layer_each_character')
         layout.prop(context.view_layer, 'dlr_game_viewport_layer', text='Viewport')
         col = layout.column(heading='Cryptomatte')
         col.prop(context.view_layer, 'use_pass_cryptomatte_object', text='Object')
@@ -7573,6 +7657,11 @@ def register():
     for name, description in LAYER_DESCRIPTIONS.items():
         setattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}', bpy.props.BoolProperty(
             name=name, description=description, update=_layers_changed))
+    bpy.types.ViewLayer.dlr_game_layer_each_character = bpy.props.BoolProperty(
+        name='Each Character', update=_layers_changed,
+        description='One more Characters pass per Deadlock rig in the render ("Character <rig>"), drawn with only '
+                    'that rig and what is parented to it, held out like the Characters layer. Three more game '
+                    'frames per rig (F12 only)')
     bpy.types.ViewLayer.dlr_game_viewport_layer = bpy.props.EnumProperty(
         name='Viewport Layer', default='ALL',
         items=[('ALL', 'All', 'The whole game frame')]
@@ -7780,6 +7869,7 @@ def unregister():
     for name in LAYER_DESCRIPTIONS:
         delattr(bpy.types.ViewLayer, f'dlr_game_layer_{name.lower()}')
     del bpy.types.ViewLayer.dlr_game_viewport_layer
+    del bpy.types.ViewLayer.dlr_game_layer_each_character
     for key in ('rigs', 'models', 'lights'):
         delattr(bpy.types.WindowManager, f'dlr_game_list_{key}')
     del bpy.types.Object.dlr_game_light_fog

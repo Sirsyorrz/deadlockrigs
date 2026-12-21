@@ -691,6 +691,146 @@ static void pose_node(uptr node) {
     }
 }
 
+// Solo (a render layer of one character): every model node whose entity isn't in the list draws folded to a point.
+// The game skips rebuilding bones it thinks are current (a frozen clock), so a hidden node's own bones are kept and
+// put back once it's shown again; the game rebuilding them meanwhile (any scale not 0) takes a new copy.
+#define SOLO_MAX 64
+#define SAVE_SLOTS 4096
+#define SAVE_POOL (32u << 20)
+#define SOLO_RESTORE_SECONDS 2
+static struct {
+    volatile u32 count;
+    u32 index[SOLO_MAX];
+} gSolo;
+struct Saved {
+    uptr node;
+    float *bones;
+    u32 count, capacity, shown;
+};
+static struct Saved gSaved[SAVE_SLOTS];
+static volatile u32 gSaveLock, gSavedUsed, gSavedHidden;
+static volatile i64 gSoloOnAt;
+static u8 *gSavePool;
+static u64 gSavePoolUsed;
+
+// A transform slot's entity left out of the solo: drawn at scale 0 where it stands.
+static void solo_matrix(u32 index, float m[12]) {
+    u32 count = __atomic_load_n(&gSolo.count, __ATOMIC_ACQUIRE);
+    if (!count)
+        return;
+    for (u32 i = 0; i < count && i < SOLO_MAX; i++)
+        if (gSolo.index[i] == index)
+            return;
+    for (u32 row = 0; row < 3; row++)
+        m[row * 4] = m[row * 4 + 1] = m[row * 4 + 2] = 0.0f;
+}
+
+static void solo_request(const u8 *packet, u32 n) {
+    u32 count = *(const u32 *)(packet + 4);
+    if (count > SOLO_MAX || n != 8 + count * 4)
+        return;
+    __atomic_store_n(&gSolo.count, 0, __ATOMIC_RELEASE);
+    memcpy(gSolo.index, packet + 8, count * 4);
+    __atomic_store_n(&gSolo.count, count, __ATOMIC_RELEASE);
+}
+
+static u32 node_index(uptr node) {
+    uptr owner, identity;
+    u32 handle;
+    if (!safe_read(node + NODE_OWNER, &owner, 8) || !owner || !safe_read(owner + ENTITY_IDENTITY, &identity, 8) ||
+        !identity || !safe_read(identity + IDENTITY_HANDLE, &handle, 4))
+        return 0;
+    return handle & 0x7fff;
+}
+
+static struct Saved *saved_entry(uptr node, int create) {
+    u32 at = (u32)(((node >> 4) * 2654435761u) % SAVE_SLOTS);
+    for (u32 i = 0; i < SAVE_SLOTS; i++, at = (at + 1) % SAVE_SLOTS) {
+        if (gSaved[at].node == node)
+            return &gSaved[at];
+        if (!gSaved[at].node) {
+            if (!create || gSavedUsed >= SAVE_SLOTS / 2)
+                return 0;
+            gSaved[at].node = node;
+            gSaved[at].shown = 1;
+            gSavedUsed++;
+            return &gSaved[at];
+        }
+    }
+    return 0;
+}
+
+static void solo_node(uptr node, int fresh) {
+    u32 count = fresh ? __atomic_load_n(&gSolo.count, __ATOMIC_ACQUIRE) : 0;
+    if (!count && !__atomic_load_n(&gSavedUsed, __ATOMIC_ACQUIRE))
+        return;
+    float *bones = *(float **)(node + NODE_MODEL_STATE + STATE_BONES);
+    u32 n = *(u32 *)(node + NODE_MODEL_STATE + STATE_BONE_COUNT);
+    if (!bones || !n || n > MAX_BONES)
+        return;
+    int keep = 1;
+    if (count) {
+        u32 index = node_index(node);
+        keep = 0;
+        for (u32 i = 0; i < count && i < SOLO_MAX && !keep; i++)
+            keep = index && gSolo.index[i] == index;
+    }
+    i64 now;
+    QueryPerformanceCounter(&now);
+    if (count)
+        gSoloOnAt = now;
+    while (__atomic_exchange_n(&gSaveLock, 1, __ATOMIC_ACQUIRE))
+        ;
+    // Shown nodes are put back on their next frame; ones that never come back (removed entities) are let go.
+    if (!count && (!gSavedHidden || now - gSoloOnAt > SOLO_RESTORE_SECONDS * gFrequency)) {
+        if (gSavedUsed)
+            memset(gSaved, 0, sizeof(gSaved));
+        gSavedUsed = gSavedHidden = 0;
+        gSavePoolUsed = 0;
+        __atomic_store_n(&gSaveLock, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    struct Saved *s = saved_entry(node, !keep);
+    int built = 0;
+    for (u32 i = 0; i < n && !built; i++)
+        built = bones[i * 8 + 3] != 0.0f;
+    if (s && keep && !s->shown) {
+        if (!built)
+            memcpy(bones, s->bones, (s->count < n ? s->count : n) * 32);
+        s->shown = 1;
+        gSavedHidden--;
+    } else if (s && !keep) {
+        if (built || s->shown) {
+            if (s->capacity < n) {
+                if (!gSavePool)
+                    gSavePool = VirtualAlloc(0, SAVE_POOL, 0x3000, 0x04);
+                if (!gSavePool || gSavePoolUsed + n * 32 > SAVE_POOL) {
+                    __atomic_store_n(&gSaveLock, 0, __ATOMIC_RELEASE);
+                    return;  // out of room: left drawn rather than lost
+                }
+                s->bones = (float *)(gSavePool + gSavePoolUsed);
+                s->capacity = n;
+                gSavePoolUsed += n * 32;
+            }
+            memcpy(s->bones, bones, n * 32);
+            s->count = n;
+            if (s->shown)
+                gSavedHidden++;
+            s->shown = 0;
+        }
+        // Scale 0 alone leaves triangles spanning between bones: every bone goes to the first one too. Culling uses
+        // the model's bounds about the entity, not its bones, so the hook keeps running for the node.
+        float x = bones[0], y = bones[1], z = bones[2];
+        for (u32 i = 0; i < n; i++) {
+            bones[i * 8] = x;
+            bones[i * 8 + 1] = y;
+            bones[i * 8 + 2] = z;
+            bones[i * 8 + 3] = 0.0f;
+        }
+    }
+    __atomic_store_n(&gSaveLock, 0, __ATOMIC_RELEASE);
+}
+
 #define QUERY_CHUNK 256
 struct Query {
     char magic[4];
@@ -765,6 +905,7 @@ static void place_transforms(void) {
         u32 index;
         if (!slot->active || !slot->transform || !slot_matrix(slot, m, &node, &index))
             continue;
+        solo_matrix(index, m);
         uptr object = live_scene_object(node, index);
         slot->object = object;
         if (!object || floats_equal((const float *)(object + SCENE_OBJECT_MATRIX), m, 12))
@@ -784,8 +925,10 @@ static void __fastcall bounds_hook(uptr object) {
             float m[12];
             uptr node;
             u32 index;
-            if (slot->object == object && slot->active && slot->transform && slot_matrix(slot, m, &node, &index))
+            if (slot->object == object && slot->active && slot->transform && slot_matrix(slot, m, &node, &index)) {
+                solo_matrix(index, m);
                 memcpy((void *)(object + SCENE_OBJECT_MATRIX), m, sizeof(m));
+            }
         }
     }
     gBoundsOriginal(object);
@@ -810,8 +953,10 @@ static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
     u64 result = gSkeletonOriginal(node, mask, r8, r9);
     i64 now;
     QueryPerformanceCounter(&now);
-    if (now - gLastPacket <= RELEASE_AFTER * gFrequency)
+    int fresh = now - gLastPacket <= RELEASE_AFTER * gFrequency;
+    if (fresh)
         pose_node(node);
+    solo_node(node, fresh);
     return result;
 }
 
@@ -2599,6 +2744,15 @@ static DWORD WINAPI net_thread(void *arg) {
             hide_request(packet, (u32)n);
             u8 reply[8] = {'D', 'L', 'R', 'N'};
             u32 count = gHide.count;
+            memcpy(reply + 4, &count, 4);
+            sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
+            continue;
+        }
+        if (n >= 8 && bytes_equal(packet, (const u8 *)"DLRO", 4)) {
+            // count u32, count x entity index u32 (count 0: everything again) -> "DLRO", count now solo
+            solo_request(packet, (u32)n);
+            u8 reply[8] = {'D', 'L', 'R', 'O'};
+            u32 count = gSolo.count;
             memcpy(reply + 4, &count, 4);
             sendto(s, (const char *)reply, sizeof(reply), 0, &from, from_len);
             continue;

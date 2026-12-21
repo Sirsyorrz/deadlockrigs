@@ -54,7 +54,7 @@ game. Runs as a local offline session (no matchmaking, no VAC).
 - F12 and animation renders from the game, with depth of field and motion blur
 - Renders bigger than your screen: the game draws at the output size (8K, 16K), with optional 2x supersampling
 - EXR-ready output: Scene Linear colour (the game's HDR before tonemap), Z, Mist, Normal, Emission and Cryptomatte
-  passes, and separate World, Characters and Effects layers with alpha
+  passes, and separate World, Characters (also one per rig) and Effects layers with alpha
 - Your own Blender meshes and materials drawn and lit in the game (Mesh in Game), plus game models and lights
 - Replays: play a `.dem`, download one by match ID or watch a live match, scrubbed from the Blender timeline, with
   your rigs and props in it
