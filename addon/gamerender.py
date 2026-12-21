@@ -4068,7 +4068,12 @@ class Link:
             if client:
                 self.poses.client_move(puppet.entity, anchor, (0.0, 0.0, 0.0))
             else:
-                self.con.send('ent_setpos {} {:.2f} {:.2f} {:.2f}'.format(puppet.entity, *anchor))
+                commands = ['ent_setpos {} {:.2f} {:.2f} {:.2f}'.format(puppet.entity, *anchor)]
+                if puppet.origin is None:
+                    # prop_dynamic_create lines the prop up with the surface the hero looks at (a wall: pitch
+                    # -90), and the pose doesn't turn the culling box: a lying box culls the head up close.
+                    commands.append(f'ent_setang {puppet.entity} 0 0 0')
+                self.con.send(*commands)
                 self.setpos_at = time.time()
             puppet.origin = anchor
         try:
