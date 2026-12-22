@@ -404,6 +404,19 @@ _loading = {}
 _load_error = ['']
 
 
+def _match_drawn(state, info, map_name):
+    """The game shows the demo's match, not the map it is still leaving."""
+    start = info['server_start_tick']
+    if state['tickcount'] < start:
+        return False
+    if len(state['pawns']) >= 2:
+        return True
+    # a demo with one player: alone in the Hideout is one pawn too, possibly with the same entity index
+    expected = {p['pawn'] for p in info['players'] if p.get('pawn') and p.get('hero_id')}
+    return (len(expected) == 1 and {p['entity'] for p in state['pawns']} == expected
+            and state['tickcount'] <= start + info['ticks'] and map_name != 'dl_hideout')
+
+
 def _load_poll():
     """After playdemo: reconnect once the game draws again, then wait for the match's heroes."""
     r = _loading
@@ -422,7 +435,7 @@ def _load_poll():
         state = lk.poses.pawns()
     except OSError:
         return 0.5
-    if state['tickcount'] < r['info']['server_start_tick'] or len(state['pawns']) < 2:
+    if not _match_drawn(state, r['info'], lk.loaded_map):
         return 0.5
     path, info, game_time = r['path'], r['info'], r.get('game_time')
     _loading.clear()
