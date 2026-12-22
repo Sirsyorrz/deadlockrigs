@@ -40,11 +40,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import collision, crypto, dof, gamelaunch, gamemodel, gamevolume, mapversions, matbake, modelgeo, uitext
+from .gamecommon import BLENDER_FROM_GAME, CLIENT_ONLY, GAME_FROM_BLENDER, UNIT, LateSpawn
+from .gamelights import LIGHT_FOG_KEY, LIGHT_KEY, LIGHT_STRUCT, Lights, light_entity, wants_game_light
 from .riglight import MAP_COLLECTION_KEYS, MAP_OBJECT_KEYS
 
-UNIT = 0.0254
-GAME_FROM_BLENDER = Matrix.Diagonal((1 / UNIT, 1 / UNIT, 1 / UNIT, 1)) @ Matrix.Rotation(math.pi / 2, 4, 'Z')
-BLENDER_FROM_GAME = GAME_FROM_BLENDER.inverted()
 MIN_VFOV = 50.0
 MAX_VFOV = 120.0
 # Game units the camera may go to: past these the game kills the hero for leaving the play area. Probed on the
@@ -87,7 +86,6 @@ _QUERY_HEAD = struct.Struct('<4sIIIIif3f96s')  # DLRQ: found, total, first, coun
 _BIND_BONE = struct.Struct('<8fi60s')
 _CLIENT_HEAD = struct.Struct('<4sIII64s')  # request, op, entity index, classname
 _CLIENT_REPLY = struct.Struct('<4sIIIi64s')  # request, state, available, entity index, message
-CLIENT_ONLY = 0x4000  # entity indices from here on are the client's own (no server has them)
 _TIME_REPLY = struct.Struct('<4sIIId')
 _PAWNS_HEAD = struct.Struct('<ifI')
 _PAWN_STATE = struct.Struct('<I3f3f100s')
@@ -200,8 +198,6 @@ HIDDEN_DROP = 8000.0
 MOTION_BLUR_STEPS = 8  # captures per blurred frame while EEVEE's Steps field is at its default 1
 CONSOLE_NUDGES = 8  # server ticks a paused game gets for a console move or removal (a puppet's took ~7)
 PROP_KEY = 'dlr_game_model'  # object property: the game model the game draws at that object
-LIGHT_KEY = 'dlr_game_light'  # Object.dlr_game_light: the game draws a light at this Blender light
-LIGHT_FOG_KEY = 'dlr_game_light_fog'  # Object.dlr_game_light_fog: how strongly that light lights the game's fog
 MESH_KEY = 'dlr_game_mesh'  # Object.dlr_game_mesh (on by default): the game draws this object's mesh as a model
 NPR_KEY = 'dlr_game_npr'  # Object.dlr_game_npr: that model's materials are lit like a hero's (NPR), not a prop's
 # Object.dlr_game_rig_meshes (armatures, on by default): the rig's own meshes are drawn as models (face rig: shape
@@ -211,9 +207,6 @@ MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}
 # A changed mesh is exported again once it has been still this long: an edit or a drag would otherwise make a model
 # (and a new entity) per step.
 MESH_SETTLE = 0.4
-# A shadowed game light keeps the shadow views of where it was spawned: moved, it shadows whatever is now further
-# away than in those views (moved up, the floor under it goes dark). It is spawned again once it stops moving.
-LIGHT_SETTLE = 0.3
 # citadel_hud_visible 0 alone leaves the own health bar (shown once the hero leaves the Hideout's main room) and the
 # health bars over units: photomode hides both, cl_drawhud 0 (cheat) the rest of the HUD layer. The game fades heroes
 # near the camera (a long lens up close loses the hero); the near opacities at 1 turn that off.
@@ -831,7 +824,7 @@ class PoseChannel:
     def client_light(self, entity, want, was=None):
         """Change a client-only light_omni2's settings in place (light_struct packing). With was (what it has now)
         the bridge checks the game's fields hold that first and the call waits: ValueError if they don't."""
-        body = (was if was is not None else bytes(_LIGHT_KEYS.size)) + want
+        body = (was if was is not None else bytes(LIGHT_STRUCT.size)) + want
         self._client(4, entity, body=body, wait=was is not None)
 
     def track_light(self, entity):
@@ -1125,10 +1118,7 @@ def wants_game_mesh(obj, map_parts=None):
 def shown(obj):
     """The game draws it now: shown in the viewport or, during a render, in the render (which takes objects hidden
     in the viewport too, as Blender's own engines do)."""
-    lk = _link
-    if lk is not None and lk.render_shown is not None:
-        return obj.name in lk.render_shown
-    return obj.visible_get()
+    return obj.visible_get() if _link is None else _link.shown(obj)
 
 
 def kept(obj):
@@ -1333,159 +1323,12 @@ class GameProp:
         return None
 
 
-# Game light units (tools/map_environment.py, checked against the game's own lights): brightness is log2 of the
-# intensity, 1 = a Blender light of LIGHT_WATTS seen from 100 units. The game reads only brightness (brightness_lumens
-# is ignored when spawned).
-LIGHT_REFERENCE = 100.0
-LIGHT_WATTS = 4 * math.pi ** 2 * (UNIT * LIGHT_REFERENCE) ** 2
-LIGHT_NAME = 'dlrlight'  # targetname prefix of the lights Blender spawns
-PROP_NAME = 'dlrprop'  # and of its game models (Add Game Model)
-GAME_LIGHT_TYPES = ('SPOT', 'POINT', 'AREA')
-
-
-def wants_game_light(obj):
-    # A registered property: since Blender 5 it is stored apart from custom properties, obj.get() doesn't see it.
-    return obj is not None and obj.type == 'LIGHT' and getattr(obj, LIGHT_KEY, False)
-
-
-def _linear_to_srgb(c):
-    c = min(max(c, 0.0), 1.0)
-    return c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
-
-
-def light_entity(obj):
-    """The game light an evaluated Blender light stands for: (classname, keyvalues, origin, angles), positions in
-    game units, angles (pitch, yaw, roll). Spots and points become light_omni2, a spot's with its cone (an omni2's
-    outer_angle is a half angle and defaults to a narrow cone, hence a point's 180s), area lights light_rect.
-    Range: the light's custom distance, else where it has faded to 1/256 of its brightness at 100 units."""
-    light = obj.data
-    world = GAME_FROM_BLENDER @ obj.matrix_world
-    eye, rot, _ = world.decompose()
-    rot = rot.to_matrix()
-    # Blender lamps shine down their -Z with +Y up; game lights along +X with +Z up (+Y to the left).
-    forward, left, up = rot @ Vector((0, 0, -1)), rot @ Vector((-1, 0, 0)), rot @ Vector((0, 1, 0))
-    roll, pitch, yaw = Matrix((forward, left, up)).transposed().to_euler('XYZ')
-    angles = (math.degrees(pitch), math.degrees(yaw), math.degrees(roll))
-    linear = max(light.energy, 1e-6) * 2 ** light.exposure / LIGHT_WATTS
-    if light.type == 'AREA':
-        # Blender's area light is 4x as bright straight ahead as a point light of the same power (map_environment
-        # brings rects in at a quarter of a point's watts)
-        linear *= 4
-    color = Vector(light.color)
-    if light.use_temperature:
-        color *= Vector(light.temperature_color)
-    # The game colour is 0-255: what a warm temperature pushes past 1 goes into the brightness instead.
-    peak = max(max(color), 1e-6)
-    if peak > 1:
-        color /= peak
-        linear *= peak
-    if light.use_custom_distance:
-        reach = light.cutoff_distance / UNIT
-    else:
-        reach = min(max(LIGHT_REFERENCE * math.sqrt(256 * linear), 64.0), 16384.0)
-    fog = getattr(obj.original, LIGHT_FOG_KEY, 0.0)
-    keys = {'color': ' '.join(str(round(255 * _linear_to_srgb(c))) for c in color), 'colormode': '0',
-            'directlight': '2', 'enabled': '1', 'castshadows': '1' if light.use_shadow else '0',
-            'range': f'{reach:.1f}', 'skirt': '0.1', 'fog': '1' if fog > 0 else '0'}
-    if fog > 0:
-        # a base 2 logarithm, like brightness (map lights: VRF SceneLight.BarnFogIntensity)
-        keys.update({'fogstrength': f'{math.log2(fog):.4f}', 'fogscale': '1'})
-    if light.type == 'AREA':
-        # a rect's size_params are its half width and half height along the game light's +Y and +Z (Blender's -X
-        # and +Y). It lights the half space in front of it. Its shape key isn't an outline: shape 1 drops the cosine
-        # falloff (twice as bright at grazing angles, any size), so a disk goes out as a rect of the same area.
-        scale = obj.matrix_world.to_scale()
-        round_area = math.sqrt(math.pi / 4) if light.shape in {'DISK', 'ELLIPSE'} else 1.0
-        wide = light.size * abs(scale.x) * round_area
-        high = (light.size_y if light.shape in {'RECTANGLE', 'ELLIPSE'} else light.size) * abs(scale.y) * round_area
-        keys.update({'size_params': f'{max(wide / 2 / UNIT, 0.05):.2f} {max(high / 2 / UNIT, 0.05):.2f} 0.05',
-                     'shape': '0', 'brightness': f'{math.log2(linear):.4f}'})
-        return 'light_rect', keys, tuple(eye), angles
-    radius = light.shadow_soft_size / UNIT
-    size = max(2 * radius, 0.1)
-    keys['size_params'] = f'{size:.2f} {size:.2f} {size:.2f}'
-    if light.type == 'SPOT':
-        # An omni2 cone, not a light_barn: a spawned barn that casts shadows and isn't aimed straight down lights
-        # only the half of its pool behind the lamp (castshadows 2 keeps the pool but loses object shadows).
-        # The cone is round: a spot scaled unevenly stays round in the game.
-        half = math.degrees(min(light.spot_size, math.pi)) / 2
-        keys.update({'outer_angle': f'{half:.3f}',
-                     'inner_angle': f'{half * (1 - min(max(light.spot_blend, 0.0), 1.0)):.3f}'})
-    else:
-        keys.update({'inner_angle': '180', 'outer_angle': '180'})
-    classname, origin = 'light_omni2', eye
-    keys['brightness'] = f'{math.log2(linear):.4f}'
-    return classname, keys, tuple(origin), angles
+PROP_NAME = 'dlrprop'  # targetname prefix of the models Blender spawns (Add Game Model)
 
 
 class NotNearYet(TimeoutError):
     """The server made the prop but the client hasn't got it: it is outside the area the game draws, far from the
     game camera. It shows by itself once the view gets near; the panel lists it as waiting, not as an error."""
-
-
-class LateSpawn:
-    """A spawn that timed out: a prop (what = model, extra = entities of it before) or a light (what = targetname,
-    extra = its (classname, keys))."""
-
-    def __init__(self, kind, what, extra, name=None):
-        self.kind, self.what, self.extra, self.name = kind, what, extra, name
-        self.entity = None  # a prop the server has made but the client hasn't got (yet)
-        self.origin = None  # where it was last sent to, meanwhile
-        self.distance = None  # metres from the game camera, while it waits for the camera to come near
-        self.until = time.time() + 60.0
-        self.next_check = 0.0
-
-
-_LIGHT_KEYS = struct.Struct('<4B4i8f')  # bridge.c struct LightKeys
-# what light_struct carries: a change to any other key (the fog strength) spawns the light again
-LIGHT_STRUCT_KEYS = {'color', 'colormode', 'directlight', 'castshadows', 'fog', 'brightness', 'skirt', 'size_params',
-                     'range', 'inner_angle', 'outer_angle'}
-
-
-def light_struct(keys):
-    """light_entity keys as the bridge's struct LightKeys (what it can change in place)."""
-    r, g, b = (int(v) for v in keys['color'].split())
-    return _LIGHT_KEYS.pack(r, g, b, 255, int(keys['colormode']), int(keys['directlight']), int(keys['castshadows']),
-                            int(keys['fog']), float(keys['brightness']), float(keys['skirt']),
-                            *(float(v) for v in keys['size_params'].split()), float(keys['range']),
-                            float(keys['inner_angle']), float(keys['outer_angle']))
-
-
-class GameLight:
-    """A runtime light entity kept at a Blender light. Moves go by console (ent_setpos/ent_setang, a server tick
-    later); any other change (energy, colour, cone, shadows) spawns it again, or for a client-only light is made in
-    place by the bridge."""
-
-    toggle_inputs = ('Enable', 'Disable')  # light_omni2 is a CBarnLight: no TurnOn/TurnOff
-
-    def __init__(self, obj_name, entity, name, spec):
-        self.obj_name, self.entity, self.name, self.spec = obj_name, entity, name, spec
-        # A client light's range changed in place to below what it was spawned with shadows its whole -Z cube face
-        # (a dark square under it), so an in-place range never goes below this.
-        self.spawn_range = spec[1]['range']
-        self.sent = None  # (origin, angles)
-        self.turned_off = False
-        self.moved_at = None  # moved away from where it was spawned, with shadows: spawn it again
-
-    def differs(self, origin, angles):
-        old = self.sent
-        return old is None or math.dist(origin, old[0]) > 0.01 or max(
-            abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01
-
-    def moved(self, origin, angles):
-        differs = self.differs(origin, angles)
-        self.sent = (origin, angles)
-        return differs
-
-    def commands(self, origin, angles):
-        out = []
-        old = self.sent
-        if old is None or math.dist(origin, old[0]) > 0.01:
-            out.append('ent_setpos {} {:.3f} {:.3f} {:.3f}'.format(self.entity, *origin))
-        if old is None or max(abs((a - b + 180) % 360 - 180) for a, b in zip(angles, old[1])) > 0.01:
-            out.append('ent_setang {} {:.3f} {:.3f} {:.3f}'.format(self.entity, *angles))
-        self.sent = (origin, angles)
-        return out
 
 
 VOLUME_KEY = 'dlr_game_volume'  # Object.dlr_game_volume (smoke domains, VDB volumes): the game draws the volume
@@ -2397,13 +2240,12 @@ class Link:
         self.puppets = {}  # armature name -> Puppet
         self.props = {}  # object name -> GameProp
         self.meshes = {}  # object name -> GameMesh: objects whose own mesh is in the game
-        self.lights = {}  # object name -> GameLight
+        self.lights = Lights(self)
         self.effects = {}  # effect holder name -> GameEffect
         self.effect_head_start = 0.0  # seconds younger effects are fired (retime_effects)
         self.effect_ages = True  # the bridge reads an effect's age (older ones say "bad request")
         self.pulse_lead = 0.0  # seconds a paused demo's pulse runs a new effect (_pulse_effects)
         self.effect_count = 0
-        self.light_count = 0
         self.volume_channel = None  # VolumeChannel once a volume is in the game
         self.volume_key = None  # what the last volume file was made from
         self.prop_count = 0
@@ -2445,7 +2287,6 @@ class Link:
         # The viewport shows no stream frame set up before this bridge view number: a seek replays the demo from
         # its last full packet and steps through the preroll, all drawn, and that is a jump back and forth.
         self.frames_after = 0
-        self.light_in_place = True  # True: untried, 'checked', False: the bridge can't (respawn instead)
         self.settle_nudges = 0
         self.frames_error = ''  # why the bridge's frame capture didn't start
         # Two Rendered viewports: region A (the one through the camera) drives the main view, region B a second
@@ -2476,7 +2317,7 @@ class Link:
         """A demo plays: there is no server, so models, rigs and lights are client-only entities the bridge makes."""
         return self.replay is not None
 
-    def _remove_entity(self, entity):
+    def remove_entity(self, entity):
         if entity >= CLIENT_ONLY:
             try:
                 self.poses.client_remove(entity)
@@ -2631,7 +2472,8 @@ class Link:
         self.show_classes(None)
         if self.poses:
             self.remove_leftovers()
-            self.remove_leftover_lights()
+            self.lights.remove_leftovers()
+            self.remove_leftover_props()
             self.hide_player()
         if self.bridge is None:
             self.con.send(*SETUP)
@@ -2826,7 +2668,7 @@ class Link:
         if bound is None:
             raise TimeoutError(f'the game did not spawn {model}')
         if not bound['count']:
-            self._remove_entity(bound['entity'])
+            self.remove_entity(bound['entity'])
             raise ValueError('the map did not load this model: quit Deadlock and start it again from Blender '
                              '(Start Deadlock loads every rig\'s model)')
         names, parents, inv_binds = self.poses.skeleton(slot)
@@ -2966,7 +2808,7 @@ class Link:
             self.error = f'{prop.obj_name}: {error}'
             prop.spawn_scale = placement[2]
             return
-        self._remove_entity(prop.entity)
+        self.remove_entity(prop.entity)
         prop.entity, prop.sent, prop.spawn_scale = entity, placement, placement[2]
         self.demo_pulse()
         self._save_spawned()
@@ -2978,7 +2820,7 @@ class Link:
                 self.poses.pose(prop.slot, prop.model, entity=prop.entity, active=False)
             except OSError:
                 pass
-        self._remove_entity(prop.entity)
+        self.remove_entity(prop.entity)
         self._save_spawned()
 
     def rig_entities(self, scene, arm_name):
@@ -3006,7 +2848,7 @@ class Link:
         for prop in list(self.props.values()):
             self.remove_prop(prop)
         for light in list(self.lights.values()):
-            self.remove_light(light)
+            self.lights.remove(light)
         if self.volume_channel is not None:
             self.volume_channel.stop()
             self.volume_channel = None
@@ -3038,23 +2880,7 @@ class Link:
                     pass
         return found
 
-    def add_light(self, obj, depsgraph):
-        """Spawn the game light a Blender light (with dlr_game_light) stands for."""
-        classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
-        self.light_count += 1
-        name = f'{LIGHT_NAME}{os.getpid()}_{self.light_count}'
-        values = {'targetname': name, 'origin': '{:.3f} {:.3f} {:.3f}'.format(*origin),
-                  'angles': '{:.3f} {:.3f} {:.3f}'.format(*angles), **keys}
-        if self.client_side:
-            entity = self.poses.client_spawn(classname, values)
-            return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
-        entity = self._server_spawn(classname, values)
-        if entity is not None:
-            return self._bind_light(obj, entity, name, (classname, keys), origin, angles)
-        self.late[obj.name] = LateSpawn('light', name, (classname, keys))
-        raise TimeoutError('the game is slow to create the light: it is added if it shows up in the next minute')
-
-    def _server_spawn(self, classname, values, wait=5.0):
+    def server_spawn(self, classname, values, wait=5.0):
         """ent_create an entity from string keyvalues (with a unique targetname); its entity index, or None when
         the game hasn't made it in wait seconds."""
         name = values['targetname']
@@ -3075,24 +2901,6 @@ class Link:
             if found:
                 return found[0]
         return None
-
-    def _bind_light(self, obj, entity, name, spec, origin, angles):
-        light = GameLight(obj.name, entity, name, spec)
-        # A barn as spawned lights only a small hot spot without its shadow until it is moved once (even to where
-        # it already is).
-        if entity >= CLIENT_ONLY:
-            light.moved(origin, angles)
-            self.poses.client_move(entity, origin, angles)
-            self.lights[obj.name] = light
-            self.demo_pulse()
-            return light
-        self.con.send(*light.commands(origin, angles))
-        if self.poses:
-            self.poses.track_light(entity)
-        self.setpos_at = time.time()
-        self.settle_console()
-        self.lights[obj.name] = light
-        return light
 
     def _check_late(self, depsgraph, keep=True):
         """Spawns that timed out: take them on when they show up (or remove them, if their object has changed or
@@ -3150,7 +2958,7 @@ class Link:
             elif taken and late.kind == 'light' and wants_game_light(obj):
                 classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
                 if (classname, keys) == late.extra:
-                    self._bind_light(obj, new[-1], late.what, late.extra, origin, angles)
+                    self.lights.bind(obj, new[-1], late.what, late.extra, origin, angles)
                     new = new[:-1]
             else:
                 taken = False
@@ -3166,15 +2974,8 @@ class Link:
                     self.error = ''
                 obj.update_tag()
 
-    def remove_light(self, light):
-        self.lights.pop(light.obj_name, None)
-        self._remove_entity(light.entity)
-
-    def remove_leftover_lights(self):
-        """Lights and game models an earlier Blender spawned and never removed."""
-        for entity, classname, name in self.find_entities(LIGHT_NAME):
-            if name.startswith(LIGHT_NAME) and classname.startswith('light_'):
-                self.con.send(f'ent_remove {entity}')
+    def remove_leftover_props(self):
+        """Game models an earlier Blender spawned and never removed."""
         for entity, classname, name in self.find_entities(PROP_NAME):
             if name.startswith(PROP_NAME) and classname.startswith('prop_dynamic'):
                 self.con.send(f'ent_remove {entity}')
@@ -3327,7 +3128,7 @@ class Link:
         self.effects.pop(effect.obj_name, None)
         for entity in [effect.entity, *effect.targets.values()]:
             if entity is not None:
-                self._remove_entity(entity)
+                self.remove_entity(entity)
         effect.entity = None
         effect.targets = {}
 
@@ -3343,82 +3144,6 @@ class Link:
                 entity = effect.entity if cp == 0 else effect.targets.get(cp)
                 if entity is not None and effect.moved(cp, origin, angles):
                     self.poses.client_move(entity, origin, angles)
-
-    def _sync_lights(self, depsgraph):
-        """Visible Blender lights with dlr_game_light are in the game; hidden or unmarked ones leave it. One the
-        render leaves out stays, turned off (_send_lights)."""
-        for light in list(self.lights.values()):
-            obj = bpy.data.objects.get(light.obj_name)
-            if obj is None or not wants_game_light(obj) or not kept(obj):
-                self.remove_light(light)
-        for inst in depsgraph.objects:
-            obj = inst.original
-            if (obj.name in self.lights or obj.name in self.declined or not wants_game_light(obj)
-                    or not shown(obj)):
-                continue
-            if obj.data.type not in GAME_LIGHT_TYPES:
-                self.declined.add(obj.name)
-                self.error = f'{obj.name}: only spot, point and area lights go to the game'
-                continue
-            try:
-                self.add_light(obj, depsgraph)
-            except (OSError, ValueError) as error:
-                self.declined.add(obj.name)
-                self.error = f'{obj.name}: {error}'
-
-    def _send_lights(self, depsgraph):
-        """Move the game lights to their Blender lights; a light whose settings changed is spawned again."""
-        moved = False
-        for light in list(self.lights.values()):
-            obj = bpy.data.objects.get(light.obj_name)
-            if obj is None or obj.type != 'LIGHT':
-                self.remove_light(light)
-                continue
-            off = self.render_hides(light.obj_name)
-            if off and light.entity >= CLIENT_ONLY:
-                # no TurnOff without a server: the viewport spawns it again after the render
-                self.remove_light(light)
-                continue
-            evaluated = obj.evaluated_get(depsgraph)
-            classname, keys, origin, angles = light_entity(evaluated)
-            if (light.entity >= CLIENT_ONLY and not evaluated.data.use_custom_distance
-                    and float(keys['range']) < float(light.spawn_range)):
-                # the automatic range only trims the faint tail: a longer one looks the same
-                keys['range'] = light.spawn_range
-            if (classname, keys) != light.spec and self._light_in_place(light, classname, keys):
-                light.spec = (classname, keys)
-            moving = light.differs(origin, angles)
-            if moving and keys['castshadows'] == '1':
-                light.moved_at = time.time()
-            settled = light.moved_at is not None and (
-                self.render_frame is not None or (not moving and time.time() - light.moved_at >= LIGHT_SETTLE))
-            if (classname, keys) != light.spec or settled:
-                self.remove_light(light)
-                try:
-                    self._turn_off(self.add_light(obj, depsgraph), off)
-                except (OSError, ValueError) as error:
-                    self.declined.add(obj.name)
-                    self.error = f'{obj.name}: {error}'
-                continue
-            self._turn_off(light, off)
-            if light.entity >= CLIENT_ONLY:
-                # a paused demo moves a light without a pulse
-                if light.moved(origin, angles):
-                    self.poses.client_move(light.entity, origin, angles)
-                continue
-            commands = light.commands(origin, angles)
-            if commands:
-                self.con.send(*commands)
-                moved = True
-        if moved:
-            self.setpos_at = time.time()
-            self.settle_console()
-
-    def spawns_settled(self):
-        """A moved light has been still long enough to be spawned again where it is now."""
-        now = time.time()
-        return any(light.moved_at is not None and now - light.moved_at >= LIGHT_SETTLE
-                   for light in self.lights.values())
 
     def _sync_volumes(self, depsgraph):
         """Shown objects with Volume in Game go to the bridge's volume pass, baked and lit here whenever the frame,
@@ -3473,30 +3198,6 @@ class Link:
             self.error = f'volumes: {error}'
             return
         self.volume_key = key
-
-    def _light_in_place(self, light, classname, keys):
-        """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
-        first change of a session checks the game's fields are where the bridge expects them."""
-        old_class, old_keys = light.spec
-        # the bridge's fields are C_OmniLight2's: a rect keeps other things where the cone angles are
-        if (light.entity < CLIENT_ONLY or not self.light_in_place or classname != old_class
-                or classname != 'light_omni2'
-                or keys.get('enabled') != old_keys.get('enabled')
-                or {k: v for k, v in keys.items() if k not in LIGHT_STRUCT_KEYS}
-                != {k: v for k, v in old_keys.items() if k not in LIGHT_STRUCT_KEYS}
-                or float(keys['range']) < float(light.spawn_range)):
-            return False
-        try:
-            checked = self.light_in_place == 'checked'
-            self.poses.client_light(light.entity, light_struct(keys), None if checked else light_struct(old_keys))
-            self.light_in_place = 'checked'
-            return True
-        except (ValueError, KeyError) as error:
-            self.light_in_place = False
-            print(f'Deadlock: lights change by respawning ({error})')
-        except OSError:
-            pass
-        return False
 
     def hide_player(self):
         """Fold the player's own hero (the session needs one, and it stands where the shots are) into a point: every
@@ -3763,7 +3464,7 @@ class Link:
                 self.declined.add(arm.name)
                 self.error = f'{arm.name}: {error}'
         self._sync_props(depsgraph)
-        self._sync_lights(depsgraph)
+        self.lights.sync(depsgraph)
         self._sync_volumes(depsgraph)
         self._sync_effects(depsgraph)
         if self.puppets or self.props or self.lights or self.effects:
@@ -3903,7 +3604,7 @@ class Link:
             self.poses.pose(puppet.slot, puppet.model, entity=puppet.entity, active=False)
         except OSError:
             pass
-        self._remove_entity(puppet.entity)
+        self.remove_entity(puppet.entity)
         self._save_spawned()
 
     def send_poses(self, depsgraph, settle=0.0, ticks=0):
@@ -3921,7 +3622,7 @@ class Link:
 
     def _send_poses(self, depsgraph):
         arrived = True
-        self._send_lights(depsgraph)
+        self.lights.send(depsgraph)
         self._sync_volumes(depsgraph)
         self._send_effects(depsgraph)
         for puppet in list(self.puppets.values()):
@@ -3931,7 +3632,7 @@ class Link:
                 continue
             drawn = self._rig_drawn(arm)
             off = drawn or puppet.render_hidden(self.render_hides)
-            self._turn_off(puppet, off)
+            self.turn_off(puppet, off)
             # a client puppet (replays) takes no TurnOff, and folded bones leave its face drawn at rest
             away = puppet.render_hidden(self.render_hides) or (drawn and puppet.entity >= CLIENT_ONLY)
             hidden = range(len(puppet.bones)) if off else puppet.hidden_bones(depsgraph, self.render_hides)
@@ -3948,7 +3649,7 @@ class Link:
             off = self.render_hides(prop.obj_name)
             # folding (bones, transform slot) is instant, but leaves the model's own particles (turret glow) drawn:
             # TurnOff stops new ones and the move away takes the live ones out of the shot
-            self._turn_off(prop, off)
+            self.turn_off(prop, off)
             if prop.puppet:
                 arm = bpy.data.objects.get(prop.skin) if prop.skin else None
                 if prop.skin and arm is None:
@@ -3990,10 +3691,16 @@ class Link:
             self.nudge()
         return arrived
 
+    def shown(self, obj):
+        return obj.visible_get() if self.render_shown is None else obj.name in self.render_shown
+
+    def kept(self, obj):
+        return obj.visible_get() or self.shown(obj)
+
     def render_hides(self, name):
         return self.render_shown is not None and name not in self.render_shown
 
-    def _turn_off(self, spawned, off):
+    def turn_off(self, spawned, off):
         """Hide a puppet's hero model while the rig's own meshes stand in for it (scale-0 bones alone leave its face
         and collar drawn at rest: the game poses those itself), or a prop, rig or light the render leaves out."""
         if off == spawned.turned_off or spawned.entity >= CLIENT_ONLY or not (self.con and self.con.alive):
@@ -6429,7 +6136,7 @@ def _poll_frames_once():
             if lk.puppets or lk.props:
                 lk.send_poses(bpy.context.evaluated_depsgraph_get())
             lk.reshoot()
-        elif lk.spawns_settled():
+        elif lk.lights.settled():
             lk.send_poses(bpy.context.evaluated_depsgraph_get())
             lk.reshoot()
     frame = lk.frame if lk else None
@@ -7132,7 +6839,7 @@ class DLR_OT_game_unpose_rig(bpy.types.Operator):
             elif prop:
                 _link.remove_prop(prop)
             else:
-                _link.remove_light(light)
+                _link.lights.remove(light)
             arm = bpy.data.objects.get(self.armature)
             if arm and prop and arm.type == 'EMPTY' and not arm.children:
                 _link.declined.discard(arm.name)
