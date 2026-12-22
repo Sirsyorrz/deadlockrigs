@@ -134,6 +134,12 @@ CHARACTER_BOX_MAX = 4096.0
 CHARACTER_BOX_MARGIN = 16.0
 # How far past a character's depth edge its alpha may reach: the game's outline round heroes is 1-2 px at 1080p.
 CHARACTER_EDGE_PX = 2
+# The game draws the outline round heroes only against the world (none in a characters-only frame): the Characters
+# layer takes it from what the full frame darkens next to them, this wide at 1080p (2-3 px measured at 2160p).
+OUTLINE_PX = 1.5
+# The seasonal snow (cover and falling flakes, one switch) is drawn in every class: it stays in World and Shadows,
+# and is off for the Characters and Effects frames. -1 = auto (citadel_seasonal_snow).
+SNOW_CVAR = 'r_citadel_snow'
 # Frames after a class flag change still carry the old scene for ~0.1 s (temporal history).
 LAYER_SETTLE = 0.15
 LAYER_CLASSES_REFRESH = 2.0
@@ -5396,7 +5402,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                         self._warn_once(name, f'Deadlock (game): no {label} pass: {error}')
                 if layer_names:
                     try:
-                        game_layers = capture_layers(lk, view, layer_names, z, masks, linear, solos)
+                        game_layers = capture_layers(lk, view, layer_names, z, masks, linear, solos, frame)
                     except (OSError, TimeoutError) as error:
                         self.report({'WARNING'}, f'Deadlock (game): no render layers: {error}')
                     missing = [name for name in solos if name not in game_layers]
@@ -5873,7 +5879,7 @@ def capture_frame(lk, view, linear=False):
     return capture_with_depth(lk, view)
 
 
-def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None):
+def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None, full=None):
     """{layer: (premultiplied RGBA, depth)} game frames of this view drawing only each layer's scene classes
     (LAYER_CLASSES), every class shown again after. World is opaque; Characters are covered where they drew depth
     and nothing in the full frame (depth full_z) stands in front of them (character_alpha);
@@ -5881,7 +5887,8 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None
     without the forced clear, and are cut where the world hides them (effects_visibility). masks, if given, gets
     the Characters layer's character_kept mask. linear: from the HDR scene colour (Scene Linear). solos: {layer:
     entities} of the character layers (CHARACTER_LAYER): the Characters layer with only those entities drawn; left
-    out if the bridge can't solo."""
+    out if the bridge can't solo. full: the full frame's colour (as linear has it), for the outline (outline_alpha).
+    The seasonal snow is off for the Characters and Effects frames (SNOW_CVAR)."""
     classes = lk.scene_classes()
     if not classes:
         raise ConnectionError('the game console listed no scene classes')
@@ -5893,16 +5900,19 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None
             solos = {}
     names = [name for name in names if name in RENDER_LAYERS or name in solos]
     layers = {}
-    world_z = None
+    world, world_z = None, None
     boxes = None
     soloing = False
+    snow = Snow(lk)
     try:
         for name in names:
             character = name == 'Characters' or name in solos
             if character and world_z is None:
+                snow.set(True)
                 lk.show_classes(LAYER_CLASSES['World'] | LIGHTING_CLASSES, classes)
                 time.sleep(LAYER_SETTLE)
-                _rgba, world_z = capture_with_depth(lk, view)
+                world, world_z = capture_frame(lk, view, linear)
+            snow.set(not (character or name == 'Effects'))
             if name == SHADOW_LAYER:
                 layers[name] = capture_shadows(lk, view, classes, linear)
                 continue
@@ -5919,14 +5929,15 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None
             time.sleep(LAYER_SETTLE)
             rgba, z = capture_frame(lk, view, linear)
             if name == 'World':
-                world_z = z
+                world, world_z = rgba, z
             elif character:
                 if boxes is None:
                     boxes = character_boxes(lk)
                 kept = character_kept(lk, view, z, full_z, world_z, boxes)
                 if masks is not None and name == 'Characters':
                     masks[name] = kept
-                alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes, linear)
+                alpha, inside, z = character_alpha(lk, view, rgba, z, kept, full_z, classes, linear, full, world,
+                                                          world_z)
                 rgba[..., :3] *= inside[..., None]
                 rgba[..., 3] = alpha
             elif name == 'Effects':
@@ -5948,6 +5959,7 @@ def capture_layers(lk, view, names, full_z, masks=None, linear=False, solos=None
                 lk.poses.solo(())
             except OSError:
                 pass
+        snow.set(True)
         lk.show_classes(None)
         time.sleep(LAYER_SETTLE)
     return layers
@@ -5970,7 +5982,7 @@ def capture_shadows(lk, view, classes, linear=False):
 def shadow_factor(lit, lit_z, bare, z):
     """lit / bare (RGBA frames with and without the characters, depths lit_z and z) as an opaque multiplier."""
     in_front = lit_z < z * np.float32(1.0 - WORLD_DEPTH_EPS)
-    away = _min_filter(np.where(in_front, np.float32(0), np.float32(1)), CHARACTER_EDGE_PX) > 0
+    away = _min_filter(np.where(in_front, np.float32(0), np.float32(1)), edge_px(z.shape[0])) > 0
     rgb = bare[..., :3]
     ratio = lit[..., :3] / np.maximum(rgb, np.float32(SHADOW_DARK))
     keep = away[..., None] & (rgb > SHADOW_DARK)
@@ -6105,21 +6117,69 @@ def capture_character_mask(lk, view, full_z):
         time.sleep(LAYER_SETTLE)
 
 
-def character_alpha(lk, view, black, z, kept, full_z, classes, linear=False):
+def edge_px(height):
+    """CHARACTER_EDGE_PX for a frame this tall (the outline grows with the resolution)."""
+    return max(CHARACTER_EDGE_PX, math.ceil(CHARACTER_EDGE_PX * height / 1080))
+
+
+def outline_alpha(full, world, kept, full_z, world_z):
+    """Alpha of the game's outline round the kept characters: black, as much as the full frame darkens the world
+    frame within OUTLINE_PX (at 1080p) outside them, where the full frame shows the world (not another character).
+    Character shadows right at the edge come with it."""
+    band = math.ceil(OUTLINE_PX * kept.shape[0] / 1080) + 1
+    ring = (_min_filter(np.where(kept, np.float32(0), np.float32(1)), band) == 0) & ~kept
+    ring &= full_z >= world_z * np.float32(1.0 - WORLD_DEPTH_EPS)
+    luma = np.array((0.2126, 0.7152, 0.0722), np.float32)
+    lit, bare = full[..., :3] @ luma, world[..., :3] @ luma
+    alpha = 1.0 - lit / np.maximum(bare, np.float32(SHADOW_DARK))
+    return np.where(ring & (bare > SHADOW_DARK), np.clip(alpha, 0.0, 1.0), np.float32(0)).astype(np.float32)
+
+
+class Snow:
+    """Turns the seasonal snow (SNOW_CVAR) off and back to the game's value, through the bridge's settings."""
+
+    def __init__(self, lk):
+        self.lk, self.value, self.on = lk, None, True
+        try:
+            result, value = lk.poses.settings(2, {SNOW_CVAR: 0})[SNOW_CVAR]
+        except (OSError, AttributeError, KeyError, ValueError):
+            return
+        if not result and value != 0:
+            self.value = value
+
+    def set(self, on):
+        if self.value is None or on == self.on:
+            return
+        try:
+            self.lk.poses.settings(1, {SNOW_CVAR: self.value if on else 0})
+            self.on = on
+        except OSError:
+            self.value = None
+
+
+def character_alpha(lk, view, black, z, kept, full_z, classes, linear=False, full=None, world=None, world_z=None):
     """(alpha, covered, depth) of the Characters layer from its frame over the black clear (black, depth z), kept
     = character_kept. The depth mask alone is hard 0/1; the black/white pair (pair_alpha) adds the game's dark outline round heroes and
     see-through parts, read only on kept pixels and on clear ones within CHARACTER_EDGE_PX of a kept character
     (the pair can't see through the skinned sky, and held-out props behind walls stay out). covered marks the
-    pixels whose colour belongs to the layer."""
+    pixels whose colour belongs to the layer. full, world, world_z: the full and world-only frames, for the outline
+    the game draws only against the world (outline_alpha)."""
     in_front = full_z * np.float32(1.0 + HOLDOUT_SLACK) + np.float32(HOLDOUT_SLACK_UNITS)
-    nearest = _min_filter(np.where(kept, z, np.float32(np.inf)).astype(np.float32), CHARACTER_EDGE_PX)
-    covered = (kept | np.isinf(z)) & (in_front >= nearest)
+    depths = np.where(kept, z, np.float32(np.inf)).astype(np.float32)
+    covered = (kept | np.isinf(z)) & (in_front >= _min_filter(depths, edge_px(z.shape[0])))
+    nearest = _min_filter(depths, max(edge_px(z.shape[0]), math.ceil(OUTLINE_PX * z.shape[0] / 1080) + 1))
     pair = pair_alpha(lk, view, black, classes, linear)
     if pair is None:
         covered = kept
         alpha = kept.astype(np.float32)
     else:
         alpha = np.where(covered, pair, np.float32(0.0)).astype(np.float32)
+    if full is not None and world is not None and full.shape == world.shape == black.shape:
+        # where the outline wins the pixel is black: over the world it gives the full frame back
+        outline = outline_alpha(full, world, kept, full_z, world_z) * (in_front >= nearest)
+        dark = outline > alpha
+        alpha = np.where(dark, outline, alpha).astype(np.float32)
+        covered &= ~dark
     depth = np.where(alpha > 0, np.where(kept, z, nearest), np.float32(np.inf)).astype(np.float32)
     return alpha, covered.astype(np.float32), depth
 
