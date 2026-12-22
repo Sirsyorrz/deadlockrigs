@@ -1036,6 +1036,11 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 // Frozen time still creeps on by more than frames x FROZEN_STEP: ~0.08 s a second uncapped, ~0.013 at 60 fps. A step
 // takes the creep off, as long as it stays below the step (a long EEVEE frame in between).
 #define FROZEN_FPS 60
+// Each frozen frame moves the clock on by at least 2^-14 s, whatever host_framerate. While Blender works on a frame
+// after its captures (depth of field, compositing, writing) it asks the game to rest: the main thread sleeps up to
+// REST_MS a frame until the next step. The particles' catch-up (gParticleLag) puts the creep on the game clock for
+// good: a 4 s frame ran materials and the world 2.2x fast (Discord "time scale bug?").
+#define REST_MS 500
 static const u8 kCvarSetPrologue[16] = {0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4c,
                                         0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41};
 struct CvarRef {
@@ -1056,7 +1061,7 @@ static CvarFindFn gCvarFind;
 static CvarDataFn gCvarData;
 
 // Requested by the net thread, carried out by the main thread in setup_hook.
-static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute;
+static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute, gRestWanted;
 static volatile float gStepSeconds;
 static volatile double gStepTarget;  // absolute steps: the game time to reach
 static struct {
@@ -1269,6 +1274,19 @@ static void update_time(int talking) {
     gTime.particle_lag = gTime.frozen ? (float)(gParticleLag - gLagAtStep) : 0.0f;
     double now;
     gTime.game_time = game_time(&now) ? (float)now : -1.0f;
+}
+
+// Main thread, after update_time: hold this frame while Blender rests the frozen game (flag 2 of DLRT), until it
+// steps, stops resting or stops talking.
+static void rest(void) {
+    i64 start, now;
+    QueryPerformanceCounter(&start);
+    now = start;
+    while (gTime.frozen && gRestWanted && !gStepping && gStepRequest == gTime.step_done &&
+           now - start < REST_MS * gFrequency / 1000 && now - gLastPacket <= RELEASE_AFTER * gFrequency) {
+        Sleep(1);
+        QueryPerformanceCounter(&now);
+    }
 }
 
 // Game settings Blender changes (the game's depth of field, ...), hidden cvars included. The bridge keeps each one's
@@ -2274,6 +2292,7 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     i64 time_now;
     QueryPerformanceCounter(&time_now);
     update_time(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
+    rest();
     settings_update(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
     jit_load();
     spawn_entities();
@@ -2445,9 +2464,10 @@ static DWORD WINAPI net_thread(void *arg) {
         gLastPacket = now;
         if ((n == 16 || n == 28) && bytes_equal(packet, (const u8 *)"DLRT", 4)) {
             // frozen u32, step request u32 (a new value = advance once), step seconds f32 [, flags u32 (1: step to
-            // the absolute game time f64 that follows), f64] -> gTime
+            // the absolute game time f64 that follows, 2: rest until the next step), f64] -> gTime
             float seconds = *(const float *)(packet + 12);
             u32 flags = n == 28 ? *(const u32 *)(packet + 16) : 0;
+            gRestWanted = (flags & 2) != 0;
             if (flags & 1) {
                 gStepTarget = *(const double *)(packet + 20);
                 gStepAbsolute = 1;

@@ -641,6 +641,7 @@ class PoseChannel:
         # creates that timed out: the bridge still makes them, and nobody knows the index to remove them by
         self.orphans = []  # [(packet, give up at)]
         self.reaping = False
+        self.rest = False  # sent with every clock packet: the frozen game draws few frames until the next step
 
     def _exchange(self, packet):
         with self.lock:
@@ -672,7 +673,7 @@ class PoseChannel:
     def time(self, frozen, step=0, seconds=0.0, target=None):
         """Freeze the game clock, or with a new `step` number advance it once by `seconds` (exactly one game frame).
         target: step to this absolute game time instead (at most 1 s a frame). Returns the bridge's time state."""
-        flags = 1 if target is not None else 0
+        flags = (1 if target is not None else 0) | (2 if self.rest else 0)
         data = self._exchange(struct.pack('<4sIIfId', b'DLRT', 1 if frozen else 0, step, seconds, flags,
                                           target if target is not None else 0.0))
         return _time_state(data)
@@ -4515,7 +4516,19 @@ class Link:
 
     def release_time(self):
         self.render_frame = None
+        self.rest(False)
         self._hold_clock()
+
+    def rest(self, on):
+        """A render frame's captures are done (on) or the next one starts: the frozen game draws few frames meanwhile,
+        each of which moves its clock on (REST_FPS in the bridge)."""
+        if not self.poses or self.poses.rest == on:
+            return
+        self.poses.rest = on
+        try:
+            self.poses.time(True, self.time_step)
+        except OSError:
+            pass
 
     def set_world(self, off, initial=False):
         """Keep the WORLD_GROUPS in off out of the game and let the others back in."""
@@ -5347,6 +5360,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
         if frame_number is None:
             frame_number = scene.frame_current + scene.frame_subframe
         first = lk.render_frame is None
+        lk.rest(False)
         # until render_complete/cancel: a viewport sync meanwhile must not bring the hidden ones back
         lk.render_shown = {inst.original.name for inst in depsgraph.objects}
         moved = lk.follow_render(view.pos)
@@ -5422,6 +5436,7 @@ class DeadlockGameEngine(bpy.types.RenderEngine):
                 frame = _load_linear(path)
             finally:
                 os.remove(path)
+        lk.rest(True)
         if want_depth and z is None:
             self.report({'WARNING'}, 'Deadlock (game): depth of field, Scene Linear, the Z, Mist, Normal, Emission '
                                      'and Cryptomatte passes and the layers need the bridge\'s frame capture (no '
