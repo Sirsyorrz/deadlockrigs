@@ -270,7 +270,7 @@ ZIPLINE_CLASSES = frozenset({'ZipLineRopeSegment'})
 # The winter snow on every map (a render pass of its own, not in the map files; game 6913). Read on every connect:
 # the game's own value is the season's. Forced off only for a session on a pre-season map version (maps.json
 # "snow": false), whose map would otherwise be drawn with this season's snow.
-SNOW_CVAR = 'citadel_seasonal_snow'
+SEASON_SNOW_CVAR = 'citadel_seasonal_snow'
 PIECES_EVERY = 0.5
 NPC_NUDGES = 8
 # Console camera (no bridge): the camera is the hero's own eye.
@@ -2301,8 +2301,8 @@ class Link:
         self.pawn_at = None
         self.pawn_moved = 0.0
         self.world_off = set(WORLD_DEFAULT_OFF)  # WORLD_GROUPS kept out of the game
-        self.snow = True  # False forces SNOW_CVAR off
-        self.snow_default = None  # the game's SNOW_CVAR before the link changed it
+        self.snow = True  # False forces SEASON_SNOW_CVAR off
+        self.snow_default = None  # the game's SEASON_SNOW_CVAR before the link changed it
         self.saved_cvars = {}  # RESTORED_CVARS as they were before the link changed them
         self.world_removed = set()  # static groups removed since the map loaded
         self.purged_at = 0.0
@@ -2462,7 +2462,7 @@ class Link:
         self.start_camera = self.game_camera()
         self.con.send(*SETUP_COMMON)
         self.set_world(self.world_off, initial=True)
-        self.snow_default = self.con.read_cvars([SNOW_CVAR]).get(SNOW_CVAR)
+        self.snow_default = self.con.read_cvars([SEASON_SNOW_CVAR]).get(SEASON_SNOW_CVAR)
         # a reconnect after a map reload reads the link's own "false": keep the value from the session's first one
         if _session is not None and self.launched:
             if getattr(_session, 'snow_default', None) is None:
@@ -4257,7 +4257,7 @@ class Link:
     def set_snow(self, on):
         self.snow = on
         if self.snow_default is not None:
-            self.con.send(f'{SNOW_CVAR} {self.snow_default if on else "false"}')
+            self.con.send(f'{SEASON_SNOW_CVAR} {self.snow_default if on else "false"}')
 
     def set_classes_off(self, off):
         """Keep these scene classes hidden in every layer from now on and show the ones no longer in off."""
