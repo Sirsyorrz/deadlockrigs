@@ -947,6 +947,7 @@ static uptr entity_node(u32 index, uptr *instance_out) {
 }
 
 #define GLOBALS_CURTIME 0x30  // CGlobalVarsBase::curtime (float): the interpolated time while drawing
+#define GLOBALS_FRAMETIME 0x34  // CGlobalVarsBase::frametime (float)
 #define GLOBALS_TICKCOUNT 0x44  // 64 per second; in a demo, demo tick = this - the demo's server_start_tick
 
 static u64 __fastcall skeleton_hook(uptr node, u64 mask, u64 r8, u64 r9) {
@@ -1033,14 +1034,15 @@ static void apply(uptr view, const float *xyz, const float *angles) {
 #define CVAR_VALUE 0x58
 // Below ~1e-5 the game's auto exposure breaks while frozen (drops to black at random, then creeps back)
 #define FROZEN_STEP 1e-4
-// Frozen time still creeps on by more than frames x FROZEN_STEP: ~0.08 s a second uncapped, ~0.013 at 60 fps. A step
-// takes the creep off, as long as it stays below the step (a long EEVEE frame in between).
 #define FROZEN_FPS 60
-// Each frozen frame moves the clock on by at least 2^-14 s, whatever host_framerate. While Blender works on a frame
-// after its captures (depth of field, compositing, writing) it asks the game to rest: the main thread sleeps up to
-// REST_MS a frame until the next step. The particles' catch-up (gParticleLag) puts the creep on the game clock for
-// good: a 4 s frame ran materials and the world 2.2x fast (Discord "time scale bug?").
-#define REST_MS 500
+// At host_timescale 1 every frame moves the clock by host_framerate + 2^-14 s, and the particles' catch-up
+// (gParticleLag) kept that creep on the game clock: slow frames (Blender's depth of field, render layers) ran the
+// world and materials up to 2.3x fast (Discord "time scale bug?"). At any other timescale a frame moves it by exactly
+// host_framerate, negatives too (host_framerate itself isn't scaled). Frozen, the timescale is FROZEN_TIMESCALE and
+// each frame steps FROZEN_STEP towards the time the last step landed on, so the clock holds however long Blender
+// takes. The post effects (colour grading) read the frame time and drop out below ~FROZEN_STEP: frozen frames show
+// them FROZEN_STEP.
+#define FROZEN_TIMESCALE 0.5
 static const u8 kCvarSetPrologue[16] = {0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4c,
                                         0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41};
 struct CvarRef {
@@ -1055,13 +1057,13 @@ typedef void *(__fastcall *CvarFindFn)(void *, u64 *, const char *, int);
 typedef uptr(__fastcall *CvarDataFn)(void *, u64);
 typedef void(__fastcall *CvarSetFn)(struct CvarRef *, int, const void *, void *, void *);
 static CvarSetFn gCvarSet;
-static struct Cvar gFramerate, gFpsMax, gFreezeParticles;
+static struct Cvar gFramerate, gFpsMax, gFreezeParticles, gTimescale;
 static void *gCvar;
 static CvarFindFn gCvarFind;
 static CvarDataFn gCvarData;
 
 // Requested by the net thread, carried out by the main thread in setup_hook.
-static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute, gRestWanted;
+static volatile u32 gTimeFrozen, gStepRequest, gStepAbsolute;
 static volatile float gStepSeconds;
 static volatile double gStepTarget;  // absolute steps: the game time to reach
 static struct {
@@ -1071,7 +1073,8 @@ static struct {
     float game_time;  // client curtime, -1 without the globals
     float particle_lag;  // game seconds the particles sat out since the last step, which the next step adds
 } gTime = {{'D', 'L', 'R', 'T'}};
-static double gFramerateBefore, gFpsMaxBefore;
+static double gFramerateBefore, gFpsMaxBefore, gTimescaleBefore;
+static double gAnchor = -1;  // frozen: the game time the clock is held at, -1 = not held (creeps as before)
 static int gStepping;
 static double gTimeTarget;
 
@@ -1132,6 +1135,10 @@ static int resolve_cvars(void) {
         gFpsMax.ref.data = 0;
         log_line("fps_max not found or of an unknown type: frozen time creeps faster");
     }
+    if (!cvar_find(&gTimescale, "host_timescale") || !cvar_scalar(&gTimescale) || gTimescale.type == CVAR_INT32) {
+        gTimescale.ref.data = 0;
+        log_line("host_timescale not found or of an unknown type: frozen time creeps");
+    }
     if (!cvar_find(&gFreezeParticles, "r_freezeparticles") || gFreezeParticles.type != CVAR_BOOL) {
         gFreezeParticles.ref.data = 0;
         log_line("r_freezeparticles not found or not a bool: particles simulate between frozen steps");
@@ -1148,6 +1155,15 @@ static int game_time(double *out) {
         return 0;
     *out = t;
     return 1;
+}
+
+// This frame's CGlobalVarsBase::frametime, for what draws it (main thread, before the views render).
+static void frametime_at_least(float seconds) {
+    uptr globals;
+    float now;
+    if (gClientGlobals && safe_read(gClientGlobals, &globals, 8) && globals &&
+        safe_read(globals + GLOBALS_FRAMETIME, &now, 4) && now < seconds)
+        *(float *)(globals + GLOBALS_FRAMETIME) = seconds;
 }
 
 static double cvar_get(const struct Cvar *c) {
@@ -1222,6 +1238,11 @@ static void update_time(int talking) {
             if (gFpsMaxBefore <= 0 || gFpsMaxBefore > FROZEN_FPS)
                 cvar_set(&gFpsMax, FROZEN_FPS);
         }
+        if (gTimescale.ref.data) {
+            gTimescaleBefore = cvar_get(&gTimescale);
+            cvar_set(&gTimescale, FROZEN_TIMESCALE);
+        }
+        gAnchor = gTimescale.ref.data && have_time ? at : -1;
         if (gFreezeParticles.ref.data)
             safe_read(gFreezeParticles.ref.data + CVAR_VALUE, &gFreezeParticlesBefore, 1);
         gParticleLag = gLagAtStep = 0;
@@ -1235,6 +1256,9 @@ static void update_time(int talking) {
             gTimeTarget = -1;
     } else if (!frozen && gTime.frozen) {
         framerate_set(gFramerateBefore);
+        if (gTimescale.ref.data && cvar_get(&gTimescale) == FROZEN_TIMESCALE)
+            cvar_set(&gTimescale, gTimescaleBefore);
+        gAnchor = -1;
         if (gFpsMax.ref.data && cvar_get(&gFpsMax) != gFpsMaxBefore)
             cvar_set(&gFpsMax, gFpsMaxBefore);
         particles_frozen(gFreezeParticlesBefore);
@@ -1245,6 +1269,8 @@ static void update_time(int talking) {
     }
     if (frozen && gStepping) {
         framerate_set(FROZEN_STEP);
+        if (gAnchor >= 0 && have_time)
+            gAnchor = at;
         gParticleFrames = PARTICLE_STEP_FRAMES;
         gStepping = 0;
         gTime.step_done = gStepRequest;
@@ -1262,6 +1288,10 @@ static void update_time(int talking) {
         particles_frozen(0);
         gStepping = 1;
     }
+    if (frozen && !gStepping && gAnchor >= 0 && have_time)
+        framerate_set(at > gAnchor ? -FROZEN_STEP : FROZEN_STEP);
+    if (frozen && gAnchor >= 0)
+        frametime_at_least(FROZEN_STEP);
     if (frozen && !gStepping) {
         if (gParticleFrames)
             gParticleFrames--;
@@ -1274,19 +1304,6 @@ static void update_time(int talking) {
     gTime.particle_lag = gTime.frozen ? (float)(gParticleLag - gLagAtStep) : 0.0f;
     double now;
     gTime.game_time = game_time(&now) ? (float)now : -1.0f;
-}
-
-// Main thread, after update_time: hold this frame while Blender rests the frozen game (flag 2 of DLRT), until it
-// steps, stops resting or stops talking.
-static void rest(void) {
-    i64 start, now;
-    QueryPerformanceCounter(&start);
-    now = start;
-    while (gTime.frozen && gRestWanted && !gStepping && gStepRequest == gTime.step_done &&
-           now - start < REST_MS * gFrequency / 1000 && now - gLastPacket <= RELEASE_AFTER * gFrequency) {
-        Sleep(1);
-        QueryPerformanceCounter(&now);
-    }
 }
 
 // Game settings Blender changes (the game's depth of field, ...), hidden cvars included. The bridge keeps each one's
@@ -2292,7 +2309,6 @@ static void __fastcall setup_hook(void *self, uptr opaque) {
     i64 time_now;
     QueryPerformanceCounter(&time_now);
     update_time(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
-    rest();
     settings_update(time_now - gLastPacket <= RELEASE_AFTER * gFrequency);
     jit_load();
     spawn_entities();
@@ -2464,10 +2480,9 @@ static DWORD WINAPI net_thread(void *arg) {
         gLastPacket = now;
         if ((n == 16 || n == 28) && bytes_equal(packet, (const u8 *)"DLRT", 4)) {
             // frozen u32, step request u32 (a new value = advance once), step seconds f32 [, flags u32 (1: step to
-            // the absolute game time f64 that follows, 2: rest until the next step), f64] -> gTime
+            // the absolute game time f64 that follows), f64] -> gTime
             float seconds = *(const float *)(packet + 12);
             u32 flags = n == 28 ? *(const u32 *)(packet + 16) : 0;
-            gRestWanted = (flags & 2) != 0;
             if (flags & 1) {
                 gStepTarget = *(const double *)(packet + 20);
                 gStepAbsolute = 1;
