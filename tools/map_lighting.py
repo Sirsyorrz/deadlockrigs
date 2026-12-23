@@ -2101,6 +2101,7 @@ class ProbeVolumes:
         self.size, self.offset = rows('size'), rows('offset')
         bounds = [volume_bounds(v) for v in volumes]
         self.lo = np.array([b[0] for b in bounds])
+        self.lo[:, 2] -= 0.5 * (self.maxs - self.mins)[:, 2] / self.size[:, 2]
         self.hi = np.array([b[1] for b in bounds])
 
     def local(self, i, points):
@@ -2109,7 +2110,9 @@ class ProbeVolumes:
 
 def sample_probes(atlas, volumes, points, normals):
     """Probe irradiance at Source-space points for Source-space unit normals (SampleProbeAmbientCube): each point
-    takes the first volume, in priority order, that holds it, else the nearest one. Works through the points in
+    takes the first volume, in priority order, that holds it, else the nearest one. A volume holds half a probe below
+    its box too: a room's can end above the floor (Hideout: 17 units), and what lies there got the unlit map-wide one,
+    where the game shows the room's light. Works through the points in
     chunks against the volumes whose boxes reach the chunk's, which is what keeps Midtown's 10M vertices and 169
     volumes to seconds."""
     vols = ProbeVolumes(volumes)
@@ -2153,9 +2156,9 @@ def sample_chunk(atlas, vols, points, normals, near):
     todo = np.arange(n)
     for i in near:
         norm = (vols.local(i, points[todo]) - vols.mins[i]) / (vols.maxs[i] - vols.mins[i])
-        inside = np.all((norm >= 0) & (norm <= 1), axis=1)
+        inside = np.all((norm >= [0, 0, -0.5 / vols.size[i][2]]) & (norm <= 1), axis=1)
         choice[todo[inside]] = i
-        locals_[todo[inside]] = norm[inside]
+        locals_[todo[inside]] = np.clip(norm[inside], 0, 1)
         todo = todo[~inside]
         if not len(todo):
             break
