@@ -3675,6 +3675,12 @@ class Link:
             return
         self._step_ticks(CONSOLE_NUDGES)
 
+    def step_render_ticks(self, count):
+        """Server ticks between the frames of a render, taken back off the next step by advance()."""
+        if self.poses and self.replay is None and self.render_frame is not None and not self.thawed_until:
+            self.render_nudged += count * SERVER_TICK
+            self._step_ticks(count)
+
     def _step_ticks(self, count):
         """Step the frozen clock on by `count` server ticks, one step each."""
         for _ in range(count):

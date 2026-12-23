@@ -19,6 +19,8 @@ LIGHT_SETTLE = 0.3
 # is ignored when spawned).
 LIGHT_REFERENCE = 100.0
 LIGHT_WATTS = 4 * math.pi ** 2 * (UNIT * LIGHT_REFERENCE) ** 2
+RANGE_ROOM = 4  # a light that outgrows its automatic range gets this times what it needs, so a ramp rarely respawns
+INPUT_NUDGES = 6  # server ticks an input gets to land between the frames of a render
 LIGHT_NAME = 'dlrlight'  # targetname prefix of the lights Blender spawns
 GAME_LIGHT_TYPES = ('SPOT', 'POINT', 'AREA')
 
@@ -115,8 +117,8 @@ def light_struct(keys):
 
 class GameLight:
     """A runtime light entity kept at a Blender light. Moves go by console (ent_setpos/ent_setang, a server tick
-    later); any other change (energy, colour, cone, shadows) spawns it again, or for a client-only light is made in
-    place by the bridge."""
+    later) and so do colour and energy (SetColor, SetBrightness); any other change (cone, shadows) spawns it again.
+    The bridge makes most changes to a client-only light in place."""
 
     toggle_inputs = ('Enable', 'Disable')  # light_omni2 is a CBarnLight: no TurnOn/TurnOff
 
@@ -157,6 +159,7 @@ class Lights(dict):
         super().__init__()
         self.link = link
         self.count = 0  # spawned so far, for unique targetnames
+        self.inputs_sent = False  # inputs not given their server ticks yet
         self.in_place = True  # True: untried, 'checked', False: the bridge can't (respawn instead)
 
     def sync(self, depsgraph):
@@ -196,10 +199,12 @@ class Lights(dict):
                 continue
             evaluated = obj.evaluated_get(depsgraph)
             classname, keys, origin, angles = light_entity(evaluated)
-            if (light.entity >= CLIENT_ONLY and not evaluated.data.use_custom_distance
-                    and float(keys['range']) < float(light.spawn_range)):
+            if not evaluated.data.use_custom_distance:
                 # the automatic range only trims the faint tail: a longer one looks the same
-                keys['range'] = light.spawn_range
+                if float(keys['range']) <= float(light.spawn_range):
+                    keys['range'] = light.spawn_range
+                elif light.entity < CLIENT_ONLY:
+                    keys['range'] = f"{min(RANGE_ROOM * float(keys['range']), 16384.0):.1f}"
             if (classname, keys) != light.spec and self.change_in_place(light, classname, keys):
                 light.spec = (classname, keys)
             moving = light.differs(origin, angles)
@@ -210,7 +215,7 @@ class Lights(dict):
             if (classname, keys) != light.spec or settled:
                 self.remove(light)
                 try:
-                    self.link.turn_off(self.add(obj, depsgraph), off)
+                    self.link.turn_off(self.add(obj, depsgraph, keys['range']), off)
                 except (OSError, ValueError) as error:
                     self.link.declined.add(obj.name)
                     self.link.error = f'{obj.name}: {error}'
@@ -225,13 +230,23 @@ class Lights(dict):
             if commands:
                 self.link.con.send(*commands)
                 moved = True
-        if moved:
+        if moved or self.inputs_sent:
             self.link.setpos_at = time.time()
             self.link.settle_console()
+        if self.inputs_sent and self.link.render_frame is not None:
+            # ticks run before the console has taken the inputs would leave them for the next frame
+            try:
+                self.link.con.printed('')
+            except TimeoutError:
+                pass  # a busy game: the light may show a frame late
+            self.link.step_render_ticks(INPUT_NUDGES)
+        self.inputs_sent = False
 
-    def add(self, obj, depsgraph):
-        """Spawn the game light a Blender light (with dlr_game_light) stands for."""
+    def add(self, obj, depsgraph, reach=None):
+        """Spawn the game light a Blender light (with dlr_game_light) stands for. reach: a range to use instead."""
         classname, keys, origin, angles = light_entity(obj.evaluated_get(depsgraph))
+        if reach is not None:
+            keys['range'] = reach
         self.count += 1
         name = f'{LIGHT_NAME}{os.getpid()}_{self.count}'
         values = {'targetname': name, 'origin': '{:.3f} {:.3f} {:.3f}'.format(*origin),
@@ -271,8 +286,10 @@ class Lights(dict):
         """Let the bridge change a client light's settings; False when it has to be spawned again instead. The
         first change of a session checks the game's fields are where the bridge expects them."""
         old_class, old_keys = light.spec
+        if light.entity < CLIENT_ONLY:
+            return self._change_by_input(light, classname, keys)
         # the bridge's fields are C_OmniLight2's: a rect keeps other things where the cone angles are
-        if (light.entity < CLIENT_ONLY or not self.in_place or classname != old_class
+        if (not self.in_place or classname != old_class
                 or classname != 'light_omni2'
                 or keys.get('enabled') != old_keys.get('enabled')
                 or {k: v for k, v in keys.items() if k not in LIGHT_STRUCT_KEYS}
@@ -290,6 +307,17 @@ class Lights(dict):
         except OSError:
             pass
         return False
+
+    def _change_by_input(self, light, classname, keys):
+        """Colour and brightness of a server light through its inputs; False when anything else changed too."""
+        old_class, old_keys = light.spec
+        changed = {k for k in keys.keys() | old_keys.keys() if keys.get(k) != old_keys.get(k)}
+        if classname != old_class or not changed <= {'color', 'brightness'}:
+            return False
+        inputs = {'color': 'SetColor', 'brightness': 'SetBrightness'}
+        self.link.con.send(*(f'ent_fire {light.entity} {inputs[k]} "{keys[k]}"' for k in sorted(changed)))
+        self.inputs_sent = True
+        return True
 
     def settled(self):
         """A moved light has been still long enough to be spawned again where it is now."""
