@@ -1,6 +1,5 @@
 """Render settings and the game's post processing (deadlock post_process: exposure, bloom and its filmic tonemapping
 curve from the map's .vpost) as compositor nodes."""
-import math
 
 import bpy
 
@@ -160,7 +159,6 @@ def setup_post_processing(scene, content, entity):
 
     normalise = 1.0 / curve_value(W)
     for channel in range(3):
-        y = -300 + channel * -0  # stacked per channel
         base_y = 200 - channel * 220
         c = separate.outputs[channel]
         x = math_node("MULTIPLY", c, scale * 2.8, -700, base_y)

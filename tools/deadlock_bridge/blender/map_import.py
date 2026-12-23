@@ -12,7 +12,6 @@ from mathutils import Matrix
 
 from ..core import model as vmdl
 from ..core import world as vworld
-from ..core import texture as vtex
 from ..core import cubemap as cubelib
 from ..core import probes as probelib
 from ..core.content import compiled, normalize
@@ -1058,7 +1057,6 @@ class MapImporter:
         for obj in self.collections["Props"].objects:
             origin = obj.get("dl_lighting_origin")
             if origin is None:
-                corners = [obj.matrix_world @ v.co for v in obj.data.vertices[:1]] if obj.type == "MESH" and obj.data.vertices else []
                 if obj.type == "MESH" and len(obj.data.vertices):
                     from mathutils import Vector
                     box = [obj.matrix_world @ Vector(c) for c in obj.bound_box]

@@ -234,7 +234,6 @@ def _read_document(version: int, data):
         lane = _Lane(buffer1, offset, size1)
         strings = []
         for _ in range(count_strings):
-            start = lane.pos
             strings.append(lane.cstring())
         ctx.strings = strings
         offset = lane.pos

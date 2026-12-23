@@ -55,7 +55,6 @@ def decode_vertex(count: int, size: int, data: bytes) -> bytes:
 
     block_size = min((8192 // size) & ~15, 256)
     result = bytearray(count * size)
-    scratch = bytearray(256 * 4 + 16)
     pos = 1
 
     for offset in range(0, count, block_size):

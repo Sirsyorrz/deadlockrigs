@@ -3,8 +3,6 @@ import numpy as np
 
 import bpy
 
-from . import materials as matlib
-
 
 def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
     c = np.clip(c, 0.0, 1.0)

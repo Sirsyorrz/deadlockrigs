@@ -8,7 +8,6 @@ normal, generated coordinates, uv maps and attributes. Nodes it can't follow (pr
 coordinates) pass their first input of the same kind through; a Mix whose factor or B can't be followed keeps A, so
 the layer under an unsupported one stays."""
 
-import math
 from dataclasses import dataclass
 
 import numpy as np

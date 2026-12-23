@@ -11,15 +11,11 @@ scatter in it too (Light Scattering in the fog material, off by default: unshado
 The game turns density into extinction per unit with an engine constant this can't read from the map, so it is a
 setting (``Density Scale`` in the fog material), chosen so dl_hideout's haze matches the game's.
 """
-import math
-import os
-
 import numpy as np
 
 import bpy
 
 from ..core import probes as probelib
-from ..core import texture as vtex
 from .lighting import srgb_to_linear
 from .nodes import Builder
 

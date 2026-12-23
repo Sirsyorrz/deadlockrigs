@@ -1103,7 +1103,6 @@ def apply_vmat(mat, glass_masks=None, layer_textures=None):
     if surface is None or surface.node.type != 'BSDF_PRINCIPLED':
         return None
     bsdf = surface.node
-    nodes, links = mat.node_tree.nodes, mat.node_tree.links
     add_bloom_amount(mat, floats)
     if ints.get('F_ALPHA_TEST'):
         apply_alpha_test(mat, bsdf, floats)

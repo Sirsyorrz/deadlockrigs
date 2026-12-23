@@ -143,7 +143,6 @@ class Evaluated:
 
 def evaluate(track, library, tables, head, frames, wanted):
     """Evaluated for the track at frames (demo ticks, fractional) for the anim skeleton bones named in wanted."""
-    start = head['server_start_tick']
     topologies = {}
     ev = poserecipe.Evaluator(library, tables, track.records[0].graph)
     sk = ev.skeleton

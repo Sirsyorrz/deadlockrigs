@@ -7,7 +7,7 @@ passing through the other fingers."""
 import math
 import re
 
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Quaternion, Vector
 
 FINGERS = ('index', 'middle', 'ring', 'pinky')
 FINGER_R = 0.0085

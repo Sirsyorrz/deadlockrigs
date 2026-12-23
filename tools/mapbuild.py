@@ -23,13 +23,13 @@ import sys
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 if __package__:
     from . import map_environment as env, map_npcs, s2v_compat
-    from .pipeline import Builder, BuildError, find_pak, log
+    from .pipeline import Builder, BuildError, find_pak, log  # noqa: F401 (the add-on: mapbuild.find_pak)
 else:
     sys.path.insert(0, TOOLS)
     import map_environment as env
     import map_npcs
     import s2v_compat
-    from pipeline import Builder, BuildError, find_pak, log
+    from pipeline import Builder, BuildError, find_pak, log  # noqa: F401 (the add-on: mapbuild.find_pak)
 
 MAPS = {'dl_midtown': 'Midtown', 'dl_hideout': 'Hideout'}
 # the export, rebatched copy and saved scene of Midtown take about 11 GB together

@@ -1554,7 +1554,6 @@ def cut_lips(d, h, rig):
     pairs = np.array(pairs).reshape(-1, 2)
     _, lab = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])),
                                              shape=(len(fan), len(fan))), directed=False)
-    m = path[len(path) // 2]
     seed = [i for i, f in enumerate(fan) if below in tw[f] and (tw[f] == path[:, None]).any()]
     if not seed:
         seed = [i for i, f in enumerate(fan) if below in tw[f]]
