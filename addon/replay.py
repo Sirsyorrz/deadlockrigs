@@ -13,7 +13,7 @@ import zlib
 
 import bpy
 
-from . import gamerender, livecast, matches, uitext
+from . import gamepanels, gamerender, livecast, matches, uitext
 
 TICK_RATE = 64
 INTERP_TICKS = 2
@@ -1104,9 +1104,9 @@ class DLR_PT_game_replay_watch(bpy.types.Panel):
             right.prop(p, 'hide', text='', icon='HIDE_ON' if p.hide else 'HIDE_OFF', emboss=False)
         if replay.path is not None:
             col.operator(DLR_OT_replay_markers.bl_idname, icon='MARKER_HLT')
-        maps = dict(gamerender.MAPS)
+        maps = dict(gamepanels.MAPS)
         same = lk.loaded_map if lk.loaded_map in maps else 'dl_midtown'
-        op = col.operator(gamerender.DLR_OT_game_change_map.bl_idname, text='Leave Replay', icon='LOOP_BACK')
+        op = col.operator(gamepanels.DLR_OT_game_change_map.bl_idname, text='Leave Replay', icon='LOOP_BACK')
         op.map = same
         # with a bake the replay's NPCs are rigs: the map's own would stand in among them
         op.empty = any(c.get('dlr_replay_bake') for c in scene.collection.children_recursive)
