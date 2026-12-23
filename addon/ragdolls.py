@@ -180,10 +180,18 @@ class CaptureJob:
             for victim, tick in self.todo:
                 if self.cancel:
                     break
-                result = self._capture(victim, tick)
-                if result is not None:
-                    np.savez(_path(self.demo, victim, tick), format=FORMAT, **result)
-                    self.found += 1
+                try:
+                    result = self._capture(victim, tick)
+                    if result is not None:
+                        np.savez(_path(self.demo, victim, tick), format=FORMAT, **result)
+                        self.found += 1
+                    elif not self.cancel:
+                        gamerender._log_once(f'ragdolls: none showed for hero {victim} at tick {tick}')
+                except Exception as error:  # one death that fails doesn't cost the others theirs
+                    self.error = str(error) or type(error).__name__
+                    gamerender._log_once(f'ragdolls: hero {victim} at tick {tick}: {self.error}')
+                    if not self.lk.running:
+                        break
                 self.done += 1
         except Exception as error:  # shown in the panel
             self.error = str(error) or type(error).__name__

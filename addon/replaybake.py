@@ -878,6 +878,10 @@ class DLR_OT_replay_bake(bpy.types.Operator):
             _capture[0].bake = bake
             bpy.app.timers.register(_capture_poll, first_interval=0.3)
         else:
+            missing = _missing_ragdolls(context, path)
+            if missing:
+                self.report({'WARNING'}, f'{missing} death{"s" if missing > 1 else ""} without a ragdoll: those heroes '
+                                         'vanish when they die. Play this replay in the game, then bake again')
             _start_bake(context, bake)
         return {'FINISHED'}
 
@@ -908,6 +912,14 @@ def _range_deaths(context, path):
     first, last = bake_range(scene)
     victims = {p.entity for p in scene.dlr_replay_players if p.bake}
     return ragdolls.deaths(path, victims, first * TICK_RATE / rate, last * TICK_RATE / rate)
+
+
+def _missing_ragdolls(context, path):
+    """How many deaths in the bake range have no captured ragdoll."""
+    try:
+        return len(set(_range_deaths(context, path)) - ragdolls.captured_keys(path))
+    except Exception:  # a replay dlr_demo can't read: the bake says why
+        return 0
 
 
 def _uncaptured(context):
