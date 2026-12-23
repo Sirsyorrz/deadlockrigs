@@ -36,6 +36,10 @@ MAPS = {'dl_midtown': 'Midtown', 'dl_hideout': 'Hideout'}
 NEEDED_GB = 12
 # meshes Source2Viewer writes for each map's export, for its progress
 EXPORT_MESHES = {'dl_midtown': 32000, 'dl_hideout': 1060}
+# .NET settings for the world export: Midtown's peaks at 10.7 GB instead of 15.1 and takes no longer. A GCHeapHardLimit
+# makes it fail instead of using less.
+EXPORT_ENV = {'DOTNET_gcConcurrent': '0', 'DOTNET_GCConserveMemory': '9',
+              'DOTNET_PROCESSOR_COUNT': str(min(4, os.cpu_count() or 4))}
 # each step's share of a Midtown build's time, for the progress bar
 # map_import.py's GLTF_END; it can't report progress during Blender's glTF import, so its log lines are counted
 GLTF_IMPORT_END = 0.26
@@ -186,7 +190,7 @@ class MapBuilder(Builder):
         try:
             self.run([self.s2v, '-i', vpk, '-f', f'maps/{m.slug}/world.vwrld_c', '-o', m.export, *game,
                       '--gltf_export_format', 'gltf', '--gltf_textures_adapt', '--gltf_export_extras'], m, show=False,
-                     count=('Creating mesh', EXPORT_MESHES.get(m.slug, 10000), 1.0))
+                     env=EXPORT_ENV, count=('Creating mesh', EXPORT_MESHES.get(m.slug, 10000), 1.0))
         finally:
             shutil.rmtree(vanilla, ignore_errors=True)
         if not os.path.exists(m.world):

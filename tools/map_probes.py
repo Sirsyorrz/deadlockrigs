@@ -92,11 +92,11 @@ def encode(rgb):
     """HDR RGB -> 8 bit RGBA, the largest channel's log2 in alpha, rounded up so RGB stays in range."""
     # numpy lets go of the GIL inside each operation (Midtown's 25M texels: 8 s on one thread in the import)
     from concurrent.futures import ThreadPoolExecutor
-    out = np.empty(rgb.shape[:2] + (4,), np.float32)
+    out = np.empty(rgb.shape[:2] + (4,), np.uint8)
     step = max(1, -(-len(rgb) // 64))
 
     def rows(start):
-        out[start:start + step] = encode_rows(rgb[start:start + step])
+        out[start:start + step] = to_bytes(encode_rows(rgb[start:start + step]))
     with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
         list(pool.map(rows, range(0, len(rgb), step)))
     return out
@@ -259,7 +259,10 @@ def write_image(pixels, path):
         return False
     h, w, channels = pixels.shape
     png = path.endswith('.png')
-    data = to_bytes(pixels[::-1]) if png else np.ascontiguousarray(pixels[::-1], np.float32)
+    if pixels.dtype == np.uint8:
+        data = np.ascontiguousarray(pixels[::-1])
+    else:
+        data = to_bytes(pixels[::-1]) if png else np.ascontiguousarray(pixels[::-1], np.float32)
     spec = oiio.ImageSpec(w, h, channels, 'uint8' if png else 'float')
     if png:
         # straight alpha as given (OIIO would unpremultiply) and Blender's default compression (15% -> zlib 1)
@@ -499,7 +502,7 @@ def add_probe_light(coll, title, atlas, volumes, light_dir):
         index_img = save_image('probe_index', tiled, os.path.join(light_dir, 'probe_index' +
                                                                   ('.png' if index_scale != 1 else '.exr')))
         if not atlas_written.result():
-            save_image_blender('probe_atlas', packed, atlas_path)
+            save_image_blender('probe_atlas', packed.astype(np.float32) / 255, atlas_path)
     atlas_img = load_image('probe_atlas', atlas_path, packed.shape)
     del packed
     anchor = bpy.data.objects.new(f'{title} origin', None)

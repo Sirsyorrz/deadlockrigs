@@ -2100,6 +2100,7 @@ def trilinear(atlas, x, y, z):
 
 # Morton-ordered chunks this small reach a few volumes each (Midtown, 8 threads: 2^14 2.0 s, 2^16 2.4 s)
 PROBE_CHUNK = 1 << 14
+PROBE_BATCH = 1 << 20  # vertices
 PROBE_THREADS = min(8, os.cpu_count() or 4)
 
 
@@ -2218,7 +2219,19 @@ def to_source(v):
 
 
 def bake_probes(objects, atlas, volumes):
-    """Writes each mesh's per-vertex probe irradiance (for its vertex normals) into _PROBE_LIGHT."""
+    """Writes each mesh's per-vertex probe irradiance (for its vertex normals) into _PROBE_LIGHT. Returns the number
+    of vertices. Goes a batch of meshes at a time: all of Midtown's vertices at once take 2 GB."""
+    done, batch, size = 0, [], 0
+    for ob in objects:
+        batch.append(ob)
+        size += len(ob.data.vertices)
+        if size >= PROBE_BATCH:
+            done += bake_probe_batch(batch, atlas, volumes)
+            batch, size = [], 0
+    return done + bake_probe_batch(batch, atlas, volumes)
+
+
+def bake_probe_batch(objects, atlas, volumes):
     meshes, points, normals = [], [], []
     for ob in objects:
         me = ob.data

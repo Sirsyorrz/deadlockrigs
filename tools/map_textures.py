@@ -12,6 +12,12 @@ import struct
 import subprocess
 import sys
 
+if __package__:
+    from . import map_memory
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import map_memory
+
 SIZES = (1024, 512)
 
 
@@ -63,7 +69,7 @@ def start_tiers(map_dir, jobs=None, blender=None):
     names = wanted(map_dir)
     if not names:
         return None
-    jobs = max(1, min(jobs or os.cpu_count() or 4, len(names), 16))
+    jobs = map_memory.shrink_jobs(max(1, min(jobs or os.cpu_count() or 4, len(names), 16)))
     blender = blender or __import__('bpy').app.binary_path
     lists, procs = [], []
     for i in range(jobs):

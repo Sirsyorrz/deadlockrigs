@@ -22,6 +22,7 @@ import map_anim  # noqa: E402
 import map_blend  # noqa: E402
 import map_fog  # noqa: E402
 import map_lighting  # noqa: E402
+import map_memory  # noqa: E402
 import map_probes  # noqa: E402
 import map_reflections  # noqa: E402
 import map_parallax  # noqa: E402
@@ -124,6 +125,9 @@ def lightmap_files():
 
 
 settings = load_settings() if lighting_dir else {}
+free_gb = map_memory.available_gb()
+print(f'memory: {"unknown" if free_gb is None else f"{free_gb:.1f} GB"} free, '
+      f'freed memory returned: {map_memory.return_freed_memory()}')
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 with map_anim.quick_gltf_import():

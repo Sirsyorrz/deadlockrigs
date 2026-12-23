@@ -24,6 +24,8 @@ SCATTERING_SCALE = 0.0022 * DENSITY_FIT
 SCATTER_SHARE = 0.1
 # GetFogDensity never goes below this inside the fog
 MIN_DENSITY = 0.001
+# voxels along x worked out at once: a volume over all of Midtown would take 3 GB in one go
+FOG_SLAB = 32
 
 
 def load_irradiance(folder, dims):
@@ -38,11 +40,13 @@ def load_irradiance(folder, dims):
 
 
 def bake(fog, irradiance):
-    """Extinction per metre (before the camera fade-in) and in-scattered light, on the irradiance voxels."""
+    """Extinction per metre (before the camera fade-in) and in-scattered light, on the irradiance voxels. Overwrites
+    irradiance."""
     lo, hi, dims = np.array(fog['mins']), np.array(fog['maxs']), np.array(fog['dims'])
     voxel = (hi - lo) / dims
     density = np.zeros(tuple(dims), np.float32)
-    light_scale = np.ones(tuple(dims) + (3,), np.float32)
+    owner = np.zeros(tuple(dims), np.int16)  # which row of light_scales a voxel's light takes
+    light_scales = [np.ones(3, np.float32)]
     axes = [lo[a] + (np.arange(dims[a]) + 0.5) * voxel[a] for a in range(3)]
     for v in fog['volumes']:
         rot = np.array(v['rotation'])
@@ -53,24 +57,30 @@ def bake(fog, irradiance):
         last = np.clip(np.ceil((corners.max(0) - lo) / voxel).astype(int), 0, dims)
         if np.any(last <= first):
             continue
-        sl = tuple(slice(a, b) for a, b in zip(first, last))
-        grid = np.stack(np.meshgrid(*[axes[a][sl[a]] for a in range(3)], indexing='ij'), -1)
-        unit = ((grid - v['origin']) @ rot - mins) / (maxs - mins)
-        inside = np.all((unit >= 0) & (unit <= 1), -1)
-        edge = np.abs(unit * 2 - 1)
-        edge = np.linalg.norm(edge, axis=-1) if v['sphere'] else edge.max(-1)
-        value = np.where(inside, np.maximum(1 - edge, 0) ** v['exponent'] * v['strength'], 0).astype(np.float32)
-        region = density[sl]
-        stronger = value > region
-        region[stronger] = value[stronger]
-        light_scale[sl][stronger] = np.array(v['tint'], np.float32) * v['indirect']
+        light_scales.append(np.array(v['tint'], np.float32) * v['indirect'])
+        for x in range(first[0], last[0], FOG_SLAB):
+            sl = (slice(x, min(x + FOG_SLAB, last[0])), slice(first[1], last[1]), slice(first[2], last[2]))
+            grid = np.stack(np.meshgrid(*[axes[a][sl[a]] for a in range(3)], indexing='ij'), -1)
+            unit = ((grid - v['origin']) @ rot - mins) / (maxs - mins)
+            inside = np.all((unit >= 0) & (unit <= 1), -1)
+            edge = np.abs(unit * 2 - 1)
+            edge = np.linalg.norm(edge, axis=-1) if v['sphere'] else edge.max(-1)
+            value = np.where(inside, np.maximum(1 - edge, 0) ** v['exponent'] * v['strength'], 0).astype(np.float32)
+            region = density[sl]
+            stronger = value > region
+            region[stronger] = value[stronger]
+            owner[sl][stronger] = len(light_scales) - 1
     inside_any = density > 0
     density = np.where(inside_any, np.clip(density, MIN_DENSITY, 1.0), 0.0)
     extinction = (density * fog['strength'] * SCATTERING_SCALE / UNIT).astype(np.float32)
-    light = irradiance * light_scale * (np.array(fog['tint'], np.float32) * fog['indirect'])
+    light = irradiance  # reused: as big as the arrays here get
+    light_scales = np.array(light_scales, np.float32)
+    for x in range(0, dims[0], FOG_SLAB):
+        light[x:x + FOG_SLAB] *= light_scales[owner[x:x + FOG_SLAB]]
+    light *= np.array(fog['tint'], np.float32) * np.float32(fog['indirect'])
     # left empty outside the fog, so the VDB doesn't store it
     light[~inside_any] = 0
-    return extinction, light.astype(np.float32)
+    return extinction, light
 
 
 def write_vdb(path, extinction, light):
