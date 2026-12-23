@@ -1614,7 +1614,8 @@ def split_object(ob, move):
 
 
 DECAL_REACH = 4.5 * UNIT
-DECAL_CELL = 256 * UNIT
+DECAL_CELL = 64 * UNIT
+DECAL_BLOCK = 1024 * UNIT  # decals are matched to surfaces a block at a time
 
 
 def light_decals(objects, kinds):
@@ -1624,7 +1625,8 @@ def light_decals(objects, kinds):
     one chart; faces with none in reach are split off and keep the probes. `kinds`: material -> apply_vmat's kind.
     Returns the objects, with the pieces split off, and how many decals were lit.
 
-    Only the triangles near decals go into the search tree: one over all of Midtown takes gigabytes."""
+    Only the triangles near decals are kept, and each block of the map gets its own search tree: one tree for all of
+    Midtown's took over 8 GB."""
     from mathutils.bvhtree import BVHTree
     objects = list(objects)
 
@@ -1636,11 +1638,15 @@ def light_decals(objects, kinds):
         me = ob.data
         co = np.empty(len(me.vertices) * 3, np.float32)
         me.vertices.foreach_get('co', co)
-        me.calc_loop_triangles()
-        loops = np.empty(len(me.loop_triangles) * 3, np.int32)
-        me.loop_triangles.foreach_get('loops', loops)
         verts = np.empty(len(me.loops), np.int32)
-        me.loops.foreach_get('vertex_index', verts)
+        me.attributes['.corner_vert'].data.foreach_get('value', verts)
+        if len(me.loops) == 3 * len(me.polygons):
+            # calc_loop_triangles leaves a cache on every mesh, over a gigabyte on Midtown
+            loops = np.arange(len(me.loops))
+        else:
+            me.calc_loop_triangles()
+            loops = np.empty(len(me.loop_triangles) * 3, np.int32)
+            me.loop_triangles.foreach_get('loops', loops)
         return world(ob, co), loops.reshape(-1, 3), verts
 
     def packed(cells):
@@ -1679,38 +1685,53 @@ def light_decals(objects, kinds):
         if near.any():
             uv = np.empty(len(attr.data) * 3, np.float32)
             attr.data.foreach_get('vector', uv)
-            points.append(tri_points[near])
+            points.append(tri_points[near].astype(np.float32))
             uvs.append(uv.reshape(-1, 3)[tris[near] if attr.domain == 'CORNER' else verts[tris[near]]])
     if not points:
         return objects, 0
     points, uvs = np.concatenate(points), np.concatenate(uvs)
-    a, ab, ac = points[:, 0], points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
-    d00, d01, d11 = (ab * ab).sum(1), (ab * ac).sum(1), (ac * ac).sum(1)
-    denom = d00 * d11 - d01 * d01
-    # slivers have no mapping to extend
-    usable = (denom > 1e-9 * np.maximum(d00, d11) ** 2) & (uvs[:, :, 2].min(1) > 0.5)
-    points, uvs, a, ab, ac, d00, d01, d11, denom = (
-        x[usable] for x in (points, uvs, a, ab, ac, d00, d01, d11, denom))
-    tree = BVHTree.FromPolygons(points.reshape(-1, 3).tolist(), np.arange(3 * len(points)).reshape(-1, 3).tolist())
+    low, high = points.min(1), points.max(1)
+    nearest = np.full(len(centres), -1, np.int64)  # per decal face, its triangle
+    blocks = packed(np.floor(centres / DECAL_BLOCK))
+    order = np.argsort(blocks, kind='stable')
+    for faces in np.split(order, np.flatnonzero(np.diff(blocks[order])) + 1):
+        lo, hi = centres[faces].min(0) - DECAL_REACH, centres[faces].max(0) + DECAL_REACH
+        here = np.flatnonzero((low <= hi).all(1) & (high >= lo).all(1))
+        # slivers have no mapping to extend
+        ab, ac = (points[here, k].astype(np.float64) - points[here, 0] for k in (1, 2))
+        d00, d01, d11 = (ab * ab).sum(1), (ab * ac).sum(1), (ac * ac).sum(1)
+        here = here[(d00 * d11 - d01 * d01 > 1e-9 * np.maximum(d00, d11) ** 2) & (uvs[here, :, 2].min(1) > 0.5)]
+        if not len(here):
+            continue
+        tree = BVHTree.FromPolygons(points[here].reshape(-1, 3).tolist(),
+                                    np.arange(3 * len(here)).reshape(-1, 3).tolist())
+        for f in faces:
+            hit = tree.find_nearest(centres[f], DECAL_REACH)[2]
+            if hit is not None:
+                nearest[f] = here[hit]
+        del tree
 
-    lit = 0
+    lit = start = 0
     for ob, face_centres in decals:
-        found = [tree.find_nearest(c, DECAL_REACH)[2] for c in face_centres]
-        on = np.array([f is not None for f in found])
+        found = nearest[start:start + len(face_centres)]
+        start += len(face_centres)
+        on = found >= 0
         if not on.any():
             continue
         if not on.all():
             objects.append(split_object(ob, ~on))
         me = ob.data
-        source = np.array([f for f in found if f is not None])
+        source = found[on]
         total = np.empty(len(me.polygons), np.int32)
         me.polygons.foreach_get('loop_total', total)
         t = np.repeat(source, total)
         co, _, verts = triangles(ob)
-        p = co[verts] - a[t]
-        d20, d21 = (p * ab[t]).sum(1), (p * ac[t]).sum(1)
-        v = (d11[t] * d20 - d01[t] * d21) / denom[t]
-        w = (d00[t] * d21 - d01[t] * d20) / denom[t]
+        a, b, c = (points[t, k].astype(np.float64) for k in range(3))
+        ab, ac, p = b - a, c - a, co[verts] - a
+        d00, d01, d11 = (ab * ab).sum(1), (ab * ac).sum(1), (ac * ac).sum(1)
+        d20, d21, denom = (p * ab).sum(1), (p * ac).sum(1), d00 * d11 - d01 * d01
+        v = (d11 * d20 - d01 * d21) / denom
+        w = (d00 * d21 - d01 * d20) / denom
         uv = (uvs[t] * np.stack([1 - v - w, v, w], 1)[:, :, None]).sum(1)
         uv[:, 2] = 1
         me.attributes.new('_LIGHTMAP_UV', 'FLOAT_VECTOR', 'CORNER').data.foreach_set(
