@@ -278,6 +278,37 @@ def _blend(read, skin, nv, verts=None):
 
 # below this a vertex's blended deform has (nearly) no volume: a bone scaled to 0 holds it, so the pose can't be undone
 COLLAPSED_DET = 1e-9
+# below this (a bone at a hundredth of its size: replay bakes fold absent heroes to 1e-4) positions still undo, but
+# Blender's normals and tangents of geometry that small are noise
+FOLDED_DET = 1e-6
+
+
+def _folded(blend):
+    return ~(np.abs(np.linalg.det(blend[:, :3, :3])) > FOLDED_DET)
+
+
+def _unfold_frames(obj, folded, blend, vert_of_loop, normals, tangents, bitangents):
+    """The normals and tangents (None to leave out) of the corners on folded vertices (a mask) taken from the undeformed mesh,
+    and the blend that goes with them: (blend, normals, tangents, bitangents)."""
+    if not folded.any() or len(obj.data.loops) != len(vert_of_loop) or len(obj.data.vertices) != len(blend):
+        return blend, normals, tangents, bitangents
+    mesh = obj.data.copy()
+    try:
+        ngons = tangents is not None and mesh.uv_layers.active is not None and _has_ngons(mesh)
+        *_, base_n, _uv, base_t, base_b = _corner_arrays(mesh, tangents is not None and not ngons)
+        if ngons:
+            base_t, base_b = _ngon_tangents(mesh, mesh.uv_layers.active.name)
+    finally:
+        import bpy
+        bpy.data.meshes.remove(mesh)
+    at = folded[vert_of_loop]
+    blend, normals = blend.copy(), normals.copy()
+    blend[folded] = np.eye(4)
+    normals[at] = base_n[at]
+    if tangents is not None:
+        tangents, bitangents = tangents.copy(), bitangents.copy()
+        tangents[at], bitangents[at] = base_t[at], base_b[at]
+    return blend, normals, tangents, bitangents
 
 
 def _unblend(blend, co, obj, verts=None):
@@ -460,16 +491,19 @@ def loop_arrays(obj, depsgraph, scale=(1.0, 1.0, 1.0), skin=None, weights=None, 
         raise NoFaces(f'{obj.name} has no faces')
     if skin is not None:
         # undo the pose per vertex: rest = blend^-1 @ space @ deformed
+        folded = _folded(blend)
         inverse, blend, co = _unblend(blend, co, obj)
         undo = inverse @ skin.space
         lin, shift = undo[:, :3, :3], undo[:, :3, 3]
         mirrored = np.linalg.det(skin.space[:3, :3]) < 0
         co = (np.einsum('vij,vj->vi', lin, co) + shift)[vert_of_loop].astype(np.float32)
+        blend, normals, tangents, bitangents = _unfold_frames(
+            obj, folded, blend, vert_of_loop, normals, tangents if frames is None else None, bitangents)
         # normals go by the inverse transpose: undo^-1 = space^-1 @ blend, no inverse per loop
         redo = (np.linalg.inv(skin.space) @ blend)[:, :3, :3]
         normals = np.einsum('cji,cj->ci', redo[vert_of_loop], normals).astype(np.float32)
         if frames is None:
-            loop_lin = lin[vert_of_loop]
+            loop_lin = (np.linalg.inv(blend) @ skin.space)[vert_of_loop, :3, :3]
             tangents = np.einsum('cij,cj->ci', loop_lin, tangents).astype(np.float32)
             bitangents = np.einsum('cij,cj->ci', loop_lin, bitangents).astype(np.float32)
     else:
@@ -1552,6 +1586,7 @@ def _region_vertices(obj, depsgraph, layout, current):
     finally:
         evaluated.to_mesh_clear()
     blend = _blend(layout.weights, skin, region.vert_count, region.verts)
+    folded = _folded(blend)
     inverse, blend, co = _unblend(blend, co.reshape(-1, 3)[region.verts], obj, region.verts)
     undo = inverse @ skin.space
     co = (np.einsum('vij,vj->vi', undo[:, :3, :3], co) + undo[:, :3, 3]).astype(np.float32)
@@ -1560,8 +1595,11 @@ def _region_vertices(obj, depsgraph, layout, current):
     normals = np.einsum('cji,cj->ci', redo[region.row_verts], normals.reshape(-1, 3)[loops]).astype(np.float32)
     rows = np.frombuffer(current, layout.rows.dtype).copy()
     rows['pos'][region.rows] = (co[region.row_verts] @ TURN.T / UNIT).astype(np.float32)
-    rows['normal'][region.rows] = _pack_frames(normals @ TURN.T, layout.frames[0][loops], layout.frames[1][loops],
-                                               layout.sign[region.rows])
+    packed = _pack_frames(normals @ TURN.T, layout.frames[0][loops], layout.frames[1][loops],
+                          layout.sign[region.rows])
+    # a folded vertex has no normal to read: it keeps the one it has
+    shown = ~folded[region.row_verts]
+    rows['normal'][region.rows[shown]] = packed[shown]
     return rows.tobytes()
 
 
