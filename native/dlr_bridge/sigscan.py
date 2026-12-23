@@ -40,7 +40,7 @@ TARGETS = [
     ('CVAR_SET', 'tier0', 'func', 0x20fd10),
     # CCitadelGameRules::BuildGameSessionManifest and the routine adding one resource path to a manifest (found
     # with Modlock's patterns, data/game_signatures.txtpb "game-rules.manifest-builder" / "game-rules.add-resource")
-    ('MANIFEST', 'server', 'func', 0x9f63d0),
+    ('MANIFEST', 'server', 'func', 0xad5260),
     ('ADD_RESOURCE', 'server', 'func', 0x1f4d300),
     # Fills a resource name (CBufferString with a 200-byte inline buffer, then two hashes at +0xd0/+0xd8) from a path:
     # what IResourceSystem's by-name calls take (engine2 builds one before its just-in-time load)
@@ -86,8 +86,8 @@ TARGETS = [
     ('SET_BODYGROUP', 'client', 'func', 0x1772420),
     # The match metadata lookup (match id by value): CAsyncDataCache<MatchID_t, CMsgClientToGCGetMatchMetaDataResponse>
     # ::RequestCurrentData on the game's cache, what citadel_match_details asks the GC through. Added from the client
-    # of 2026-12-01: its rva is that build's
-    ('MATCH_METADATA', 'client', 'func', 0x1d04420),
+    # of 2026-12-01; its rva and MANIFEST's are client 6947's
+    ('MATCH_METADATA', 'client', 'func', 0x1d99000),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 
