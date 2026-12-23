@@ -475,9 +475,7 @@ def play_demo(path, game_time=None):
     stop_watching()
     lk = gamerender._link
     lk.replay = None
-    lk.remove_spawned()
-    lk.con.send('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playdemo "{game_path(path)}"')
-    time.sleep(0.5)
+    lk.load('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playdemo "{game_path(path)}"')
     gamerender.replay_loading = True
     gamerender.reconnect_after_load(lk, f'replay {os.path.basename(path)}', setup=())
     _load_error[0] = ''
@@ -792,9 +790,7 @@ def _watch_poll():
             w.stop()
             return None
         lk.replay = None
-        lk.remove_spawned()
-        lk.con.send('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playcast "{w.relay.url}"')
-        time.sleep(0.5)
+        lk.load('citadel_hud_visible 0', *gamerender.REPLAY_SETUP, f'playcast "{w.relay.url}"')
         gamerender.replay_loading = True
         gamerender.reconnect_after_load(lk, f'live match {w.match_id}', setup=())
         w.state, w.since = 'loading', time.time()

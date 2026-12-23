@@ -2544,6 +2544,7 @@ class Link:
             self.stream.stop()
             self.stream = None
         had_puppets = bool(self.puppets or self.props or self.lights)
+        held = self.paused or self.render_frame is not None
         # Not paused: removals land once the clock runs again below, no ticking per prop.
         self.paused = False
         self.remove_spawned()
@@ -2555,6 +2556,9 @@ class Link:
         self.paused = False
         self.thawed_until = 0.0
         self.release_time()
+        if held and self.con and self.con.alive:
+            # a game that left a live match by itself is loading with the clock still held (load)
+            self.con.send('host_framerate 0')
         self.restore_settings()
         self.classes_off = set()
         try:
@@ -2563,7 +2567,7 @@ class Link:
             pass
         restoring = bool(self.saved_cvars)
         self.restore_cvars()
-        if (had_puppets or restoring) and self.con:
+        if (had_puppets or restoring or held) and self.con:
             # Closing the console right after sending can drop the commands.
             time.sleep(0.3)
         if self.poses:
@@ -4171,6 +4175,26 @@ class Link:
     def release_time(self):
         self.render_frame = None
         self._hold_clock()
+
+    def load(self, *commands):
+        """Send console commands that load a map or replay, once the game clock runs again. The bridge gives the clock
+        back only while the game draws, and frozen it is held with a host_framerate that is negative every other
+        frame: a map loading with that never draws its first frame."""
+        self.paused = False
+        self.thawed_until = 0.0
+        self.remove_spawned()
+        self.release_time()
+        end = time.time() + CLOCK_RELEASE
+        while self.poses:
+            state = self._hold_clock()
+            if state is not None and not state['frozen']:
+                break
+            if time.time() > end:
+                gamelaunch.log('the game clock is still frozen at a map load')
+                break
+            time.sleep(0.02)
+        self.con.send(*commands)
+        time.sleep(0.5)
 
     def set_world(self, off, initial=False):
         """Keep the WORLD_GROUPS in off out of the game and let the others back in."""
@@ -5853,6 +5877,7 @@ replay_loading = False  # set by replay.py between playdemo and the replay playi
 _reload = None  # the map reload in progress: {port, setup, launched, since, steady, last, map}
 RELOAD_STEADY = 8.0  # as Session: a console client connecting mid-load can hang the game
 RELOAD_TIMEOUT = 120.0
+CLOCK_RELEASE = 2.0  # seconds a frozen game gets to draw the frame that gives its clock back
 
 
 def _reload_poll():

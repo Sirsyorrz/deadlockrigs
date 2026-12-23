@@ -282,9 +282,7 @@ class DLR_OT_game_reload_map(bpy.types.Operator):
         setup = lk.launch_setup
         if not setup and name != 'dl_hideout':
             setup = gamelaunch.CONSOLE_MAP_SETUP
-        lk.remove_spawned()
-        lk.con.send(f'map {name}')
-        time.sleep(0.5)
+        lk.load(f'map {name}')
         reconnect_after_load(lk, name, setup)
         return {'FINISHED'}
 
@@ -331,9 +329,7 @@ class DLR_OT_game_change_map(bpy.types.Operator):
         replay.stop_watching()
         setup = () if self.map == 'dl_hideout' else gamelaunch.CONSOLE_MAP_SETUP
         lk.replay = None
-        lk.remove_spawned()
-        lk.con.send(f'map {self.map}')
-        time.sleep(0.5)
+        lk.load(f'map {self.map}')
         reconnect_after_load(lk, dict(MAPS)[self.map], setup)
         return {'FINISHED'}
 
