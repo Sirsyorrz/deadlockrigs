@@ -177,6 +177,8 @@ for spec in settings.get('lights') or []:
 runtime_lights = map_lighting.add_lights(coll, settings.get('lights') or [])
 meshes, split = map_lighting.unlight_before_barns(runtime_lights, meshes)
 print(f'barn lights: {split} meshes split at their near planes')
+meshes, decals_lit = map_lighting.light_decals(meshes, dict(zip(mats, kinds)))
+print(f'decals: {decals_lit} meshes on the lightmap of the surface under them')
 lit = [ob for ob in meshes if '_LIGHTMAP_UV' in ob.data.attributes]
 unlit = [ob for ob in meshes if '_LIGHTMAP_UV' not in ob.data.attributes]
 

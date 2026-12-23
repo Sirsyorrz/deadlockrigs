@@ -1104,6 +1104,9 @@ def apply_vmat(mat, glass_masks=None, layer_textures=None):
         return None
     bsdf = surface.node
     add_bloom_amount(mat, floats)
+    if ints.get('F_WRITE_DEPTH_BEFORE_ALPHA_BLENDING') and not ints.get('F_DISABLE_DEPTH_WRITE'):
+        # with a depth pass first, the game shows only the nearest layer
+        mat.use_transparency_overlap = False
     if ints.get('F_ALPHA_TEST'):
         apply_alpha_test(mat, bsdf, floats)
     strength = paint_strength(mat, ints, floats)
@@ -1608,6 +1611,112 @@ def split_object(ob, move):
         if state != 'INCLUDE':
             c.collection_objects[c.objects.find(piece.name)].light_linking.link_state = state
     return piece
+
+
+DECAL_REACH = 4.5 * UNIT
+DECAL_CELL = 256 * UNIT
+
+
+def light_decals(objects, kinds):
+    """Gives decals the lightmap coordinates of the surface under them. The game blends citadel_overlay into the
+    G-buffer, so the deferred pass lights it with that surface's lightmap; probes at a wall are often inside it, and
+    black. Each decal face takes the nearest lightmapped triangle's mapping, extended across the face so it stays on
+    one chart; faces with none in reach are split off and keep the probes. `kinds`: material -> apply_vmat's kind.
+    Returns the objects, with the pieces split off, and how many decals were lit.
+
+    Only the triangles near decals go into the search tree: one over all of Midtown takes gigabytes."""
+    from mathutils.bvhtree import BVHTree
+    objects = list(objects)
+
+    def world(ob, co):
+        m = np.array(ob.matrix_world)
+        return co.reshape(-1, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3]
+
+    def triangles(ob):
+        me = ob.data
+        co = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get('co', co)
+        me.calc_loop_triangles()
+        loops = np.empty(len(me.loop_triangles) * 3, np.int32)
+        me.loop_triangles.foreach_get('loops', loops)
+        verts = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get('vertex_index', verts)
+        return world(ob, co), loops.reshape(-1, 3), verts
+
+    def packed(cells):
+        """One number per cell, within +-65536 cells an axis."""
+        c = cells.astype(np.int64) + 2 ** 16
+        return (c[..., 0] << 36) + (c[..., 1] << 18) + c[..., 2]
+
+    decals = []
+    for ob in objects:
+        slots = [slot.material for slot in ob.material_slots]
+        if slots and all(m is not None and kinds.get(m) == 'overlay' for m in slots) and len(ob.data.polygons) \
+                and '_LIGHTMAP_UV' not in ob.data.attributes:
+            centres = np.empty(len(ob.data.polygons) * 3, np.float32)
+            ob.data.polygons.foreach_get('center', centres)
+            decals.append((ob, world(ob, centres)))
+    if not decals:
+        return objects, 0
+    centres = np.concatenate([c for _, c in decals])
+    corners = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    wanted = np.unique(np.concatenate([packed(np.floor((centres + np.array(d) * DECAL_REACH) / DECAL_CELL))
+                                       for d in corners]))
+
+    points, uvs = [], []
+    for ob in objects:
+        attr = ob.data.attributes.get('_LIGHTMAP_UV')
+        if attr is None or not len(ob.data.polygons):
+            continue
+        co, tris, verts = triangles(ob)
+        tri_points = co[verts[tris]]
+        low = np.floor(tri_points.min(1) / DECAL_CELL)
+        high = np.floor(tri_points.max(1) / DECAL_CELL)
+        # triangles over more than two cells are kept without the test
+        near = (high - low > 1).any(1)
+        for d in corners:
+            near |= np.isin(packed(np.where(np.array(d) > 0, high, low)), wanted)
+        if near.any():
+            uv = np.empty(len(attr.data) * 3, np.float32)
+            attr.data.foreach_get('vector', uv)
+            points.append(tri_points[near])
+            uvs.append(uv.reshape(-1, 3)[tris[near] if attr.domain == 'CORNER' else verts[tris[near]]])
+    if not points:
+        return objects, 0
+    points, uvs = np.concatenate(points), np.concatenate(uvs)
+    a, ab, ac = points[:, 0], points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
+    d00, d01, d11 = (ab * ab).sum(1), (ab * ac).sum(1), (ac * ac).sum(1)
+    denom = d00 * d11 - d01 * d01
+    # slivers have no mapping to extend
+    usable = (denom > 1e-9 * np.maximum(d00, d11) ** 2) & (uvs[:, :, 2].min(1) > 0.5)
+    points, uvs, a, ab, ac, d00, d01, d11, denom = (
+        x[usable] for x in (points, uvs, a, ab, ac, d00, d01, d11, denom))
+    tree = BVHTree.FromPolygons(points.reshape(-1, 3).tolist(), np.arange(3 * len(points)).reshape(-1, 3).tolist())
+
+    lit = 0
+    for ob, face_centres in decals:
+        found = [tree.find_nearest(c, DECAL_REACH)[2] for c in face_centres]
+        on = np.array([f is not None for f in found])
+        if not on.any():
+            continue
+        if not on.all():
+            objects.append(split_object(ob, ~on))
+        me = ob.data
+        source = np.array([f for f in found if f is not None])
+        total = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get('loop_total', total)
+        t = np.repeat(source, total)
+        co, _, verts = triangles(ob)
+        p = co[verts] - a[t]
+        d20, d21 = (p * ab[t]).sum(1), (p * ac[t]).sum(1)
+        v = (d11[t] * d20 - d01[t] * d21) / denom[t]
+        w = (d00[t] * d21 - d01[t] * d20) / denom[t]
+        uv = (uvs[t] * np.stack([1 - v - w, v, w], 1)[:, :, None]).sum(1)
+        uv[:, 2] = 1
+        me.attributes.new('_LIGHTMAP_UV', 'FLOAT_VECTOR', 'CORNER').data.foreach_set(
+            'vector', uv.astype(np.float32).ravel())
+        lit += 1
+    return objects, lit
 
 
 def unlight_before_barns(lights, objects):

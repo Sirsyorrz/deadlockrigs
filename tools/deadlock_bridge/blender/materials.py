@@ -24,13 +24,16 @@ ENVIRONMENT = {"environment_blend.vfx", "environment_layer.vfx", "environment_si
 
 def vertex_color_mode(m: vmat.CompiledMaterial | None) -> str:
     """How a draw call's tint and paint combine into dl_vcolor: 'env' (tint x lerp(1, paint, paint alpha)),
-    'simple' (env with the tint faded by blend.w) or 'pbr' (tint x paint, alpha multiplied)."""
+    'simple' (env with the tint faded by blend.w), 'pbr' (tint x paint, alpha multiplied) or 'tint' (no paint: pbr.vfx
+    without a vertex colour feature, whose colour stream holds other data, often black)."""
     if m is None:
         return "pbr"
     if m.shader == "environment_simple.vfx":
         return "simple"
     if m.shader in ENVIRONMENT or m.shader == "environment_parallax_layered.vfx":
         return "env"
+    if m.shader == "pbr.vfx" and not (m.int("F_VERTEX_COLOR") or m.int("F_PAINT_VERTEX_COLORS")):
+        return "tint"
     return "pbr"
 
 
@@ -229,7 +232,9 @@ class Translator:
         mat.use_backface_culling = not backfaces
         mat.surface_render_method = "BLENDED" if blended else "DITHERED"
         if blended:
-            mat.use_transparency_overlap = True
+            # with a depth pass first, the game shows only the nearest layer
+            mat.use_transparency_overlap = (not self.combo("F_WRITE_DEPTH_BEFORE_ALPHA_BLENDING")
+                                            or bool(self.combo("F_DISABLE_DEPTH_WRITE")))
         try:
             mat.cycles.emission_sampling = "NONE"
         except AttributeError:

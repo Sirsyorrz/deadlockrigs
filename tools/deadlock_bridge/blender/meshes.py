@@ -68,6 +68,9 @@ class Geometry:
         if mode == "pbr":
             rgb = _srgb_to_linear(tint_rgb)[None, :] * _srgb_to_linear(paint[:, :3])
             alpha = tint_alpha * paint[:, 3]
+        elif mode == "tint":
+            rgb = np.tile(_srgb_to_linear(tint_rgb)[None, :], (n, 1))
+            alpha = np.full(n, tint_alpha, np.float32)
         else:
             linear_tint = np.tile(_srgb_to_linear(tint_rgb)[None, :], (n, 1))
             if mode == "simple" and part.blend_params is not None:
