@@ -13,7 +13,7 @@ RIGDATA = os.path.join(ROOT, 'rigdata')
 FACES = os.path.join(ROOT, 'faces')
 # raised when a change to the rig build makes earlier rigs wrong, so they show as needing a rebuild. Changes to one
 # hero's own data (heroes.json entry, rigdata, face spec) are caught by rig_stamp's hash without a bump.
-RIG_BUILDER = 10
+RIG_BUILDER = 11
 # heroes.json keys made for the game's own meshes, left out when a mod swaps the model (pipeline.py sets
 # DLRIG_MESH_REPLACED=1): the rig is built like a hero without a face. With DLRIG_MESH_REPLACED=face the mod keeps the
 # game's face (facefit.py), so the face and the splits of its pieces stay.

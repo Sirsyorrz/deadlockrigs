@@ -104,7 +104,8 @@ def import_model(model, game):
         glb = _export(vpk, model, tmp)
         hidden = _hidden_meshes(vpk, model, glb)
         before = set(bpy.data.objects)
-        bpy.ops.import_scene.gltf(filepath=glb, import_pack_images=True, disable_bone_shape=True)
+        with _addon().tools_module('gltf_normals').hard_edges():
+            bpy.ops.import_scene.gltf(filepath=glb, import_pack_images=True, disable_bone_shape=True)
         objects = [o for o in bpy.data.objects if o not in before]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

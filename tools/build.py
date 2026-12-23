@@ -17,13 +17,15 @@ from mathutils import Matrix, Vector
 sys.path.insert(0, os.path.dirname(__file__))
 from bodygroups import mesh_parts, split_meshes  # noqa: E402
 from collar import fix_collar  # noqa: E402
+from gltf_normals import hard_edges  # noqa: E402
 from hero import from_argv  # noqa: E402
 from tongue_mesh import add_part, interior_material, tongue_material  # noqa: E402
 
 hero, _ = from_argv()
 os.makedirs(os.path.dirname(hero.base_blend), exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
-bpy.ops.import_scene.gltf(filepath=hero.raw_glb)
+with hard_edges():
+    bpy.ops.import_scene.gltf(filepath=hero.raw_glb)
 
 # Source2Viewer writes the game's sRGB vertex colours (hair tints) unconverted, and glTF colours are linear, so they
 # came out washed out (Pocket's dark brown hair as grey); the game's shader linearises them
@@ -325,7 +327,8 @@ for key, cfg, glb in hero.extra_models:
         print('WARNING: no', glb, '(run extract)')
         continue
     before = set(bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=glb)
+    with hard_edges():
+        bpy.ops.import_scene.gltf(filepath=glb)
     new = [o for o in bpy.data.objects if o not in before]
     src_arm = next((o for o in new if o.type == 'ARMATURE'), None)
     meshes = [o for o in new if o.type == 'MESH' and o.parent is not None or o.type == 'MESH' and src_arm is None]
