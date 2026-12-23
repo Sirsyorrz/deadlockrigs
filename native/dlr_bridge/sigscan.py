@@ -87,7 +87,9 @@ TARGETS = [
     # The match metadata lookup (match id by value): CAsyncDataCache<MatchID_t, CMsgClientToGCGetMatchMetaDataResponse>
     # ::RequestCurrentData on the game's cache, what citadel_match_details asks the GC through. Added from the client
     # of 2026-12-01; its rva and MANIFEST's are client 6947's
-    ('MATCH_METADATA', 'client', 'func', 0x1d99000),
+    # (6947 has a twin that differs only in the call's target and waits in a coroutine: called from the bridge it
+    # crashes the game. bridge.c checks the callee.)
+    ('MATCH_METADATA', 'client', 'func', 0x1d81f30),
 ]
 MIN_LEN, MAX_LEN, MARGIN = 16, 96, 8
 

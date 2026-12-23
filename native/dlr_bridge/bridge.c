@@ -1615,6 +1615,8 @@ typedef void *(__fastcall *AllocFn)(void *, u64);
 // The match metadata lookup's lea of its cache (rel32 at +17), checked against the cache class's vtable. The response
 // (protobuf) keeps has-bits at +0x10 and its six u32 fields from +0x18.
 #define METADATA_CACHE_LEA 14
+#define METADATA_CALL 21  // call RequestCurrentData, checked by its first bytes: a twin calls one that waits in a
+                          // coroutine, which crashes outside of one
 #define METADATA_FIELDS 0x10
 #define METADATA_FIELDS_SIZE 0x20
 // C_BaseModelEntity::SetBodygroup(entity, group name, choice) finds the group by the murmur2 hash of its lowercased
@@ -1780,8 +1782,18 @@ static int resolve_spawn(void) {
     if (metadata && bytes_equal((const u8 *)metadata + METADATA_CACHE_LEA, cache_lea, 3) &&
         safe_read(metadata + METADATA_CACHE_LEA + 3, &rel, 4) &&
         safe_read(metadata + METADATA_CACHE_LEA + 7 + rel, &cache_vtable, 8) && cache_vtable &&
-        cache_vtable == rtti_vtable(gClient, ".?AVCMatchMetadataAccessCache@@"))
-        gSpawnFns.match_metadata = (MatchMetadataFn)metadata;
+        cache_vtable == rtti_vtable(gClient, ".?AVCMatchMetadataAccessCache@@") &&
+        *(const u8 *)(metadata + METADATA_CALL) == 0xe8 && safe_read(metadata + METADATA_CALL + 1, &rel, 4)) {
+        // push rbx, rsi, rdi, r14, r15; sub rsp, 60h; mov r14, rcx
+        static const u8 request[15] = {0x40, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57,
+                                       0x48, 0x83, 0xec, 0x60, 0x4c, 0x8b, 0xf1};
+        u8 head[sizeof(request)];
+        if (safe_read(metadata + METADATA_CALL + 5 + rel, head, sizeof(head)) &&
+            bytes_equal(head, request, sizeof(request)))
+            gSpawnFns.match_metadata = (MatchMetadataFn)metadata;
+        else
+            log_line("match metadata: not the lookup that returns at once (game update?)");
+    }
     static const u8 allocator_lea[7] = {0x48, 0x8d, 0x81, 0xf8, 0x0c, 0x00, 0x00};
     if (mem_var && safe_read((uptr)mem_var, &gSpawnFns.mem, 8) && gSpawnFns.mem &&
         safe_read((uptr)gSpawnFns.mem, &vtable, 8))
