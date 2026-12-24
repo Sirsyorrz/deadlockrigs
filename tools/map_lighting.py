@@ -283,6 +283,21 @@ def baked_light_group(dc_path=None, band_paths=(), reflections=None):
     return tree
 
 
+def hero_light_group(probes, reflections=None, exposure=0.0):
+    """baked_light_group's counterpart for the map's NPR props (the Hideout's armchair, tape player, crystal ball),
+    which the game lights like heroes. exposure: the map's, in stops."""
+    map_probes = sibling('map_probes')
+    faces = map_probes.probe_group(faces=True, name='Deadlock map probe faces', **map_probes.probe_params(probes))
+    tree = bpy.data.node_groups.new(f'{GROUP} (hero)', 'ShaderNodeTree')
+    sibling('npr_light').build_hero_group(tree, faces, reflections)
+    tree.nodes['Tonemap scale'].outputs[0].default_value = 2.0 ** exposure
+    return tree
+
+
+def uses_hero_light(mat):
+    return bool(vmat_params(mat)[0].get('F_USE_NPR_LIGHTING'))
+
+
 def source_of(socket):
     return socket.links[0].from_socket if socket.is_linked else None
 
@@ -374,6 +389,15 @@ def add_baked_light(mat, group):
     if normal is None:
         normal = nodes.new('ShaderNodeNewGeometry').outputs['Normal']
     links.new(normal, node.inputs['Normal'])
+    if 'Rim Mask' in node.inputs:
+        npr = sibling('npr_light')
+        occlusion = npr.occlusion_source(mat)
+        if occlusion:
+            links.new(occlusion, node.inputs['Occlusion'])
+        rim, transmissive, no_rough_spec = npr.npr_inputs(mat)
+        node.inputs['Rim Mask'].default_value = rim
+        node.inputs['Transmissive'].default_value = (*transmissive, 1.0)
+        node.inputs['No Rough Specular'].default_value = no_rough_spec
     emission = nodes.new('ShaderNodeEmission')
     links.new(node.outputs['Emission'], emission.inputs['Color'])
     add = nodes.new('ShaderNodeAddShader')

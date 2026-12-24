@@ -209,14 +209,14 @@ barn_masks = map_lighting.add_barn_masks(coll, runtime_lights, settings.get('lig
 print(f'barn masks: {len(barn_masks)}')
 reached('lights')
 
-probes = 0
+probes, probe_light = 0, None
 volumes = settings.get('probe_volumes')
 if volumes:
     atlas = map_lighting.load_probe_atlas(lighting_dir)
     if atlas is not None and unlit:
         probes = map_lighting.bake_probes(unlit, atlas, volumes)
     reached('bake')
-    map_probes.add_probe_light(coll, title, atlas, volumes, light_dir)
+    probe_light = map_probes.add_probe_light(coll, title, atlas, volumes, light_dir)
     del atlas
 lightmaps = lightmap_files() if lit else None
 reflections = None
@@ -227,7 +227,15 @@ if settings.get('env_maps'):
 reached('probes')
 if lightmaps or probes:
     group = map_lighting.baked_light_group(*(lightmaps or (None, ())), reflections=reflections)
-    done = sum(map_lighting.add_baked_light(m, group) for m in tracked(mats, 'probes', 'baked'))
+    hero = set()
+    if probe_light is not None:
+        hero = {m for m in mats if map_lighting.uses_hero_light(m)}
+    hero_group = None
+    if hero:
+        hero_group = map_lighting.hero_light_group(probe_light, reflections, settings.get('exposure', 0.0))
+    done = sum(map_lighting.add_baked_light(m, hero_group if m in hero else group)
+               for m in tracked(mats, 'probes', 'baked'))
+    print(f'hero light: {len(hero)} materials')
     print(f'baked light: {len(lit)} lightmapped meshes, {probes:,} vertices lit from light probes, '
           f'{done}/{len(mats)} materials')
 else:

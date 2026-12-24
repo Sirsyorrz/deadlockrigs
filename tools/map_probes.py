@@ -481,6 +481,44 @@ def probe_group(anchor, atlas_img, params_img, index_img, index_scale, grid_orig
     return tree
 
 
+def linked_from(socket, kind, op=None):
+    return next((link.to_node for link in socket.links if link.to_node.type == kind and
+                 (op is None or link.to_node.operation == op)), None)
+
+
+def probe_params(probes):
+    """map_probes.probe_group's arguments for the map's group: stored on it by newer builds, read back from its
+    nodes for maps built before."""
+    images, anchor = {}, None
+    for n in probes.nodes:
+        if n.type == 'TEX_IMAGE' and n.image is not None:
+            stem = os.path.splitext(os.path.basename(n.image.filepath))[0] or n.image.name
+            images[stem.split('.')[0]] = n.image
+        elif n.type == 'TEX_COORD':
+            anchor = n.object
+    if anchor is None or not {'probe_atlas', 'probe_volumes', 'probe_index'} <= images.keys():
+        return None
+    stored = probes.get('dlr_probe_params')
+    if stored is not None:
+        params = stored.to_dict()
+    else:
+        coords = next(n for n in probes.nodes if n.type == 'TEX_COORD')
+        offset = linked_from(coords.outputs['Object'], 'VECT_MATH', 'SUBTRACT')
+        scale = linked_from(offset.outputs[0], 'VECT_MATH', 'SCALE')
+        split = linked_from(scale.outputs[0], 'SEPXYZ')
+        dims = [int(round(linked_from(split.outputs[a], 'MATH', 'LESS_THAN').inputs[1].default_value))
+                for a in range(3)]
+        z = linked_from(split.outputs[2], 'MATH', 'FLOOR')
+        z = linked_from(linked_from(z.outputs[0], 'MATH', 'MAXIMUM').outputs[0], 'MATH', 'MINIMUM')
+        params = {'grid_origin': list(offset.inputs[1].default_value), 'cell': 1 / scale.inputs[3].default_value,
+                  'grid_dims': dims,
+                  'grid_cols': int(round(linked_from(z.outputs[0], 'MATH', 'MODULO').inputs[1].default_value)),
+                  'index_scale': 255 if images['probe_index'].filepath.lower().endswith('.png') else 1,
+                  'len_volumes': images['probe_volumes'].size[1]}
+    return dict(params, anchor=anchor, atlas_img=images['probe_atlas'], params_img=images['probe_volumes'],
+                index_img=images['probe_index'])
+
+
 def add_probe_light(coll, title, atlas, volumes, light_dir):
     """Writes the probe images next to the map and makes the group; None without volumes."""
     if not volumes or atlas is None:
