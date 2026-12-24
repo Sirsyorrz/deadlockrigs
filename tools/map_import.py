@@ -24,6 +24,7 @@ import map_fog  # noqa: E402
 import map_lighting  # noqa: E402
 import map_memory  # noqa: E402
 import map_probes  # noqa: E402
+import map_snow  # noqa: E402
 import map_reflections  # noqa: E402
 import map_parallax  # noqa: E402
 import map_textures  # noqa: E402
@@ -233,6 +234,11 @@ if lightmaps or probes:
     hero_group = None
     if hero:
         hero_group = map_lighting.hero_light_group(probe_light, reflections, settings.get('exposure', 0.0))
+    snow = {k: os.path.join(lighting_dir, settings['snow_textures'][p]) for k, p in map_snow.TEXTURES.items()
+            if p in settings.get('snow_textures', {})}
+    anchor = map_probes.probe_params(probe_light)['anchor'] if probe_light is not None else None
+    snowy = map_snow.snow_cover(slug, anchor, meshes, mats, kinds, snow, light_dir, hero)
+    print(f'snow: {snowy} materials')
     done = sum(map_lighting.add_baked_light(m, hero_group if m in hero else group)
                for m in tracked(mats, 'probes', 'baked'))
     print(f'hero light: {len(hero)} materials')

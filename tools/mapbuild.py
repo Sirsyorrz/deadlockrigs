@@ -89,6 +89,10 @@ def game_version(pak):
 
 # raised when a change to the build makes earlier builds wrong, so they show as needing a rebuild
 BUILDER = 34
+# what tools/map_snow.py draws the seasonal snow with
+SNOW_TEXTURES = ('materials/particle/noise/noise_lava_02_psd_f8a11800.vtex',
+                 'models/winter/winter_snow_shader_01_slush_blend_tga_409b6ef9.vtex',
+                 'materials/snow/snow_generic_01_normal_tga_1ba7478d.vtex')
 
 
 def game_stamp(pak, slug, mods=True):
@@ -337,6 +341,7 @@ class MapBuilder(Builder):
         settings['glass_masks'] = self.glass_masks(m, vpks)
         settings['layer_textures'] = self.layer_textures(m, vpks)
         settings['anim_textures'] = self.anim_textures(m, vpks)
+        settings['snow_textures'] = self.decompile_textures(m, vpks, SNOW_TEXTURES, 'snow')
         os.remove(os.path.join(m.dir, 'dump.txt'))
         json.dump(settings, open(os.path.join(m.lighting, 'settings.json'), 'w', encoding='utf-8'), indent=1)
         log(f'  lighting: sun {"baked" if settings["sun"] and settings["sun"]["baked"] else "live"}, '
