@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import threading
 import time
 import urllib.error
@@ -38,7 +39,7 @@ def map_slug(path):
     if key not in _slugs:
         try:
             found = [m.group(1) for p in gamelaunch.vpk_paths(path, 'vwrld_c') if (m := WORLD.fullmatch(p))]
-        except (OSError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError, struct.error):
             found = []
         _slugs[key] = found[0] if len(found) == 1 else None
     return _slugs[key]
@@ -75,11 +76,12 @@ def _fetch(root):
         _manifest.update(busy=False, checked=time.time())
 
 
-def refresh(root):
-    """Fetch maps.json in the background (at most every MANIFEST_TTL). versions() serves the last copy meanwhile."""
+def refresh(root, online=True):
+    """Fetch maps.json in the background (at most every MANIFEST_TTL). versions() serves the last copy meanwhile, and
+    all along when not online."""
     if _manifest['entries'] is None:
         _manifest['entries'] = _read_cached(root)
-    if _manifest['busy'] or time.time() - _manifest['checked'] < MANIFEST_TTL:
+    if not online or _manifest['busy'] or time.time() - _manifest['checked'] < MANIFEST_TTL:
         return
     _manifest['busy'] = True
     threading.Thread(target=_fetch, args=(root,), daemon=True).start()

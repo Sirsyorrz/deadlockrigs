@@ -34,7 +34,7 @@ def place(scene, slug, context=None):
     from . import tools_module
     remove(scene)
     paths = json.load(open(ziplines_path(slug, context), encoding='utf-8'))['ziplines']
-    title = tools_module('mapbuild').MAPS.get(slug, slug)
+    title = tools_module('mapbuild').map_title(slug)
     coll = tools_module('map_ziplines').add_ziplines(scene.collection, f'{title} ziplines', paths)
     coll[ROOT] = slug
 

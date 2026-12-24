@@ -124,12 +124,15 @@ def bridge_fog(name, fog_group):
     return tree
 
 
-def add_particles(coll, slug, install, cache, fog_group=None):
-    """Builds the map's effects into a 'particles' collection under coll. Returns (systems built, warnings)."""
+def add_particles(coll, slug, install, cache, fog_group=None, vpk=None):
+    """Builds the map's effects into a 'particles' collection under coll. vpk: the map's file, when it isn't the
+    installed one. Returns (systems built, warnings)."""
     if not contentlib.is_deadlock_folder(install):
         raise RuntimeError(f'no Deadlock install at {install}')
     content = contentlib.GameContent(install)
     try:
+        if vpk:
+            content.use_map_file(slug, vpk)
         parts = bpy.data.collections.new('particles')
         coll.children.link(parts)
         source = MapSource(content, slug, cache, coll, fog_group)

@@ -30,9 +30,10 @@ GROUND_REACH = 10
 
 
 def scene_map(scene):
+    """The folder name of the scene's map: dl_midtown, or dl_midtown-6899 for another version."""
     from . import crop
     maps = crop.map_collections(scene) + crop.map_collections(scene, linked=True)
-    return maps[0]['dlr_map'] if maps else None
+    return maps[0].get('dlr_map_build', maps[0]['dlr_map']) if maps else None
 
 
 def spawns_path(slug, context=None):
@@ -339,7 +340,7 @@ def placing(context):
     floor = Floor(scene) if any(s.get('ground') for s in spawns) else None
     for spot in spawns:
         spot['location'] = ground(floor, spot)
-    title = tools_module('mapbuild').MAPS.get(slug, slug)
+    title = tools_module('mapbuild').map_title(slug)
     root = bpy.data.collections.new(f'{title} NPCs')
     root[ROOT] = slug
     scene.collection.children.link(root)

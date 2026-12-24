@@ -36,6 +36,7 @@ gltf, out_blend, slug, title, version = args[:5]
 lighting_dir = args[5] if len(args) > 5 else ''
 props_file = args[6] if len(args) > 6 else ''
 install = args[7] if len(args) > 7 else ''
+map_file = args[8] if len(args) > 8 else ''
 out_dir = os.path.dirname(os.path.abspath(out_blend))
 tex_dir = os.path.join(out_dir, 'textures')
 light_dir = os.path.join(out_dir, 'lightmaps')
@@ -142,6 +143,8 @@ for ob in list(bpy.context.scene.collection.objects):
     coll.objects.link(ob)
     bpy.context.scene.collection.objects.unlink(ob)
 coll['dlr_map'] = slug
+# the folder it is built in, which npcs.json and ziplines.json are read from: another version of the map has its own
+coll['dlr_map_build'] = os.path.basename(out_dir)
 coll['dlr_map_version'] = version
 if props_file and os.path.exists(props_file):
     props = map_anim.import_props(props_file, coll)
@@ -304,7 +307,7 @@ if install:
     import map_particles
     try:
         built, warnings = map_particles.add_particles(coll, slug, install, os.path.join(os.path.dirname(lighting_dir),
-                                                                                       'particles'), fog)
+                                                                                       'particles'), fog, map_file)
         print(f'particles: {built} effects')
         for w in warnings:
             print(f'  {w}')

@@ -22,6 +22,11 @@ Under **Map** in the Deadlock Rigs panel: pick the map and press Build Map. Then
 - **Append Map**: copies the map into the file so it can be edited. Blender stops responding while it appends
   (Midtown takes about 5 minutes).
 
+The dropdown under the map picks its version, the same ones Start Deadlock has: **Current**, older ones such as
+**Pre-winter** (downloaded when you build them) and **Custom .vpk** for a map file of your own. Each version is kept
+separately. Textures and models that aren't in the map file come from your installed game, so an older map can show a
+few newer ones.
+
 Mods you have installed that change map textures are included. Untick **Include Mods** for the stock map.
 
 With a map in the scene you can also add the game's **NPCs** and **ziplines**, and **Light Scene** lights your rigs

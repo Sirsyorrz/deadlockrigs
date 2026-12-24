@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Deadlock Rigs: builds a hero's rig from the user's own Deadlock install (tools/pipeline.py in a background
 process) and opens or appends it."""
+import functools
 import importlib.util
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
+import zlib
 
 import bpy
 from bpy.app.handlers import persistent
 
 from . import (animexport, collision, crop, effects, gameeffects, gamepanels, gamerender, lipsync, logexport, look,
-               modelbrowser, npcs, particles, replay, replaybake, retarget, riglight, textures, uitext, ziplines)
+               mapversions, modelbrowser, npcs, particles, replay, replaybake, retarget, riglight, textures, uitext,
+               ziplines)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -239,16 +243,77 @@ def map_path(slug, context=None):
     return os.path.join(output_dir(context), 'maps', slug, f'{slug}.blend')
 
 
+class MapChoice:
+    """What the Map panel has picked: the installed map, or another version of it (mapversions)."""
+
+    def __init__(self, context):
+        sc = context.scene
+        self.slug = self.key = sc.dlr_map
+        self.entry, self.file, self.error = None, '', ''
+        self.title = tools_module('mapbuild').map_title(self.slug)
+        version = sc.dlr_map_version
+        if version == 'CUSTOM':
+            self._custom(bpy.path.abspath(sc.dlr_map_file))
+        elif version != 'CURRENT':
+            self.entry = mapversions.find(version)
+            if self.entry is None:
+                # saved in the scene, but the list of versions isn't there (yet)
+                self.error = 'This version is not in the list, pick another'
+                return
+            self.key = self.entry['id']
+            self.file = mapversions.local_path(output_dir(context), self.entry)
+            self.title += f' ({self.entry["label"]})'
+
+    def _custom(self, path):
+        self.file = path
+        if not path:
+            self.error = 'Pick the .vpk of a map'
+            return
+        slug = mapversions.map_slug(path)
+        if slug is None:
+            self.error = f'{os.path.basename(path)} is not a map .vpk'
+            return
+        name = re.sub(r'[^\w.]+', '_', os.path.splitext(os.path.basename(path))[0])
+        self.slug, self.key = slug, f'{slug}-custom-{name}'
+        self.title = f'{tools_module("mapbuild").map_title(slug)} ({os.path.basename(path)})'
+
+    def to_download(self, context):
+        """Megabytes to download before it can be built."""
+        if self.entry is None or mapversions.downloaded(output_dir(context), self.entry):
+            return 0
+        return self.entry['size'] / 1e6
+
+    def stamp(self, pak, mods):
+        mapbuild = tools_module('mapbuild')
+        if self.entry is not None:
+            return mapbuild.version_stamp(self.entry['size'], self.entry.get('build') or self.entry['id'], mods=mods)
+        if self.file:
+            file = os.stat(self.file)
+            return mapbuild.version_stamp(file.st_size, mtime=file.st_mtime, mods=mods)
+        return mapbuild.game_stamp(pak, self.slug, mods)
+
+    def build_args(self):
+        if not self.file:
+            return []
+        args = ['--vpk', self.file]
+        if self.entry is not None:
+            args += ['--build', str(self.entry.get('build') or self.entry['id'])]
+            if self.entry.get('snow') is False:
+                args.append('--no-snow')
+        return args
+
+
 _map_state = {}
 
 
-def map_state(slug, context):
+def map_state(choice, context):
     """'missing', 'current', 'outdated' (the game or the map changed since the build), 'old' (built by an earlier
     add-on with a bug fixed since), 'mods' (built with the other Include Mods setting), or 'unknown' when the game
     isn't found. Cached: it reads the Steam library list."""
-    if slug not in _map_state:
+    key = choice.key
+    if key not in _map_state:
         mapbuild = tools_module('mapbuild')
-        built = mapbuild.built_stamp(output_dir(context), slug)
+        built = mapbuild.built_stamp(output_dir(context), key)
         if built is None:
             state = 'missing'
         else:
@@ -256,9 +321,9 @@ def map_state(slug, context):
                 given = prefs(context).deadlock_dir
                 pak = mapbuild.find_pak(bpy.path.abspath(given) if given else None)
                 mods = prefs(context).map_mods
-                if mapbuild.game_stamp(pak, slug, mods) == built:
+                if choice.stamp(pak, mods) == built:
                     state = 'current'
-                elif mapbuild.game_stamp(pak, slug, not mods) == built:
+                elif choice.stamp(pak, not mods) == built:
                     state = 'mods'
                 elif built.get('builder', 1) < mapbuild.BUILDER:
                     state = 'old'
@@ -266,8 +331,8 @@ def map_state(slug, context):
                     state = 'outdated'
             except Exception:
                 state = 'unknown'
-        _map_state[slug] = (state, (built or {}).get('game_version', ''))
-    return _map_state[slug]
+        _map_state[key] = (state, (built or {}).get('game_version', ''))
+    return _map_state[key]
 
 
 # ---------------------------------------------------------------- preferences
@@ -312,7 +377,8 @@ class DLR_Preferences(bpy.types.AddonPreferences):
 class Job:
     """One pipeline.py run in a background process; its output is read on a thread and drained by a timer."""
 
-    def __init__(self, slug, kind, cmd, env):
+    def __init__(self, slug, kind, cmd, env, prepare=None):
+        """prepare(progress) runs first, on the reading thread; progress(text) shows in the panel."""
         self.slug, self.kind = slug, kind
         self.lines = queue.Queue()
         self.status = 'Starting'
@@ -322,15 +388,36 @@ class Job:
         self.done = False
         self.ok = False
         self.quiet = False
+        self.cancelled = False
+        self.proc = None
+        if prepare is None:
+            self._launch(cmd, env)
+        threading.Thread(target=self._run, args=(cmd, env, prepare), daemon=True).start()
+
+    def _launch(self, cmd, env):
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      encoding='utf-8', errors='replace', env=env,
                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        threading.Thread(target=self._read, daemon=True).start()
 
-    def _read(self):
-        for line in self.proc.stdout:
-            self.lines.put(line.rstrip())
+    def _run(self, cmd, env, prepare):
+        try:
+            if prepare is not None:
+                prepare(self._preparing)
+                self._launch(cmd, env)
+                if self.cancelled:
+                    self.proc.kill()
+            for line in self.proc.stdout:
+                self.lines.put(line.rstrip())
+        except (OSError, RuntimeError) as e:
+            if not self.cancelled:
+                self.lines.put(f'ERROR {self.slug}: {e}')
         self.lines.put(None)
+
+    def _preparing(self, text):
+        if self.cancelled:
+            # an OSError, so a download cleans up after itself
+            raise InterruptedError('cancelled')
+        self.lines.put('STATUS ' + text)
 
     STEP_TEXT = {'extract': 'Extracting from the game', 'data': 'Reading cloth and face data',
                  'base': 'Importing the model', 'rig': 'Building the rig', 'export_anims': 'Exporting animations',
@@ -348,14 +435,16 @@ class Job:
             except queue.Empty:
                 return
             if line is None:
-                self.proc.wait()
                 self.done = True
-                self.ok = self.proc.returncode == 0 and not self.error
+                self.ok = self.proc is not None and self.proc.wait() == 0 and not self.error
                 if self.ok:
                     self.status, self.progress = 'Done', 1.0
                 return
             if line.startswith('PROGRESS '):
                 self.progress = float(line.split()[1])
+                continue
+            if line.startswith('STATUS '):
+                self.status = line.split(' ', 1)[1]
                 continue
             self.log = (self.log + [line])[-200:]
             print('[Deadlock Rigs]', line)
@@ -370,7 +459,9 @@ class Job:
     def cancel(self):
         _queue.clear()
         if not self.done:
-            self.proc.kill()
+            self.cancelled = True
+            if self.proc is not None:
+                self.proc.kill()
             self.error = 'Cancelled'
 
 
@@ -449,12 +540,13 @@ def tick():
     return None
 
 
-def start(context, slug, kind, quiet=False):
-    """quiet: part of a queue, nothing is opened or appended when it is done."""
+def start(context, slug, kind, quiet=False, choice=None):
+    """quiet: part of a queue, nothing is opened or appended when it is done. choice: the MapChoice a map build is
+    for."""
     global _job
     p = prefs(context)
     if kind == 'MAP':
-        cmd = [sys.executable, os.path.join(tools_dir(), 'mapbuild.py'), slug, '--force']
+        cmd = [sys.executable, os.path.join(tools_dir(), 'mapbuild.py'), slug, '--force', *choice.build_args()]
     elif kind == 'NPCS':
         cmd = [sys.executable, os.path.join(tools_dir(), 'mapbuild.py'), slug, '--npcs']
     else:
@@ -479,7 +571,11 @@ def start(context, slug, kind, quiet=False):
         env['PYTHONPATH'] = os.pathsep.join([sp] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else []))
     env['PYTHONUNBUFFERED'] = '1'
     env['DLRIG_ADDON'] = '1'
-    _job = Job(slug, kind, cmd, env)
+    prepare = None
+    if choice is not None and choice.to_download(context):
+        root, entry = output_dir(context), choice.entry
+        prepare = functools.partial(mapversions.download, root, entry)
+    _job = Job(slug, kind, cmd, env, prepare)
     _job.quiet = quiet
     bpy.app.timers.register(tick, first_interval=0.25)
 
@@ -618,7 +714,7 @@ def is_particle_card(ob):
 
 def append_map(path, slug, link=False):
     """Appends or links the map's collection, makes its sky the scene's world and turns on the game's tonemapping."""
-    title = tools_module('mapbuild').MAPS[slug]
+    title = tools_module('mapbuild').map_title(slug)
     with bpy.data.libraries.load(path, link=link) as (src, dst):
         dst.collections = [c for c in src.collections if c == title]
         dst.worlds = [w for w in src.worlds if w == f'{title} sky']
@@ -667,9 +763,17 @@ class DLR_OT_build(bpy.types.Operator):
         return _job is None or _job.done
 
     def execute(self, context):
-        slug = context.scene.dlr_map if self.kind == 'MAP' else context.scene.dlr_hero
+        slug, choice = context.scene.dlr_hero, None
+        if self.kind == 'MAP':
+            choice = MapChoice(context)
+            slug = choice.key
+            if not choice.error and choice.to_download(context) and not bpy.app.online_access:
+                choice.error = 'Downloading a map version needs Allow Online Access (Preferences > System)'
+            if choice.error:
+                self.report({'ERROR'}, choice.error)
+                return {'CANCELLED'}
         try:
-            start(context, slug, self.kind)
+            start(context, slug, self.kind, choice=choice)
         except (OSError, RuntimeError) as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -741,12 +845,12 @@ class DLR_OT_append_map(bpy.types.Operator):
             confirm_text='Append')
 
     def execute(self, context):
-        slug = context.scene.dlr_map
+        slug = MapChoice(context).key
         path = map_path(slug, context)
         if not os.path.exists(path):
             self.report({'ERROR'}, f'No map built yet at {path}')
             return {'CANCELLED'}
-        if any(c.get('dlr_map') == slug for c in context.scene.collection.children_recursive):
+        if any(c.get('dlr_map_build', c.get('dlr_map')) == slug for c in context.scene.collection.children_recursive):
             self.report({'WARNING'}, 'This scene already has the map; adding another copy')
         append_map(path, slug, self.link)
         return {'FINISHED'}
@@ -871,6 +975,8 @@ MAP_STATE_TEXT = {'missing': ('Not built yet', 'INFO'), 'current': ('Up to date 
                   'mods': ('Built with mods {}, rebuild', 'ERROR'),
                   'old': ('Built by an older add-on, rebuild', 'ERROR'),
                   'unknown': ('Built for game {}', 'INFO')}
+CUSTOM_STATE_TEXT = {'current': 'Up to date', 'outdated': 'The .vpk changed since the build, rebuild',
+                     'unknown': 'Built from this .vpk'}
 
 
 class DLR_PT_map(bpy.types.Panel):
@@ -885,24 +991,36 @@ class DLR_PT_map(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         sc = context.scene
-        slug = sc.dlr_map
+        mapversions.refresh(output_dir(context), online=bpy.app.online_access)
+        choice = MapChoice(context)
         col = layout.column(align=True)
         col.prop(sc, 'dlr_map', text='')
+        col.prop(sc, 'dlr_map_version', text='')
+        if sc.dlr_map_version == 'CUSTOM':
+            col.prop(sc, 'dlr_map_file', text='')
+        if not bpy.app.online_access and not mapversions.versions():
+            uitext.label(context, col, 'Older versions need Allow Online Access (Preferences > System)', icon='INFO')
         busy = _job is not None and not _job.done
-        state, version = map_state(slug, context)
+        state, version = map_state(choice, context) if not choice.error else ('missing', '')
         row = col.row()
-        row.enabled = not busy
+        row.enabled = not busy and not choice.error
         row.operator('dlr.build', text='Rebuild Map' if state in ('outdated', 'mods', 'old') else 'Build Map',
                      icon='WORLD').kind = 'MAP'
         row = col.row()
         row.enabled = not busy
         row.prop(prefs(context), 'map_mods')
         text, icon = MAP_STATE_TEXT[state]
-        if state == 'mods':
+        if choice.error:
+            text = choice.error
+        elif state == 'mods':
             version = 'off' if prefs(context).map_mods else 'on'
+        elif state == 'missing' and choice.to_download(context):
+            text = f'Not built yet, downloads {choice.to_download(context):.0f} MB first'
+        elif choice.file and state in CUSTOM_STATE_TEXT and choice.entry is None:
+            text = CUSTOM_STATE_TEXT[state]
         uitext.label(context, layout, text.format(version), icon=icon)
-        if _job is not None and _job.kind == 'MAP' and _job.slug == slug:
-            draw_job(layout, context, tools_module('mapbuild').MAPS[slug])
+        if _job is not None and _job.kind == 'MAP' and _job.slug == choice.key:
+            draw_job(layout, context, choice.title)
         if state != 'missing':
             row = uitext.buttons(context, layout, 'Link Map', 'Append Map', align=True)
             row.operator('dlr.append_map', text='Link Map', icon='LINK_BLEND').link = True
@@ -923,6 +1041,25 @@ def map_items(self, context):
     if not _map_items:
         _map_items.extend((slug, title, '') for slug, title in tools_module('mapbuild').MAPS.items())
     return _map_items
+
+
+_map_version_items = []
+
+
+def map_version_items(self, context):
+    items = [('CURRENT', 'Current', 'The map as your game has it now', '', 0)]
+    root = output_dir(context)
+    for entry in mapversions.versions(self.dlr_map):
+        build = f' ({entry["build"]})' if entry.get('build') else ''
+        where = ('downloaded' if mapversions.downloaded(root, entry)
+                 else f'downloaded when built, {entry["size"] / 1e6:.0f} MB')
+        # a scene saves the number, so it can't depend on the place in the list
+        items.append((entry['id'], entry['label'] + build, f'{entry.get("description") or "An older build"} ({where})',
+                      '', zlib.crc32(entry['id'].encode()) & 0x3fffffff | 0x20000000))
+    items.append(('CUSTOM', 'Custom .vpk', 'A map .vpk of your own: another build of this map, or a different map',
+                  '', 1))
+    _map_version_items[:] = items
+    return items
 
 
 CLASSES = (DLR_Preferences, DLR_OT_build, DLR_OT_cancel, DLR_OT_open, DLR_OT_append_map, DLR_OT_show_log,
@@ -963,7 +1100,15 @@ def _register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.dlr_hero = bpy.props.EnumProperty(name='Hero', items=hero_items)
-    bpy.types.Scene.dlr_map = bpy.props.EnumProperty(name='Map', items=map_items)
+    bpy.types.Scene.dlr_map = bpy.props.EnumProperty(
+        name='Map', items=map_items, update=lambda self, context: setattr(self, 'dlr_map_version', 'CURRENT'))
+    bpy.types.Scene.dlr_map_version = bpy.props.EnumProperty(
+        name='Version', items=map_version_items,
+        description='Which build of the map to build and add. Each keeps its own folder, so building one leaves the '
+                    'others. Textures and models the map file does not hold come from your installed game')
+    bpy.types.Scene.dlr_map_file = bpy.props.StringProperty(
+        name='Map .vpk', subtype='FILE_PATH', options=set(), update=lambda self, context: _map_state.clear(),
+        description='The .vpk of the map to build')
     bpy.types.Scene.dlr_after = bpy.props.EnumProperty(
         name='After building', default='APPEND',
         items=[('OPEN', 'Then Open', 'Open the rig when it is built'),
@@ -997,6 +1142,8 @@ def _unregister_own():
         bpy.app.handlers.load_post.remove(on_load)
     del bpy.types.Scene.dlr_hero
     del bpy.types.Scene.dlr_map
+    del bpy.types.Scene.dlr_map_version
+    del bpy.types.Scene.dlr_map_file
     del bpy.types.Scene.dlr_after
     del bpy.types.Scene.dlr_idle_pose
     del bpy.types.Scene.dlr_hero_mods

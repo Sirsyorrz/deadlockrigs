@@ -46,19 +46,27 @@ GLTF_IMPORT_END = 0.26
 STEP_WEIGHTS = {'export': 0.25, 'props': 0.005, 'rebatch': 0.015, 'lighting': 0.08, 'import': 0.65}
 
 
+def map_title(key):
+    slug = key.partition('-')[0]
+    return MAPS.get(slug, slug)
+
+
 class MapFiles:
-    def __init__(self, slug, work, out):
-        self.slug = slug
-        self.title = MAPS[slug]
-        self.dir = os.path.join(work, 'maps', slug)
-        self.out = os.path.join(out, 'maps', slug)
+    """key: the map's name, or <map>-<version> for another version of it, which gets folders of its own."""
+
+    def __init__(self, key, work, out):
+        slug = key.partition('-')[0]
+        self.key, self.slug = key, slug
+        self.title = map_title(key)
+        self.dir = os.path.join(work, 'maps', key)
+        self.out = os.path.join(out, 'maps', key)
         self.export = os.path.join(self.dir, 'export')
         self.world = os.path.join(self.export, 'maps', slug, 'world.gltf')
         self.lighting = os.path.join(self.dir, 'lighting')
         self.rebatched = os.path.join(self.dir, 'rebatched', slug + '.gltf')
         self.props = os.path.join(self.dir, 'props')
         self.props_file = os.path.join(self.props, 'props.json')
-        self.blend = os.path.join(self.out, slug + '.blend')
+        self.blend = os.path.join(self.out, key + '.blend')
         self.stamp_file = os.path.join(self.out, 'map.json')
         self.npcs_file = os.path.join(self.out, 'npcs.json')
         self.ziplines_file = os.path.join(self.out, 'ziplines.json')
@@ -97,15 +105,24 @@ SNOW_TEXTURES = ('materials/particle/noise/noise_lava_02_psd_f8a11800.vtex',
 
 def game_stamp(pak, slug, mods=True):
     vpk = os.stat(map_vpk(pak, slug))
-    stamp = {'game_version': game_version(pak), 'vpk_size': vpk.st_size, 'vpk_mtime': int(vpk.st_mtime),
-             'builder': BUILDER}
+    return _stamp(mods, game_version=game_version(pak), vpk_size=vpk.st_size, vpk_mtime=int(vpk.st_mtime))
+
+
+def version_stamp(size, build='', mtime=None, mods=True):
+    """The stamp of another version of a map. The installed game's version isn't in it: these are kept as they are
+    through game updates. A hosted one (build) goes by its size alone, so its .vpk can be deleted once built."""
+    return _stamp(mods, game_version=str(build), vpk_size=size, **({} if build else {'vpk_mtime': int(mtime)}))
+
+
+def _stamp(mods, **values):
+    stamp = {**values, 'builder': BUILDER}
     if not mods:
         stamp['mods'] = False
     return stamp
 
 
-def vanilla_vpk(pak, slug, folder):
-    """The map's vpk linked into <folder>, and a gameinfo.gi that mounts only the game's own files. Opened from
+def vanilla_vpk(pak, vpk_file, slug, folder):
+    """The map's vpk (vpk_file) linked into <folder>, and a gameinfo.gi that mounts only the game's own files. Opened from
     the game folder, Source2Viewer reads the game's gameinfo.gi, whose search paths put mod managers' addon folders
     in front of the game, so mods that replace map textures would end up in the export. The gameinfo.gi is in a
     subfolder, where Source2Viewer doesn't find it by itself and only loads it once, from --game."""
@@ -115,9 +132,9 @@ def vanilla_vpk(pak, slug, folder):
     if os.path.exists(vpk):
         os.remove(vpk)
     try:
-        os.link(map_vpk(pak, slug), vpk)
+        os.link(vpk_file, vpk)
     except OSError:
-        shutil.copyfile(map_vpk(pak, slug), vpk)
+        shutil.copyfile(vpk_file, vpk)
     # forward slashes: KeyValues reads a backslash as an escape
     paths = [p.replace(os.sep, '/') for p in (citadel, os.path.join(os.path.dirname(citadel), 'core'))]
     gameinfo = os.path.join(folder, 'game', 'gameinfo.gi')
@@ -161,9 +178,9 @@ def idle_anim(ent):
     return ent.get('idleanim') or ent.get('defaultanim')
 
 
-def built_stamp(out, slug):
+def built_stamp(out, key):
     """The stamp of the last build in <out>, or None."""
-    m = MapFiles(slug, out, out)
+    m = MapFiles(key, out, out)
     if not os.path.exists(m.blend):
         return None
     try:
@@ -176,6 +193,11 @@ class MapBuilder(Builder):
     def __init__(self, args):
         super().__init__(args)
         self.mods = getattr(args, 'mods', True)
+        self.vpk = os.path.abspath(args.vpk) if args.vpk else ''
+        self.vpk_build, self.snow = args.build, args.snow
+
+    def map_file(self, m):
+        return self.vpk or map_vpk(self.pak, m.slug)
 
     def export(self, m):
         if os.path.exists(m.world):
@@ -186,11 +208,13 @@ class MapBuilder(Builder):
             raise BuildError(f'building {m.title} needs about {NEEDED_GB} GB free, {free:.0f} GB left on the drive '
                              f'with {m.dir}')
         vanilla = os.path.join(m.dir, 'vanilla')
-        if self.mods:
-            vpk, game = map_vpk(self.pak, m.slug), []
-        else:
-            vpk, gameinfo = vanilla_vpk(self.pak, m.slug, vanilla)
+        vpk, game = self.map_file(m), []
+        if not self.mods:
+            vpk, gameinfo = vanilla_vpk(self.pak, vpk, m.slug, vanilla)
             game = ['--game', gameinfo]
+        elif self.vpk:
+            # outside the game folder Source2Viewer doesn't find the game's files by itself
+            game = ['--game', os.path.join(os.path.dirname(self.pak), 'gameinfo.gi')]
         try:
             self.run([self.s2v, '-i', vpk, '-f', f'maps/{m.slug}/world.vwrld_c', '-o', m.export, *game,
                       '--gltf_export_format', 'gltf', '--gltf_textures_adapt', '--gltf_export_extras'], m, show=False,
@@ -208,11 +232,11 @@ class MapBuilder(Builder):
     def props(self, m):
         shutil.rmtree(m.props, ignore_errors=True)
         os.makedirs(m.props)
-        vpks = [map_vpk(self.pak, m.slug), self.pak]
+        vpks = [self.map_file(m), self.pak]
         ents = [e for e in self.entities(m, vpks) if idle_anim(e)]
         world = json.load(open(m.world, encoding='utf-8'))
         vanilla = os.path.join(m.dir, 'vanilla')
-        game = [] if self.mods else ['--game', vanilla_vpk(self.pak, m.slug, vanilla)[1]]
+        game = [] if self.mods else ['--game', vanilla_vpk(self.pak, self.map_file(m), m.slug, vanilla)[1]]
         props, exclude, exported = [], set(), {}
         try:
             for ent in ents:
@@ -285,7 +309,7 @@ class MapBuilder(Builder):
     def lighting(self, m):
         shutil.rmtree(m.lighting, ignore_errors=True)
         os.makedirs(m.lighting)
-        vpks = [map_vpk(self.pak, m.slug), self.pak]
+        vpks = [self.map_file(m), self.pak]
         self.run([self.s2v, '-i', vpks[0], '-f', f'maps/{m.slug}/lightmaps/directional_irradiance_sh2_',
                   '-o', m.lighting, '-d'], m, show=False)
         ents = self.entities(m, vpks)
@@ -341,7 +365,8 @@ class MapBuilder(Builder):
         settings['glass_masks'] = self.glass_masks(m, vpks)
         settings['layer_textures'] = self.layer_textures(m, vpks)
         settings['anim_textures'] = self.anim_textures(m, vpks)
-        settings['snow_textures'] = self.decompile_textures(m, vpks, SNOW_TEXTURES, 'snow')
+        if self.snow:
+            settings['snow_textures'] = self.decompile_textures(m, vpks, SNOW_TEXTURES, 'snow')
         os.remove(os.path.join(m.dir, 'dump.txt'))
         json.dump(settings, open(os.path.join(m.lighting, 'settings.json'), 'w', encoding='utf-8'), indent=1)
         log(f'  lighting: sun {"baked" if settings["sun"] and settings["sun"]["baked"] else "live"}, '
@@ -369,15 +394,15 @@ class MapBuilder(Builder):
         json.dump({'ziplines': ziplines}, open(m.ziplines_file, 'w', encoding='utf-8'))
         log(f'  ziplines: {len(ziplines)}')
 
-    def npcs_only(self, slug):
+    def npcs_only(self, key):
         """Just <map>/npcs.json and ziplines.json, for a map built before the build wrote them."""
         work = os.environ.get('DLRIG_WORK') or os.path.join(os.path.dirname(TOOLS), 'heroes')
         out = os.environ.get('DLRIG_OUT') or os.path.join(work, 'out')
-        m = MapFiles(slug, work, out)
+        m = MapFiles(key, work, out)
         os.makedirs(m.dir, exist_ok=True)
-        self.write_npcs(m, self.entities(m, [map_vpk(self.pak, slug), self.pak]))
+        self.write_npcs(m, self.entities(m, [self.map_file(m), self.pak]))
         os.remove(os.path.join(m.dir, 'dump.txt'))
-        log(f'DONE {slug} {m.npcs_file}')
+        log(f'DONE {key} {m.npcs_file}')
 
     def glass_masks(self, m, vpks):
         """The glass mask textures (g_tGlass) of F_GLASS materials that don't give it as a constant; the glTF export
@@ -466,7 +491,7 @@ class MapBuilder(Builder):
         meshes = sum('mesh' in n for n in json.load(open(m.rebatched, encoding='utf-8'))['nodes'])
         self.run([self.blender, '-b', '--factory-startup', '--python-exit-code', '1',
                   '-P', os.path.join(TOOLS, 'map_import.py'), '--', m.rebatched, tmp, m.slug, m.title,
-                  game_version(self.pak), m.lighting, m.props_file, install_dir(self.pak)], m, env=self.blender_env(m),
+                  game_version(self.pak), m.lighting, m.props_file, install_dir(self.pak), self.vpk], m, env=self.blender_env(m),
                  count=('Blender create Mesh node', meshes, GLTF_IMPORT_END))
         if not os.path.exists(tmp):
             raise BuildError('map_import.py wrote no ' + tmp)
@@ -475,18 +500,22 @@ class MapBuilder(Builder):
             if os.path.exists(f):
                 os.remove(f)
 
-    def build_map(self, slug, force=False):
+    def build_map(self, key, force=False):
         work = os.environ.get('DLRIG_WORK') or os.path.join(os.path.dirname(TOOLS), 'heroes')
         out = os.environ.get('DLRIG_OUT') or os.path.join(work, 'out')
-        m = MapFiles(slug, work, out)
-        stamp = game_stamp(self.pak, slug, self.mods)
-        if not force and built_stamp(out, slug) == stamp:
+        m = MapFiles(key, work, out)
+        if self.vpk:
+            file = os.stat(self.vpk)
+            stamp = version_stamp(file.st_size, self.vpk_build, file.st_mtime, self.mods)
+        else:
+            stamp = game_stamp(self.pak, m.slug, self.mods)
+        if not force and built_stamp(out, key) == stamp:
             log(f'{m.title} is up to date (game version {stamp["game_version"]})')
-            log(f'DONE {slug} {m.blend}')
+            log(f'DONE {key} {m.blend}')
             return
         os.makedirs(m.dir, exist_ok=True)
         open(os.path.join(m.dir, 'build.log'), 'w').close()
-        log(f'== {m.title} ({slug}), game version {stamp["game_version"]}'
+        log(f'== {m.title} ({key}), game version {stamp["game_version"]}'
             + ('' if self.mods else ', without mods'))
         # a game update can leave an older export behind
         shutil.rmtree(m.export, ignore_errors=True)
@@ -503,12 +532,15 @@ class MapBuilder(Builder):
             shutil.rmtree(m.lighting, ignore_errors=True)
             shutil.rmtree(m.props, ignore_errors=True)
             shutil.rmtree(os.path.dirname(m.rebatched), ignore_errors=True)
-        log(f'DONE {slug} {m.blend}')
+        log(f'DONE {key} {m.blend}')
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('map', choices=sorted(MAPS))
+    ap.add_argument('map', help=f'{", ".join(sorted(MAPS))}, or <map>-<version> with --vpk')
+    ap.add_argument('--vpk', default='', help="the map's file, to build another version than the installed one")
+    ap.add_argument('--build', default='', help='the game version --vpk is from')
+    ap.add_argument('--no-snow', dest='snow', action='store_false', help='leave out the seasonal snow')
     ap.add_argument('--blender')
     ap.add_argument('--s2v')
     ap.add_argument('--s2v-cache', help='where a downloaded Source2Viewer-CLI is kept')
@@ -522,6 +554,8 @@ def main(argv=None):
     ap.add_argument('--no-mods', dest='mods', action='store_false',
                     help="leave out the mods in Deadlock's addons folders (they are in by default, as in the game)")
     args = ap.parse_args(argv)
+    if bool(args.vpk) != ('-' in args.map) or not (args.vpk or args.map in MAPS):
+        ap.error('--vpk goes with <map>-<version>, the installed maps are ' + ', '.join(sorted(MAPS)))
     args.exports = False
     args.backup = False
     try:

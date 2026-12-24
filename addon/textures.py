@@ -27,7 +27,7 @@ def map_images():
         if img.source != 'FILE' or not FOLDER.search(img.filepath):
             continue
         lib = img.library.filepath if img.library else img.filepath
-        if re.search(r'[/\\]maps[/\\]dl_\w+[/\\]', bpy.path.abspath(lib, library=img.library)):
+        if re.search(r'[/\\]maps[/\\][^/\\]+[/\\]', bpy.path.abspath(lib, library=img.library)):
             yield img
 
 

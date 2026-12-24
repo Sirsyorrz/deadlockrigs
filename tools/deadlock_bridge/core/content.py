@@ -124,6 +124,12 @@ class GameContent:
             if path not in files:
                 files[path] = archive
 
+    def use_map_file(self, map_name: str, path: str):
+        """Read a map from this .vpk instead of the game's own (another build of it)."""
+        archive = VpkArchive(path)
+        self.archives.append(archive)
+        self.maps[map_name.lower()] = archive
+
     def prefer_map(self, map_name: str | None):
         """Read files a map VPK bundles from it first: community maps ship their own versions of shared paths."""
         self._preferred = self.maps.get(map_name.lower()) if map_name else None

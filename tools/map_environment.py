@@ -46,11 +46,20 @@ def value(text):
     except ValueError:
         return text
 
+_VECTOR = re.compile(r'-?[\d.]+(?:e-?\d+)?(?: -?[\d.]+(?:e-?\d+)?){1,3}')
+
 
 def entities(dump):
     """Keys lowercased: Source entity keys are case-insensitive, and maps mix cases (light_probe_atlas_x, _Y, _Z)."""
     dump = _MULTILINE.sub('""', dump)
-    return [{k.lower(): value(v) for k, v in _PAIR.findall(body)} for body in _ENTITY.findall(dump)]
+    return [{k.lower(): vector(value(v)) for k, v in _PAIR.findall(body)} for body in _ENTITY.findall(dump)]
+
+
+def vector(v):
+    """Community maps have their vectors and colours as text, '1 2 3'."""
+    if isinstance(v, str) and _VECTOR.fullmatch(v):
+        return [float(x) for x in v.split()]
+    return v
 
 
 def resources(dump, ext):
@@ -59,7 +68,10 @@ def resources(dump, ext):
 
 def num(ent, key, default=0.0):
     v = ent.get(key, default)
-    return float(v) if isinstance(v, (int, float)) else float(default)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def srgb_to_linear(c):
@@ -73,7 +85,7 @@ def color(ent, key, default=(255, 255, 255)):
 
 
 def enabled(ent):
-    return not ent.get('startdisabled', False)
+    return not num(ent, 'startdisabled')
 
 
 def first(ents, cls, pred=lambda e: True):
@@ -372,7 +384,7 @@ def ziplines(ents, colors=None):
         def at(n, key=None):
             o = [float(c) for c in n['origin']]
             if key:
-                o = [a + float(b) for a, b in zip(o, str(n.get(key) or '0 0 0').split())]
+                o = [a + float(b) for a, b in zip(o, n.get(key) or (0, 0, 0))]
             return to_blender(o)
         segments = [[at(a), at(a, 'out_tangent_local'), at(b, 'in_tangent_local'), at(b)]
                     for a, b in zip(chain, chain[1:])]
@@ -438,7 +450,7 @@ def volumetric_fog(ents):
     if not c or not c.get('indirectenabled') or not c.get('fogirradiancevolume'):
         return None
     origin = [float(v) for v in c['origin']]
-    bounds = [[o + float(v) for o, v in zip(origin, str(c[k]).split())] for k in ('box_mins', 'box_maxs')]
+    bounds = [[o + float(v) for o, v in zip(origin, c[k])] for k in ('box_mins', 'box_maxs')]
     volumes = []
     for e in ents:
         if e.get('classname') != 'env_volumetric_fog_volume' or not enabled(e) or num(e, 'fogstrength', 1.0) <= 0:
