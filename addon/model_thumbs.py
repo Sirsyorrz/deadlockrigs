@@ -1,9 +1,9 @@
 """Thumbnail renderer for the game model browser, run as a background Blender:
 blender -b --factory-startup -P model_thumbs.py
 
-Reads JSON jobs from stdin, one per line: {"items": [[glb, png], ...], "size": 160, "textured": true}. Renders
-each glb to its png (or writes png + '.none' when the model has nothing to draw) and prints DONE once the job is
-finished."""
+Reads JSON jobs from stdin, one per line: {"items": [[glb, png, tint], ...], "size": 160, "textured": true}.
+Renders each glb to its png, in the linear RGB colour tint unless that is null (or writes png + '.none' when the
+model has nothing to draw), and prints DONE once the job is finished."""
 import json
 import math
 import os
@@ -90,7 +90,7 @@ def clear(new):
                 coll.remove(block)
 
 
-def render(cam, glb, png, textured):
+def render(cam, glb, png, textured, tint):
     before = set(bpy.data.objects)
     try:
         bpy.ops.import_scene.gltf(filepath=glb, import_shading='NORMALS')
@@ -106,7 +106,11 @@ def render(cam, glb, png, textured):
               and (not textured or any(slot.material for slot in obj.material_slots))]
     for obj in meshes:
         for slot in obj.material_slots:
-            show_base_color(slot.material)
+            if tint and slot.material:
+                slot.material.diffuse_color = (*tint, 1.0)
+            elif not tint:
+                show_base_color(slot.material)
+    bpy.context.scene.display.shading.color_type = 'MATERIAL' if tint else 'TEXTURE'
     for obj in new:
         if obj.type == 'MESH' and obj not in meshes:
             obj.hide_render = True
@@ -128,8 +132,8 @@ def main():
         if job.get('size') != size:
             size = job.get('size', 160)
             cam = setup(size)
-        for glb, png in job['items']:
-            render(cam, glb, png, job.get('textured', True))
+        for glb, png, tint in job['items']:
+            render(cam, glb, png, job.get('textured', True), tint)
         print('DONE', flush=True)
 
 

@@ -39,7 +39,7 @@ import numpy as np
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import collision, crypto, dof, gamelaunch, gamemodel, gamevolume, matbake, modelgeo
+from . import bridgebuffs, collision, crypto, dof, gamelaunch, gamemodel, gamevolume, matbake, modelgeo
 from .gamecommon import BLENDER_FROM_GAME, CLIENT_ONLY, GAME_FROM_BLENDER, UNIT, LateSpawn
 from .gamelayers import (CHARACTER_LAYER, EMISSION_VIEW, LAYER_CLASSES, LIGHTING_CLASSES, NORMAL_VIEW,
                          RENDER_LAYERS, SHADOW_LAYER, capture_character_mask, capture_debug_view, capture_emission,
@@ -209,7 +209,12 @@ WORLD_GROUPS = (
      ('citadel_item_pickup', 'citadel_item_pickup_rejuv', 'citadel_pickup_modifier', 'citadel_pickup_health'),
      ('citadel_powerup_spawn_enabled 0', 'citadel_pickup_spawner_enabled 0'),
      ('citadel_powerup_spawn_enabled 1', 'citadel_pickup_spawner_enabled 1')),
+    ('URN', 'Soul Urn', 'The urn that walks through the map until someone carries it off',
+     ('citadel_item_pickup_idol',), (), ()),
 )
+# A setting of its own (Scene.dlr_game_urn), not a dlr_game_world flag: a new flag there reads as off in every
+# saved file. No WORLD_MODELS entry: its entity is a null model and a particle draws the urn, so replays keep it.
+URN = 'URN'
 # The same groups by model path prefix, which the bridge hides (bones at scale 0) for as long as Blender is connected.
 # A demo has no server for ent_remove_all, and the client won't remove networked entities itself. Paths as seen in
 # a Midtown demo on client 6883 (trooper gibs and sinner's sacrifice pieces are client props under the same paths).
@@ -227,8 +232,7 @@ WORLD_STATIC = {'PATRONS', 'WALKERS', 'GUARDIANS', 'BASE_GUARDIANS', 'MIDBOSS', 
 WORLD_DEFAULT_OFF = {'RIFT', 'LABELS'}
 WORLD_PURGE_EVERY = 3.0
 # The zipline cables aren't entities (ent_remove_all can't take them) but a scene class of their own, hidden with
-# sc_setclassflags like the render layers do. Their own setting, not a WORLD_GROUPS entry: a new dlr_game_world
-# flag would read as off in every saved file.
+# sc_setclassflags like the render layers do. Their own setting for the same reason as the urn's.
 ZIPLINE_CLASSES = frozenset({'ZipLineRopeSegment'})
 # The winter snow on every map (a render pass of its own, not in the map files; game 6913). Read on every connect:
 # the game's own value is the season's. Forced off only for a session on a pre-season map version (maps.json
@@ -1111,7 +1115,8 @@ MODEL_SEARCH_MAX = 300
 
 
 def game_models():
-    """Every model in the game's main VPK, as short paths ('props/barrel_03'); [] when the game isn't found."""
+    """Every model in the game's main VPK, as short paths ('props/barrel_03'), and the bridge buffs made from them
+    (bridgebuffs.BUFFS); [] when the game isn't found."""
     vpk = os.path.join(game_dir() or '', 'citadel', 'pak01_dir.vpk')
     try:
         key = (vpk, os.path.getmtime(vpk))
@@ -1124,7 +1129,9 @@ def game_models():
             gamelaunch.log(f'model list: {e}')
             paths = []
         _model_list.clear()
-        _model_list[key] = sorted(p[len('models/'):-len('.vmdl_c')] for p in paths if p.startswith('models/'))
+        models = {p[len('models/'):-len('.vmdl_c')] for p in paths if p.startswith('models/')}
+        models |= {buff for buff in bridgebuffs.BUFFS if bridgebuffs.source(buff) in models}
+        _model_list[key] = sorted(models)
     return _model_list[key]
 
 
@@ -5961,7 +5968,8 @@ def reconnect_after_load(lk, label, setup=None, then=()):
 
 
 def world_off(scene):
-    return {g[0] for g in WORLD_GROUPS} - set(scene.dlr_game_world)
+    off = {g[0] for g in WORLD_GROUPS} - set(scene.dlr_game_world)
+    return off - {URN} if scene.dlr_game_urn else off
 
 
 def classes_off(scene):

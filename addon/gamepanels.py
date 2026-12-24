@@ -8,11 +8,11 @@ import time
 
 import bpy
 
-from . import gamelaunch, gamerender, gamevolume, mapversions, modelgeo, uitext
+from . import bridgebuffs, gamelaunch, gamerender, gamevolume, mapversions, modelgeo, uitext
 from .gamelayers import LAYER_CLASSES, RENDER_LAYERS, SHADOW_LAYER
 from .gamelights import LIGHT_FOG_KEY, LIGHT_KEY, wants_game_light
 from .gamerender import (EFFECT_ADDED_KEY, ENGINE_ID, MESH_KEY, MESH_TYPES, NPR_KEY, PLATE_GROUP, PORT, PROP_KEY,
-                         RIG_MESH_KEY, VOLUME_KEY, WORLD_DEFAULT_OFF, WORLD_GROUPS, classes_off, connect, game_dir,
+                         RIG_MESH_KEY, URN, VOLUME_KEY, WORLD_DEFAULT_OFF, WORLD_GROUPS, classes_off, connect, game_dir,
                          game_model_path, motion_blur_steps, plate_compositor, prop_model, puppet_armature,
                          reconnect_after_load, rig_mesh_owner, search_game_models, show_game_in_viewports,
                          start_session, wants_game_mesh, world_off, write_plate)
@@ -326,6 +326,7 @@ class DLR_OT_game_change_map(bpy.types.Operator):
         if self.empty:
             # applied by the connect after the load (world_off); the replay's own NPCs are about to go anyway
             context.scene.dlr_game_world = set()
+            context.scene.dlr_game_urn = False
         replay.stop_watching()
         setup = () if self.map == 'dl_hideout' else gamelaunch.CONSOLE_MAP_SETUP
         lk.replay = None
@@ -343,7 +344,9 @@ class DLR_PT_game_world(bpy.types.Panel):
     def draw(self, context):
         col = self.layout.column(align=True)
         for gid, label, _desc, *_ in WORLD_GROUPS:
-            col.prop_enum(context.scene, 'dlr_game_world', gid, text=label)
+            if gid != URN:
+                col.prop_enum(context.scene, 'dlr_game_world', gid, text=label)
+        col.prop(context.scene, 'dlr_game_urn', toggle=True)
         col.prop(context.scene, 'dlr_game_ziplines', toggle=True)
         lk = gamerender._link
         if lk and lk.needs_reload:
@@ -482,6 +485,8 @@ class DLR_OT_game_add_model(bpy.types.Operator):
         if not path:
             self.report({'ERROR'}, 'no model path given')
             return {'CANCELLED'}
+        if modelgeo.short_path(path) in bridgebuffs.BUFFS:
+            return self._add_buff(context, modelgeo.short_path(path))
         if not self.properties.is_property_set('meshes'):
             self.meshes = context.scene.render.engine != ENGINE_ID
         # made first so it gets the model's name, not an imported armature
@@ -510,6 +515,18 @@ class DLR_OT_game_add_model(bpy.types.Operator):
                 child.parent = obj
             if child.type in MESH_TYPES:
                 setattr(child, MESH_KEY, False)
+        for other in context.selected_objects:
+            other.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        return {'FINISHED'}
+
+    def _add_buff(self, context, buff):
+        try:
+            obj = bridgebuffs.add(context, buff, game_dir())
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            self.report({'ERROR'}, f'import failed: {error}')
+            return {'CANCELLED'}
         for other in context.selected_objects:
             other.select_set(False)
         obj.select_set(True)
@@ -734,7 +751,7 @@ class DLR_PT_game(bpy.types.Panel):
             if lk.outside:
                 uitext.label(context, col, 'View is outside the play area', icon='ERROR')
             row = col.row(align=True)
-            shown = len(context.scene.dlr_game_world) + context.scene.dlr_game_ziplines
+            shown = len(WORLD_GROUPS) - len(world_off(context.scene)) + context.scene.dlr_game_ziplines
             row.popover('DLR_PT_game_world', text=f'Map: {shown}/{len(WORLD_GROUPS) + 1} in the game', icon='WORLD')
             row.operator(DLR_OT_game_reload_map.bl_idname, text='', icon='FILE_REFRESH')
             others = [(m, title) for m, title in MAPS if m != lk.loaded_map]
@@ -1027,10 +1044,14 @@ def register():
                                           'the Game Look compositor turns it into the game\'s picture')))
     bpy.types.Scene.dlr_game_world = bpy.props.EnumProperty(
         name='In the Game', options={'ENUM_FLAG'}, update=_world_changed,
-        items=[(gid, label, desc) for gid, label, desc, *_ in WORLD_GROUPS],
-        default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF,
+        items=[(gid, label, desc) for gid, label, desc, *_ in WORLD_GROUPS if gid != URN],
+        default={g[0] for g in WORLD_GROUPS} - WORLD_DEFAULT_OFF - {URN},
         description='What of the map\'s life is in the game. Sent again on every connect. Patrons, Walkers, Guardians '
                     'the Mid-boss and the labels only come back with Reload Map once removed')
+    bpy.types.Scene.dlr_game_urn = bpy.props.BoolProperty(
+        name='Soul Urn', default=True, update=_world_changed,
+        description='The urn that walks through the map until someone carries it off. Off removes it, and again '
+                    'each time the match spawns one. Replays keep theirs')
     bpy.types.Scene.dlr_game_ziplines = bpy.props.BoolProperty(
         name='Ziplines', default=True, update=_world_changed,
         description='The zipline cables in the game. Off hides them from the game\'s picture only: troopers and '
@@ -1101,6 +1122,7 @@ def unregister():
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     del bpy.types.Scene.dlr_game_world
+    del bpy.types.Scene.dlr_game_urn
     del bpy.types.Scene.dlr_game_ziplines
     del bpy.types.Scene.dlr_game_render_size
     del bpy.types.Scene.dlr_game_colour

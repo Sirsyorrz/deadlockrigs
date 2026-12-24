@@ -21,7 +21,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 import numpy as np
 
-from . import gameeffects, gamelaunch, gamerender, uitext
+from . import bridgebuffs, gameeffects, gamelaunch, gamerender, uitext
 
 THUMB_SIZE = 160
 GREY_BATCH = 96
@@ -122,18 +122,19 @@ class ThumbWorker(threading.Thread):
             self.s2v = self.pipeline.find_s2v(cache=self.s2v_cache)
         tmp = tempfile.mkdtemp(prefix='export_', dir=thumb_dir())
         try:
-            cmd = [self.s2v, '-i', vpk, '-f', ','.join(f'models/{m}.vmdl_c' for m in models), '-o', tmp,
-                   '--gltf_export_format', 'glb', '--threads', str(os.cpu_count() or 4), '-q']
+            files = sorted({f'models/{bridgebuffs.source(m)}.vmdl_c' for m in models})
+            cmd = [self.s2v, '-i', vpk, '-f', ','.join(files), '-o', tmp, '--gltf_export_format', 'glb',
+                   '--threads', str(os.cpu_count() or 4), '-q']
             if textures:
                 cmd.append('--gltf_export_materials')
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
                            creationflags=NO_WINDOW)
             items = []
             for m in models:
-                glb = os.path.join(tmp, 'models', *m.split('/')) + '.glb'
+                glb = os.path.join(tmp, 'models', *bridgebuffs.source(m).split('/')) + '.glb'
                 png = thumb_paths(m)[0 if textures else 1]
                 if os.path.exists(glb):
-                    items.append([glb, png])
+                    items.append([glb, png, bridgebuffs.tint(m)])
                 else:
                     open(png + '.none', 'w').close()
             if items:
