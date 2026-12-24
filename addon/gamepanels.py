@@ -485,10 +485,10 @@ class DLR_OT_game_add_model(bpy.types.Operator):
         if not path:
             self.report({'ERROR'}, 'no model path given')
             return {'CANCELLED'}
-        if modelgeo.short_path(path) in bridgebuffs.BUFFS:
-            return self._add_buff(context, modelgeo.short_path(path))
         if not self.properties.is_property_set('meshes'):
             self.meshes = context.scene.render.engine != ENGINE_ID
+        if modelgeo.short_path(path) in bridgebuffs.BUFFS:
+            return self._add_buff(context, modelgeo.short_path(path))
         # made first so it gets the model's name, not an imported armature
         obj = bpy.data.objects.new(os.path.splitext(os.path.basename(path))[0], None)
         obj.empty_display_type = 'ARROWS'
@@ -523,8 +523,8 @@ class DLR_OT_game_add_model(bpy.types.Operator):
 
     def _add_buff(self, context, buff):
         try:
-            obj = bridgebuffs.add(context, buff, game_dir())
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            obj = bridgebuffs.add(context, buff, game_dir(), self.meshes)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
             self.report({'ERROR'}, f'import failed: {error}')
             return {'CANCELLED'}
         for other in context.selected_objects:

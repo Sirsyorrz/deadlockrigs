@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from . import gamelaunch, gamerender
+from . import bridgebuffs, gamelaunch, gamerender
 
 PREFIX = 'particles/'
 ADDED_KEY = gamerender.EFFECT_ADDED_KEY
@@ -26,6 +26,8 @@ ADDED_KEY = gamerender.EFFECT_ADDED_KEY
 # +X is the effect's forward).
 FRAME3 = np.array(Matrix.Rotation(-math.pi / 2, 3, 'Z'), np.float64)
 FOREVER = 1e9
+BUFF_EFFECT = 'particles/environment/powerup_spawner_ambient.vpcf'
+BUFF_CRACKED_EFFECT = 'particles/environment/powerup_spawner_ambient_damaged.vpcf'
 THUMB_SIZE = 128
 THUMB_BATCH = 6
 THUMB_STALL = 90.0  # seconds without an effect finishing before the renderer is taken as stuck
@@ -229,6 +231,20 @@ def _timing_changed(obj, context):
     if lk is not None and obj.name in lk.effects:
         lk.remove_effect(lk.effects[obj.name])
     obj.update_tag()
+
+
+def add_buff(context, root, kind, cracked):
+    """Make an empty a bridge buff: the game's effect for it, with its spawner's values."""
+    color, icon = bridgebuffs.KINDS[kind]
+    scene = context.scene
+    data = effect_data(BUFF_CRACKED_EFFECT if cracked else BUFF_EFFECT, scene.frame_current, FOREVER,
+                       scene.render.fps / scene.render.fps_base)
+    data['values'].update({'60': [float(c) for c in color], '1': [bridgebuffs.SPAWNER_SCALE, float(icon), 0.0]})
+    for cp in data['values']:
+        data['points'].pop(cp, None)
+    root[ADDED_KEY] = True
+    root[gamerender.EFFECT_KEY] = data
+    root.dlr_effect_start = scene.frame_current
 
 
 class DLR_OT_game_add_effect(bpy.types.Operator):

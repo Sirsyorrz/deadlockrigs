@@ -31,8 +31,9 @@ to a normal game launch.
   one to take it out, **Pose in Game** to bring it back.
 - **Add Game Model**: opens a thumbnail browser of the game's models. The chosen model is placed at the 3D cursor as
   an empty; move, rotate and scale the empty and the game follows.
-  - Search "bridge buff" for the four bridge buffs. They come in as Blender meshes that also show in the game and on
-    imported maps. The cracked ones are separate pieces, to animate them breaking.
+  - Search "bridge buff" for the four bridge buffs. The game draws its own effects for them: crystal, icon, beam and
+    light. Added outside the Deadlock render engine they also get a crystal mesh for EEVEE and Cycles (the cracked
+    ones in separate pieces to animate), which stays out of the game.
 - **Add Game Effect**: opens a thumbnail browser of the game's particle effects. The chosen effect is placed at the 3D
   cursor as an empty; the game plays it from its Start Frame for its Length (set in the Game panel).
 - **Meshes**: your own meshes (and curves, text...) show in the game, lit and shadowed by the map. Untick

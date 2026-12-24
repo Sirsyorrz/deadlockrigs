@@ -1391,6 +1391,7 @@ EFFECT_REPLAY_KEY = 'dlr_replay_effect'  # an effect a replay bake recorded (rep
 EFFECT_SLACK = 0.15
 EFFECT_PULSES = 3  # pulses a paused demo gets at most to make a new effect's particle system
 MAX_PULSE_LEAD = 0.5
+EFFECT_SETTLE = 1.0  # seconds a live effect runs before a render's stopped clock shows all of it
 EFFECT_TICKS = 2  # server ticks a render frame's clock steps after firing an effect, so it draws
 # A frame where fewer of Blender's ID samples than this met the game depth is logged (game.log) and warned about.
 CRYPTO_POOR_MATCH = 0.05
@@ -1421,6 +1422,7 @@ class GameEffect:
         self.synced = None  # the scene frame of the last sync
         self.clock = None  # game time when it was fired
         self.fired_age = 0.0
+        self.live_since = None  # real time it was fired with the clock running
         self.pulses = 0  # extra pulses a paused demo was given to make its particle system (Link._pulse_effects)
         self.measured = False  # its age was read after the pulse that made it (Link.pulse_lead)
         self.seen = False  # its particle system was there once
@@ -2977,12 +2979,15 @@ class Link:
 
     def retime_effects(self, depsgraph, frame):
         """A render frame on the stopped clock: effects that have run longer or shorter than their clip are fired
-        again at the clip's age."""
+        again at the clip's age. So are those fired just before the clock stopped: parts of them (sprites, lights)
+        draw nothing before a few ticks have passed."""
         if not self.effects or self.render_frame is None:
             return
         scene = depsgraph.scene
         fps = scene.render.fps / scene.render.fps_base
-        late = [e for e in self.effects.values() if e.out_of_step(frame, self.effect_game_age(e), 0.5 / fps)]
+        now = time.time()
+        late = [e for e in self.effects.values() if (e.live_since is not None and now - e.live_since < EFFECT_SETTLE)
+                or e.out_of_step(frame, self.effect_game_age(e), 0.5 / fps)]
         if not late:
             return
         for effect in late:
@@ -3081,6 +3086,7 @@ class Link:
             keys[f'cpoint{cp}'] = name
         effect.entity = self.poses.client_spawn('info_particle_system', keys)
         effect.clock, effect.fired_age = self.game_clock(), age
+        effect.live_since = time.time() if self.render_frame is None else None
         self.demo_pulse()
 
     def remove_effect(self, effect):

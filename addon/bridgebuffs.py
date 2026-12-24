@@ -1,7 +1,7 @@
-"""The bridge buffs' crystals in the game model browser. The game draws them as particles (powerup_spawner_ambient)
-that put a glass material and the buff's colour on a plain grey model, so the vmdl alone reads as a grey rock. These
-come in as Blender meshes with that look instead, which the Deadlock render engine draws too (Mesh in Game). The
-cracked ones are one object per piece, to animate them breaking."""
+"""The bridge buffs in the game model browser. The game has no model of one to spawn: its spawner fires particles, which
+put a glass material, the buff's colour and its icon on a plain grey crystal. So the Deadlock render engine gets those
+same effects with the spawner's own values (gameeffects.add_buff), intact or cracked by a hit. Outside it the
+crystal comes in as Blender meshes with that look, the cracked one with an object per piece, to animate them."""
 import bmesh
 import bpy
 import numpy as np
@@ -10,11 +10,13 @@ from mathutils import Matrix, Vector
 FOLDER = 'bridge_buffs'
 CRYSTAL = 'props_gameplay/powerup/powerup_01'
 CRACKED = 'props_gameplay/powerup/powerup0_01_dmg_01'
-# m_Color of the *_powerup_pickup modifiers in scripts/misc.vdata
-COLORS = {'gun': (218, 148, 65), 'survival': (122, 184, 29), 'casting': (185, 103, 253), 'movement': (50, 50, 255)}
-BUFFS = {f'{FOLDER}/bridge_buff_{kind}{suffix}': (source, color) for kind, color in COLORS.items()
+# m_Color of the *_powerup_pickup modifiers in scripts/misc.vdata, and the icon's frame in generic_powerup_icons
+KINDS = {'gun': ((218, 148, 65), 9), 'survival': ((122, 184, 29), 6), 'casting': ((185, 103, 253), 7),
+         'movement': ((50, 50, 255), 8)}
+BUFFS = {f'{FOLDER}/bridge_buff_{name}{suffix}': (source, color) for name, (color, _icon) in KINDS.items()
          for suffix, source in (('', CRYSTAL), ('_cracked', CRACKED))}
-SCALE = 0.375  # powerup_spawner_ambient_breakable_model: 0.25 x the spawner's m_flModelScale 1.5
+SPAWNER_SCALE = 1.5  # m_flModelScale of citadel_item_powerup_spawner
+SCALE = 0.25 * SPAWNER_SCALE  # as powerup_spawner_ambient_breakable_model sizes the crystal
 HEIGHT = 70 * 0.0254  # and its offset above the spawner
 
 
@@ -30,8 +32,12 @@ def tint(model):
     return [((c / 255 + 0.055) / 1.055) ** 2.4 if c > 10 else c / 255 / 12.92 for c in BUFFS[model][1]]
 
 
+def kind(model):
+    return model.rsplit('/bridge_buff_', 1)[-1].removesuffix('_cracked')
+
+
 def _material(model):
-    name = 'Bridge Buff ' + model.rsplit('/bridge_buff_', 1)[-1].removesuffix('_cracked').title()
+    name = f'Bridge Buff {kind(model).title()}'
     mat = bpy.data.materials.get(name)
     if mat is not None:
         return mat
@@ -80,9 +86,10 @@ def _piece(mesh, keep):
     return part
 
 
-def add(context, model, game):
-    """Add a buff at the 3D cursor, floating over it as over its spawner: the crystal, or an empty with its pieces."""
+def _meshes(context, model, game, root):
+    """The crystal, or its pieces, under root."""
     from . import modelimport
+    from .gamerender import MESH_KEY
     imported = modelimport.import_model(source(model), game)
     base = next(o for o in imported if o.type == 'MESH' and o.material_slots)
     mesh = base.data
@@ -91,34 +98,47 @@ def add(context, model, game):
     mesh.materials.clear()
     mesh.materials.append(_material(model))
     mesh.polygons.foreach_set('material_index', np.zeros(len(mesh.polygons), np.int32))
-    name = model.rsplit('/', 1)[-1]
-    center = context.scene.cursor.location + Vector((0, 0, HEIGHT))
     if source(model) == CRYSTAL:
-        root = bpy.data.objects.new(name, mesh)
-        parts = []
+        parts = {f'{root.name}_crystal': mesh}
     else:
-        root = bpy.data.objects.new(name, None)
-        root.empty_display_size = 0.5
         labels = _pieces(mesh)
-        parts = [_piece(mesh, labels == i) for i in range(labels.max() + 1)]
-    root.location = center
-    context.collection.objects.link(root)
-    for i, part in enumerate(parts, 1):
+        parts = {f'{root.name}_piece{i + 1}': _piece(mesh, labels == i) for i in range(labels.max() + 1)}
+    for name, part in parts.items():
         # each turns about its own middle
         co = np.empty(len(part.vertices) * 3, np.float32)
         part.vertices.foreach_get('co', co)
         co = co.reshape(-1, 3)
         middle = Vector(((co.min(axis=0) + co.max(axis=0)) / 2).tolist())
         part.transform(Matrix.Translation(-middle))
-        obj = bpy.data.objects.new(f'{name}_piece{i}', part)
+        obj = bpy.data.objects.new(name, part)
         obj.parent = root
-        obj.location = middle
+        obj.location = middle + Vector((0, 0, HEIGHT))
+        setattr(obj, MESH_KEY, False)  # the game draws the real one
         context.collection.objects.link(obj)
     for obj in imported:
         bpy.data.objects.remove(obj)
-    if parts:
+    if not mesh.users:
         bpy.data.meshes.remove(mesh)
     for mat in grey:
         if mat is not None and not mat.users:
             bpy.data.materials.remove(mat)
+
+
+def add(context, model, game, meshes):
+    """Add a buff at the 3D cursor, floating over it as over its spawner: an empty with the game's effect and, with
+    meshes, the crystal for Blender's engines."""
+    from . import gameeffects
+    root = bpy.data.objects.new(model.rsplit('/', 1)[-1], None)
+    root.empty_display_type = 'SPHERE'
+    root.empty_display_size = 0.25
+    root.location = context.scene.cursor.location
+    context.collection.objects.link(root)
+    try:
+        gameeffects.add_buff(context, root, kind(model), cracked=source(model) == CRACKED)
+        if meshes:
+            _meshes(context, model, game, root)
+    except Exception:
+        for obj in [*root.children, root]:
+            bpy.data.objects.remove(obj)
+        raise
     return root
